@@ -145,39 +145,60 @@ async function compatibleAppVersions(github, owner, repo, core) {
  */
 function findVersionProblems(fields, patchesVersions, appVersions) {
   const problems = [];
-  let invalid = false;
+  let missingPatchesVersion = false;
+  let missingAppVersion = false;
 
   const selected = SELECTED_APPS[fields['App']];
   const appName = selected ? selected.join(' or ') : 'the app';
+  const aboutScreen = `${selected ? appName : 'the app'} > Settings > Morphe > About`;
 
-  const patchesStatus = patchesVersionStatus(parsePatchesVersion(fields['Patches version']), patchesVersions);
+  const patchesVersion = parsePatchesVersion(fields['Patches version']);
+  const patchesStatus = patchesVersionStatus(patchesVersion, patchesVersions);
   if (patchesStatus === 'outdated') problems.push('You are using outdated patches');
-  if (patchesStatus === 'invalid') invalid = true;
+  if (patchesStatus === 'invalid') {
+    if (patchesVersion) {
+      // A version that was never released, usually a typo.
+      problems.push(
+        `The patches version ${patchesVersion} does not exist. ` +
+          `Please include the patches version as shown in ${aboutScreen}`
+      );
+    } else {
+      missingPatchesVersion = true;
+    }
+  }
 
   const appVersion = parseAppVersion(fields['App version']);
   if (!appVersion) {
-    invalid = true;
+    missingAppVersion = true;
   } else if (selected) {
     const listsKnown = selected.every((app) => appVersions[app] && appVersions[app].size > 0);
     const compatible = selected.some((app) => appVersions[app] && appVersions[app].has(appVersion));
     // A version of another app means the version or the selected app is wrong.
-    const otherApp = Object.keys(appVersions).some(
+    const otherApps = Object.keys(appVersions).filter(
       (app) => !selected.includes(app) && appVersions[app].has(appVersion)
     );
     if (listsKnown && !compatible) {
-      if (otherApp) {
-        invalid = true;
+      if (otherApps.length > 0) {
+        problems.push(
+          `The app version ${appVersion} is a version of ${otherApps.join(' or ')}, not ${appName}. ` +
+            `Please select the app you patched and include its version as shown in ` +
+            `Settings > Morphe > About`
+        );
       } else {
         problems.push(`You are patching a non recommended version of ${appName}`);
       }
     }
   }
 
-  if (invalid) {
+  if (missingAppVersion && missingPatchesVersion) {
     problems.push(
       `Please include all requested information, including the version of ${appName} you patched ` +
-        `and the patches version as shown in ${selected ? appName : 'the app'} > Settings > Morphe > About`
+        `and the patches version as shown in ${aboutScreen}`
     );
+  } else if (missingAppVersion) {
+    problems.push(`Please include the version of ${appName} you patched, as shown in ${aboutScreen}`);
+  } else if (missingPatchesVersion) {
+    problems.push(`Please include the patches version as shown in ${aboutScreen}`);
   }
 
   return problems;
