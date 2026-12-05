@@ -12,11 +12,25 @@ internal fun inAppUpdateCheckerResourcePatch() = resourcePatch {
     execute {
         val manifestFile = get("AndroidManifest.xml")
         val manifestContent = manifestFile.readText()
+        var updated = manifestContent
         val permTag = "<uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\"/>"
-        if (!manifestContent.contains(permTag)) {
-            manifestFile.writeText(
-                manifestContent.replace("<application", "$permTag\n    <application")
-            )
+        if (!updated.contains(permTag)) {
+            updated = updated.replace("<application", "$permTag\n    <application")
+        }
+        // Background silent downloads (JobScheduler, survives reboot):
+        // the persisted periodic job needs RECEIVE_BOOT_COMPLETED, and the
+        // UpdateCheckJobService must be declared in the manifest, or the
+        // system refuses to run the job. Both are added idempotently.
+        val bootPermTag = "<uses-permission android:name=\"android.permission.RECEIVE_BOOT_COMPLETED\"/>"
+        if (!updated.contains(bootPermTag)) {
+            updated = updated.replace("<application", "$bootPermTag\n    <application")
+        }
+        val serviceTag = "<service android:name=\"app.morphe.extension.shared.updater.UpdateCheckJobService\" android:permission=\"android.permission.BIND_JOB_SERVICE\" android:exported=\"false\" />"
+        if (!updated.contains("UpdateCheckJobService")) {
+            updated = updated.replace("</application>", "        $serviceTag\n    </application>")
+        }
+        if (updated != manifestContent) {
+            manifestFile.writeText(updated)
         }
     }
 }

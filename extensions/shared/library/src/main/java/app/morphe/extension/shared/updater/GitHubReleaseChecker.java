@@ -2,8 +2,12 @@ package app.morphe.extension.shared.updater;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -21,6 +25,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 
 import org.json.JSONArray;
@@ -52,6 +57,30 @@ public class GitHubReleaseChecker {
     private static final String DEFAULT_RELEASES_URL = "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest";
     private static boolean hasCheckedThisSession = false;
     private static final AtomicBoolean isSilentDownloading = new AtomicBoolean(false);
+
+    // Background silent-download scheduling (JobScheduler, no new
+    // dependency, no new permission the user must grant).
+    //
+    // The periodic job is enqueued once from the onCreate hook and then runs
+    // on its own: it checks the release API and silently downloads +
+    // verifies the update into the private cache dir, even if the app is
+    // never opened again. setPersisted(true) makes the job survive the phone
+    // being switched off and on (it needs RECEIVE_BOOT_COMPLETED, added to
+    // the manifest by the update-checker resource patch). NETWORK_TYPE_ANY
+    // means any network, mobile data included — the updater is allowed to
+    // download on mobile data. No notification, no popup, no foreground
+    // service: the background run is fully silent.
+    private static final int BACKGROUND_JOB_ID = 0x4D4F5250; // 'MORP'
+    private static final long BACKGROUND_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L; // 6 hours
+    private static final String BACKGROUND_PREFS_NAME = "morphe_updater";
+    private static final String BACKGROUND_PREF_RELEASE_URL = "release_api_url";
+
+    // The Activity that last ran the onCreate hook, held weakly so it can
+    // never leak. The background run uses it (only if it is still alive) to
+    // show the install popup the moment a download finishes while the app
+    // is open; with no live Activity the background run stays silent and
+    // the popup appears on the next cold start, from the verified file.
+    private static WeakReference<Activity> currentActivityRef;
 
     // Morphe accent for dialog action buttons. The stock DeviceDefault dialog theme
     // resolves its button color from the OEM theme, which on some devices (e.g. OnePlus)
@@ -100,13 +129,128 @@ public class GitHubReleaseChecker {
     }
 
     public static void checkUpdateOnStartup(final Context context, final String customUrl) {
-        if (hasCheckedThisSession || context == null) {
+        if (context == null) {
+            return;
+        }
+        if (context instanceof Activity) {
+            currentActivityRef = new WeakReference<>((Activity) context);
+        }
+
+        final String targetUrl = (customUrl != null && !customUrl.isEmpty() && !"null".equalsIgnoreCase(customUrl))
+                ? customUrl : DEFAULT_RELEASES_URL;
+
+        // Enqueue the persisted background check (idempotent): after the
+        // first launch the update is downloaded without opening the app.
+        scheduleBackgroundUpdateCheck(context.getApplicationContext(), targetUrl);
+
+        if (hasCheckedThisSession) {
             return;
         }
         hasCheckedThisSession = true;
 
-        final String targetUrl = (customUrl != null && !customUrl.isEmpty() && !"null".equalsIgnoreCase(customUrl))
-                ? customUrl : DEFAULT_RELEASES_URL;
+        runUpdateCheck(context, targetUrl, null);
+    }
+
+    /**
+     * Background entry point, called by {@link UpdateCheckJobService}.
+     * No session gate and no UI of its own: it only checks the release API
+     * and silently downloads + verifies the update into the private cache
+     * dir. If the app happens to be open when a download finishes, the
+     * install popup is shown from the live Activity; otherwise the popup
+     * appears on the next cold start, from the verified file.
+     * {@code onFinished} runs exactly once when the check (and any download
+     * it started) is done, so the job can report completion.
+     */
+    public static void checkUpdateInBackground(final Context context, final Runnable onFinished) {
+        checkUpdateInBackground(context, null, onFinished);
+    }
+
+    public static void checkUpdateInBackground(final Context context, final String customUrl,
+                                               final Runnable onFinished) {
+        if (context == null) {
+            if (onFinished != null) onFinished.run();
+            return;
+        }
+        String targetUrl = customUrl;
+        if (targetUrl == null || targetUrl.isEmpty()) {
+            targetUrl = readPersistedReleaseUrl(context);
+        }
+        if (targetUrl == null || targetUrl.isEmpty()) {
+            targetUrl = DEFAULT_RELEASES_URL;
+        }
+        runUpdateCheck(context.getApplicationContext(), targetUrl, onFinished);
+    }
+
+    /**
+     * Enqueues the persisted periodic background update check, once per
+     * install. Safe to call on every cold start: if the job is already
+     * scheduled this is a no-op.
+     */
+    public static void scheduleBackgroundUpdateCheck(Context context, String releaseUrl) {
+        try {
+            Context appContext = context.getApplicationContext();
+            if (appContext == null) appContext = context;
+            // Persist the release URL: the background service runs without
+            // the hook's arguments, so it reads the URL back from here.
+            if (releaseUrl != null && !releaseUrl.isEmpty()) {
+                appContext.getSharedPreferences(BACKGROUND_PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit().putString(BACKGROUND_PREF_RELEASE_URL, releaseUrl).apply();
+            }
+            JobScheduler scheduler = (JobScheduler) appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (scheduler == null) return;
+            if (scheduler.getPendingJob(BACKGROUND_JOB_ID) != null) return; // already scheduled
+            JobInfo.Builder builder = new JobInfo.Builder(BACKGROUND_JOB_ID,
+                    new ComponentName(appContext, UpdateCheckJobService.class))
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPeriodic(BACKGROUND_CHECK_INTERVAL_MS);
+            int result;
+            try {
+                // Persisted: the job survives the phone being switched off
+                // and on. Requires RECEIVE_BOOT_COMPLETED (added by the
+                // update-checker resource patch).
+                result = scheduler.schedule(builder.setPersisted(true).build());
+            } catch (SecurityException se) {
+                Log.w(TAG, "Persisted job not permitted, scheduling non-persisted job", se);
+                result = scheduler.schedule(builder.setPersisted(false).build());
+            }
+            if (result != JobScheduler.RESULT_SUCCESS) {
+                Log.w(TAG, "Background update check scheduling returned " + result);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to schedule background update check", e);
+        }
+    }
+
+    private static String readPersistedReleaseUrl(Context context) {
+        try {
+            Context appContext = context.getApplicationContext();
+            if (appContext == null) appContext = context;
+            return appContext.getSharedPreferences(BACKGROUND_PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(BACKGROUND_PREF_RELEASE_URL, null);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * The shared check + silent-download flow. Runs on its own thread.
+     * {@code onFinished} is signalled exactly once: at every terminal point
+     * except when a silent download is started, in which case the
+     * downloader signals on completion instead. A live Activity (the one
+     * from the onCreate hook, if still alive) is used for the install popup;
+     * with no live Activity the run stays silent.
+     */
+    private static void runUpdateCheck(final Context context, final String targetUrl,
+                                       final Runnable onFinished) {
+        final AtomicBoolean signalled = new AtomicBoolean(false);
+        final Runnable signalFinished = new Runnable() {
+            @Override
+            public void run() {
+                if (signalled.compareAndSet(false, true) && onFinished != null) {
+                    onFinished.run();
+                }
+            }
+        };
 
         new Thread(new Runnable() {
             @Override
@@ -135,6 +279,7 @@ public class GitHubReleaseChecker {
                     }
 
                     if (responseCode != 200) {
+                        signalFinished.run();
                         return;
                     }
 
@@ -149,12 +294,14 @@ public class GitHubReleaseChecker {
                     JSONObject releaseJson = new JSONObject(sb.toString());
                     JSONArray assets = releaseJson.optJSONArray("assets");
                     if (assets == null || assets.length() == 0) {
+                        signalFinished.run();
                         return;
                     }
 
                     String currentPackageName = context.getPackageName();
                     String appPrefix = resolveAppPrefix(currentPackageName);
                     if (appPrefix == null) {
+                        signalFinished.run();
                         return;
                     }
 
@@ -175,6 +322,7 @@ public class GitHubReleaseChecker {
                     }
 
                     if (downloadUrl == null || matchedAssetName == null) {
+                        signalFinished.run();
                         return;
                     }
 
@@ -221,24 +369,27 @@ public class GitHubReleaseChecker {
                         cleanupOldDownloads(context, apkFileName);
 
                         if (isVerifiedUpdateApk(context, finalFile, finalDownloadUrl)) {
-                            // Already completely downloaded and valid! Show instant install dialog directly
-                            new Handler(Looper.getMainLooper()).post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    showReadyToInstallDialog(context, finalLatestVersion, finalFile,
-                                            finalCurrentVersion, finalIsRebuild, finalAssetName);
-                                }
-                            });
+                            // Already completely downloaded and valid! Show the
+                            // install dialog directly — instantly, with zero
+                            // wait — if the app is open; otherwise stay
+                            // silent and let the next cold start show it.
+                            showInstallDialogIfAppOpen(context, finalLatestVersion, finalFile,
+                                    finalCurrentVersion, finalIsRebuild, finalAssetName);
+                            signalFinished.run();
                         } else {
-                            // Silently download the APK in the background first, then prompt for instant install
+                            // Silently download the APK first, then prompt for
+                            // instant install. The downloader signals
+                            // completion (it owns the terminal point now).
                             downloadApkSilently(context, finalLatestVersion, finalDownloadUrl, finalCurrentVersion,
-                                    finalIsRebuild, finalAssetName, finalFile);
+                                    finalIsRebuild, finalAssetName, finalFile, signalFinished);
                         }
                     } else {
                         cleanupOldDownloads(context, null);
+                        signalFinished.run();
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "Error checking for updates", e);
+                    signalFinished.run();
                 }
             }
         }).start();
@@ -930,8 +1081,11 @@ public class GitHubReleaseChecker {
     private static void downloadApkSilently(final Context context, final String latestVersion,
                                             final String downloadUrl, final String currentVersion,
                                             final boolean isRebuild, final String assetName,
-                                            final File finalFile) {
+                                            final File finalFile, final Runnable onFinished) {
         if (!isSilentDownloading.compareAndSet(false, true)) {
+            // Another silent download is already running; it signals
+            // completion itself, so report finished here as well.
+            if (onFinished != null) onFinished.run();
             return;
         }
 
@@ -1025,13 +1179,8 @@ public class GitHubReleaseChecker {
 
                     if (isVerifiedUpdateApk(context, targetApk, downloadUrl)) {
                         final File readyFile = targetApk;
-                        new Handler(Looper.getMainLooper()).post(new Runnable() {
-                            @Override
-                            public void run() {
-                                showReadyToInstallDialog(context, latestVersion, readyFile, currentVersion,
-                                        isRebuild, assetName);
-                            }
-                        });
+                        showInstallDialogIfAppOpen(context, latestVersion, readyFile, currentVersion,
+                                isRebuild, assetName);
                     } else {
                         Log.i(TAG, "Silently downloaded APK failed verification; discarding");
                         targetApk.delete();
@@ -1045,9 +1194,48 @@ public class GitHubReleaseChecker {
                     try { if (out != null) out.close(); } catch (Exception ignored) {}
                     try { if (in != null) in.close(); } catch (Exception ignored) {}
                     if (conn != null) conn.disconnect();
+                    if (onFinished != null) onFinished.run();
                 }
             }
         }).start();
+    }
+
+    /**
+     * Shows the "Install Update" popup, but only if the app is currently
+     * open: either the Context is a live Activity, or the Activity that ran
+     * the onCreate hook is still alive. With no live Activity this is a
+     * no-op, so a background run stays silent and the popup appears on the
+     * next cold start, from the verified file.
+     */
+    private static void showInstallDialogIfAppOpen(final Context context, final String newVersion,
+                                                   final File apkFile, final String currentVersion,
+                                                   final boolean isRebuild, final String assetName) {
+        final Context dialogContext = resolveDialogContext(context);
+        if (dialogContext == null) return;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                showReadyToInstallDialog(dialogContext, newVersion, apkFile,
+                        currentVersion, isRebuild, assetName);
+            }
+        });
+    }
+
+    private static Context resolveDialogContext(Context context) {
+        if (context instanceof Activity) {
+            Activity activity = (Activity) context;
+            if (!activity.isFinishing()
+                    && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !activity.isDestroyed())) {
+                return activity;
+            }
+            return null;
+        }
+        Activity current = (currentActivityRef != null) ? currentActivityRef.get() : null;
+        if (current != null && !current.isFinishing()
+                && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !current.isDestroyed())) {
+            return current;
+        }
+        return null;
     }
 
     private static void showReadyToInstallDialog(final Context context, final String newVersion, final File apkFile,
