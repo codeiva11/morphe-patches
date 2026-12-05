@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 import android.util.TypedValue;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -52,6 +53,40 @@ public class GitHubReleaseChecker {
     private static final String DEFAULT_RELEASES_URL = "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest";
     private static boolean hasCheckedThisSession = false;
     private static final AtomicBoolean isSilentDownloading = new AtomicBoolean(false);
+
+    // Morphe accent for dialog action buttons. The stock DeviceDefault dialog theme
+    // resolves its button color from the OEM theme, which on some devices (e.g. OnePlus)
+    // is a dark navy that is unreadable on the dark dialog background. Use the same
+    // M3 teal as the Morphe Settings accent (PhenotypeFlagManager.Theme.primary):
+    // dark 0xFF4CDAC6, light 0xFF006A60.
+    private static final int MORPHE_TEAL_DARK = 0xFF4CDAC6;
+    private static final int MORPHE_TEAL_LIGHT = 0xFF006A60;
+
+    private static int getDialogButtonTextColor(Context context) {
+        try {
+            int nightModeFlags = context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            if (nightModeFlags == android.content.res.Configuration.UI_MODE_NIGHT_YES) {
+                return MORPHE_TEAL_DARK;
+            } else {
+                return MORPHE_TEAL_LIGHT;
+            }
+        } catch (Exception e) {
+            return MORPHE_TEAL_DARK;
+        }
+    }
+
+    private static void styleDialogButtons(AlertDialog dialog) {
+        if (dialog == null) return;
+        try {
+            int color = getDialogButtonTextColor(dialog.getContext());
+            Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            if (positive != null) positive.setTextColor(color);
+            Button negative = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+            if (negative != null) negative.setTextColor(color);
+            Button neutral = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+            if (neutral != null) neutral.setTextColor(color);
+        } catch (Exception ignored) {}
+    }
 
     // Silent-download timeouts: a ~147 MB APK on mobile data stalls between
     // reads far longer than 20 s. 30 s connect / 120 s read is generous
@@ -493,7 +528,7 @@ public class GitHubReleaseChecker {
                       "Would you like to download and install it?";
         }
 
-        new AlertDialog.Builder(context, getDialogTheme(context))
+        AlertDialog updateDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                 .setTitle(isRebuild ? "Build Update Available" : "Update Available")
                 .setMessage(message)
                 .setPositiveButton("Update", (dialog, which) -> {
@@ -505,7 +540,7 @@ public class GitHubReleaseChecker {
                             Log.e(TAG, "Missing REQUEST_INSTALL_PACKAGES check", se);
                         }
                         if (!canInstall) {
-                            new AlertDialog.Builder(context, getDialogTheme(context))
+                            AlertDialog permissionDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                                     .setTitle("Permission Required")
                                     .setMessage(appName + " requires permission to install updates.\n\nPlease allow 'Install unknown apps' in the next screen, then tap Update again.")
                                     .setPositiveButton("Settings", (d, w) -> {
@@ -522,6 +557,7 @@ public class GitHubReleaseChecker {
                                     })
                                     .setNegativeButton("Cancel", null)
                                     .show();
+                            styleDialogButtons(permissionDialog);
                             return;
                         }
                     }
@@ -530,6 +566,7 @@ public class GitHubReleaseChecker {
                 .setNegativeButton("Later", null)
                 .setCancelable(true)
                 .show();
+        styleDialogButtons(updateDialog);
     }
 
     private static void downloadAndInstallApk(final Context context, final String version, final String downloadUrl,
@@ -612,6 +649,7 @@ public class GitHubReleaseChecker {
                 .create();
 
         downloadDialog.show();
+        styleDialogButtons(downloadDialog);
 
         new Thread(new Runnable() {
             @Override
@@ -1046,7 +1084,7 @@ public class GitHubReleaseChecker {
         }
 
         try {
-            new AlertDialog.Builder(context, getDialogTheme(context))
+            AlertDialog installReadyDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                     .setTitle(title)
                     .setMessage(message)
                     .setPositiveButton("Install", (dialog, which) -> {
@@ -1055,6 +1093,7 @@ public class GitHubReleaseChecker {
                     .setNegativeButton("Cancel", null)
                     .setCancelable(true)
                     .show();
+            styleDialogButtons(installReadyDialog);
         } catch (Exception e) {
             Log.e(TAG, "Error displaying ready to install dialog", e);
         }
@@ -1070,7 +1109,7 @@ public class GitHubReleaseChecker {
                     canInstall = false;
                 }
                 if (!canInstall) {
-                    new AlertDialog.Builder(context, getDialogTheme(context))
+                    AlertDialog installPermissionDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                             .setTitle("Permission Required")
                             .setMessage("Please allow 'Install unknown apps' permission to install updates instantly.")
                             .setPositiveButton("Settings", (dialog, which) -> {
@@ -1087,6 +1126,7 @@ public class GitHubReleaseChecker {
                             })
                             .setNegativeButton("Cancel", null)
                             .show();
+                    styleDialogButtons(installPermissionDialog);
                     return;
                 }
             }
@@ -1155,11 +1195,12 @@ public class GitHubReleaseChecker {
         } catch (Exception e) {
             Log.e(TAG, "Install failed", e);
             try {
-                new AlertDialog.Builder(context, getDialogTheme(context))
+                AlertDialog installFailedDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                         .setTitle("Installation Failed")
                         .setMessage("Failed to launch package installer: " + e.getMessage())
                         .setPositiveButton("OK", null)
                         .show();
+                styleDialogButtons(installFailedDialog);
             } catch (Exception ignored) {}
         }
     }
@@ -1167,11 +1208,12 @@ public class GitHubReleaseChecker {
     private static void showDownloadErrorDialog(Context context, String error) {
         if (context instanceof Activity && !((Activity) context).isFinishing()) {
             try {
-                new AlertDialog.Builder(context, getDialogTheme(context))
+                AlertDialog downloadFailedDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                         .setTitle("Download Failed")
                         .setMessage("Could not download the update:\n" + error + "\n\nPlease check your internet connection and try again.")
                         .setPositiveButton("OK", null)
                         .show();
+                styleDialogButtons(downloadFailedDialog);
             } catch (Exception ignored) {}
         }
     }
