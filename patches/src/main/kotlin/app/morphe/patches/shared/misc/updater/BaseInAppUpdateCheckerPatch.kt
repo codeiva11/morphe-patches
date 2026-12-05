@@ -27,6 +27,17 @@ fun inAppUpdateCheckerPatch(
     name: String = "Enable in-app update checker",
     description: String = "Checks for newer releases on GitHub and silently pre-downloads them for instant installation.",
     default: Boolean = true,
+    // Set to true when the target onCreate has more than 16 registers, so p0
+    // is v16 or higher and the 4-bit invoke-static {p0, v0} form cannot
+    // reference it: the patcher rejects it with "Invalid register: v17.
+    // Must be between v0 and v15, inclusive." and the hook lands
+    // half-applied (only the const-string survives, no call site).
+    // With this flag the Context is first copied into v1 with the 16-bit
+    // move-object/16, and the invoke uses only low registers ({v1, v0}).
+    // v1 is a scratch local at method entry, the same pattern the existing
+    // const-string v0 already relies on. Default false keeps the other
+    // apps' injected bytecode unchanged.
+    useWideContextMove: Boolean = false,
     block: BytecodePatchBuilder.() -> Unit = {},
 ) = bytecodePatch(
     name = name,
@@ -48,12 +59,25 @@ fun inAppUpdateCheckerPatch(
 
     execute {
         val targetUrl = releaseApiUrl.value ?: releaseApiUrl.default ?: "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest"
-        mainActivityOnCreateFingerprint.method.addInstructions(
-            0,
+        // The 4-bit invoke-static form only supports registers v0-v15. When
+        // the target method has >16 registers, p0 itself is >= v16 (Proton
+        // Mail: p0 is v17) and the invoke is rejected, so copy the Context
+        // into the low scratch register v1 first with move-object/16.
+        val checkUpdateInstructions = if (useWideContextMove) {
+            """
+                const-string v0, "$targetUrl"
+                move-object/16 v1, p0
+                invoke-static {v1, v0}, Lapp/morphe/extension/shared/updater/GitHubReleaseChecker;->checkUpdateOnStartup(Landroid/content/Context;Ljava/lang/String;)V
+            """.trimIndent()
+        } else {
             """
                 const-string v0, "$targetUrl"
                 invoke-static {p0, v0}, Lapp/morphe/extension/shared/updater/GitHubReleaseChecker;->checkUpdateOnStartup(Landroid/content/Context;Ljava/lang/String;)V
             """.trimIndent()
+        }
+        mainActivityOnCreateFingerprint.method.addInstructions(
+            0,
+            checkUpdateInstructions,
         )
     }
 }
