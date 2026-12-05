@@ -25,6 +25,15 @@ internal fun inAppUpdateCheckerResourcePatch() = resourcePatch {
         if (!updated.contains(bootPermTag)) {
             updated = updated.replace("<application", "$bootPermTag\n    <application")
         }
+        // Overlay popup over the home screen / any app (UpdateOverlayPopup):
+        // the popup needs "Display over other apps", i.e. SYSTEM_ALERT_WINDOW.
+        // Declaring it only lists the permission; the user still grants it
+        // once in Settings (the onCreate hook prompts for it). Without the
+        // grant the popup can only appear when the app is opened.
+        val overlayPermTag = "<uses-permission android:name=\"android.permission.SYSTEM_ALERT_WINDOW\"/>"
+        if (!updated.contains(overlayPermTag)) {
+            updated = updated.replace("<application", "$overlayPermTag\n    <application")
+        }
         val serviceTag = "<service android:name=\"app.morphe.extension.shared.updater.UpdateCheckJobService\" android:permission=\"android.permission.BIND_JOB_SERVICE\" android:exported=\"false\" />"
         if (!updated.contains("UpdateCheckJobService")) {
             updated = updated.replace("</application>", "        $serviceTag\n    </application>")

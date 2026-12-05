@@ -2,6 +2,10 @@ package app.morphe.extension.shared.updater;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
 import android.content.ComponentName;
@@ -59,7 +63,7 @@ public class GitHubReleaseChecker {
     private static final AtomicBoolean isSilentDownloading = new AtomicBoolean(false);
 
     // Background silent-download scheduling (JobScheduler, no new
-    // dependency, no new permission the user must grant).
+    // dependency, no foreground service).
     //
     // The periodic job is enqueued once from the onCreate hook and then runs
     // on its own: it checks the release API and silently downloads +
@@ -68,8 +72,20 @@ public class GitHubReleaseChecker {
     // being switched off and on (it needs RECEIVE_BOOT_COMPLETED, added to
     // the manifest by the update-checker resource patch). NETWORK_TYPE_ANY
     // means any network, mobile data included — the updater is allowed to
-    // download on mobile data. No notification, no popup, no foreground
-    // service: the background run is fully silent.
+    // download on mobile data.
+    //
+    // When a verified update is ready and the app is NOT open, the popup is
+    // shown over the home screen / whatever app is in front, via the
+    // SYSTEM_ALERT_WINDOW overlay (UpdateOverlayPopup). Android 10+ forbids
+    // background activity launches, so a dialog Activity cannot be started
+    // from the job; the overlay window is the only mechanism that can show
+    // the popup immediately without opening the app. It needs the one-time
+    // "Display over other apps" grant (SYSTEM_ALERT_WINDOW, declared by the
+    // update-checker resource patch; the user grants it once in Settings —
+    // the onCreate hook prompts for it). Until it is granted, the popup
+    // still appears on the next app open, and an ongoing notification (no
+    // POST_NOTIFICATIONS declared; best-effort on Android 13+) stays in the
+    // shade until the update is installed.
     private static final int BACKGROUND_JOB_ID = 0x4D4F5250; // 'MORP'
     private static final long BACKGROUND_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L; // 6 hours
     private static final String BACKGROUND_PREFS_NAME = "morphe_updater";
@@ -78,8 +94,8 @@ public class GitHubReleaseChecker {
     // The Activity that last ran the onCreate hook, held weakly so it can
     // never leak. The background run uses it (only if it is still alive) to
     // show the install popup the moment a download finishes while the app
-    // is open; with no live Activity the background run stays silent and
-    // the popup appears on the next cold start, from the verified file.
+    // is open; with no live Activity the popup is shown over the home
+    // screen / current app via the SYSTEM_ALERT_WINDOW overlay instead.
     private static WeakReference<Activity> currentActivityRef;
 
     // Morphe accent for dialog action buttons. The stock DeviceDefault dialog theme
@@ -103,7 +119,7 @@ public class GitHubReleaseChecker {
         }
     }
 
-    private static void styleDialogButtons(AlertDialog dialog) {
+    static void styleDialogButtons(AlertDialog dialog) {
         if (dialog == null) return;
         try {
             int color = getDialogButtonTextColor(dialog.getContext());
@@ -134,6 +150,9 @@ public class GitHubReleaseChecker {
         }
         if (context instanceof Activity) {
             currentActivityRef = new WeakReference<>((Activity) context);
+            // One-time grant for the overlay popup (see UpdateOverlayPopup):
+            // without it the popup can only appear when the app is opened.
+            UpdateOverlayPopup.maybePromptOverlayPermission((Activity) context);
         }
 
         final String targetUrl = (customUrl != null && !customUrl.isEmpty() && !"null".equalsIgnoreCase(customUrl))
@@ -153,11 +172,12 @@ public class GitHubReleaseChecker {
 
     /**
      * Background entry point, called by {@link UpdateCheckJobService}.
-     * No session gate and no UI of its own: it only checks the release API
-     * and silently downloads + verifies the update into the private cache
-     * dir. If the app happens to be open when a download finishes, the
-     * install popup is shown from the live Activity; otherwise the popup
-     * appears on the next cold start, from the verified file.
+     * No session gate: it checks the release API and silently downloads +
+     * verifies the update into the private cache dir. If the app happens to
+     * be open when a download finishes, the install popup is shown from the
+     * live Activity; otherwise it is shown over the home screen / current
+     * app via the SYSTEM_ALERT_WINDOW overlay (plus an ongoing notification)
+     * — the user never has to open the app to see it.
      * {@code onFinished} runs exactly once when the check (and any download
      * it started) is done, so the job can report completion.
      */
@@ -370,10 +390,11 @@ public class GitHubReleaseChecker {
 
                         if (isVerifiedUpdateApk(context, finalFile, finalDownloadUrl)) {
                             // Already completely downloaded and valid! Show the
-                            // install dialog directly — instantly, with zero
-                            // wait — if the app is open; otherwise stay
-                            // silent and let the next cold start show it.
-                            showInstallDialogIfAppOpen(context, finalLatestVersion, finalFile,
+                            // install popup directly — instantly, with zero
+                            // wait: from the live Activity if the app is
+                            // open, else over the home screen / current app
+                            // via the overlay (see showUpdateReady).
+                            showUpdateReady(context, finalLatestVersion, finalFile,
                                     finalCurrentVersion, finalIsRebuild, finalAssetName);
                             signalFinished.run();
                         } else {
@@ -385,6 +406,11 @@ public class GitHubReleaseChecker {
                         }
                     } else {
                         cleanupOldDownloads(context, null);
+                        // No newer version: the update (if any was pending)
+                        // is installed — clear the overlay popup and the
+                        // ongoing notification.
+                        UpdateOverlayPopup.removeOverlay();
+                        cancelUpdateReadyNotification(context);
                         signalFinished.run();
                     }
                 } catch (Exception e) {
@@ -1179,7 +1205,7 @@ public class GitHubReleaseChecker {
 
                     if (isVerifiedUpdateApk(context, targetApk, downloadUrl)) {
                         final File readyFile = targetApk;
-                        showInstallDialogIfAppOpen(context, latestVersion, readyFile, currentVersion,
+                        showUpdateReady(context, latestVersion, readyFile, currentVersion,
                                 isRebuild, assetName);
                     } else {
                         Log.i(TAG, "Silently downloaded APK failed verification; discarding");
@@ -1238,15 +1264,12 @@ public class GitHubReleaseChecker {
         return null;
     }
 
-    private static void showReadyToInstallDialog(final Context context, final String newVersion, final File apkFile,
-                                                 final String currentVersion, final boolean isRebuild, final String assetName) {
-        if (!(context instanceof Activity) || ((Activity) context).isFinishing()) {
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && ((Activity) context).isDestroyed()) {
-            return;
-        }
-
+    /**
+     * App display name, shared by the in-app dialog, the overlay popup and
+     * the ongoing notification so all three always show the same name.
+     * (Package-visible: used by {@link UpdateOverlayPopup}.)
+     */
+    static String resolveAppName(Context context) {
         String appName = "YouTube";
         try {
             CharSequence label = context.getPackageManager().getApplicationLabel(context.getApplicationInfo());
@@ -1259,16 +1282,140 @@ public class GitHubReleaseChecker {
                 }
             }
         } catch (Exception ignored) {}
+        return appName;
+    }
+
+    /**
+     * The update message, shared by the in-app dialog and the overlay popup
+     * so the wording can never drift between them.
+     * (Package-visible: used by {@link UpdateOverlayPopup}.)
+     */
+    static String buildUpdateMessage(Context context, String newVersion, boolean isRebuild) {
+        String appName = resolveAppName(context);
+        if (isRebuild) {
+            return "An updated build of " + appName + " (v" + newVersion + ") Available\n\n" +
+                    "Tap 'Install' to update instantly with zero wait time.";
+        }
+        return "A new version of " + appName + " (v" + newVersion + ") Available\n\n" +
+                "Tap 'Install' to update instantly with zero wait time.";
+    }
+
+    /**
+     * The "update is ready" terminal point. App open: the existing in-app
+     * "Install Update" dialog. App NOT open: the overlay popup over the home
+     * screen / whatever app is in front (if "Display over other apps" is
+     * granted), plus an ongoing notification that stays until the update is
+     * installed. The notification is best-effort on Android 13+: no
+     * POST_NOTIFICATIONS is declared, so it is silently dropped there unless
+     * the user granted it; the overlay is the guaranteed channel.
+     */
+    private static void showUpdateReady(final Context context, final String newVersion, final File apkFile,
+                                        final String currentVersion, final boolean isRebuild, final String assetName) {
+        if (resolveDialogContext(context) != null) {
+            showInstallDialogIfAppOpen(context, newVersion, apkFile, currentVersion, isRebuild, assetName);
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        if (appContext == null) appContext = context;
+        if (UpdateOverlayPopup.canDrawOverlays(appContext)) {
+            UpdateOverlayPopup.showOverlay(appContext, newVersion, apkFile, currentVersion, isRebuild, assetName);
+        }
+        postUpdateReadyNotification(appContext, newVersion);
+    }
+
+    private static final String UPDATE_READY_CHANNEL_ID = "morphe_update_ready";
+    private static final int UPDATE_READY_NOTIFICATION_ID = 0x4D4F5251; // 'MORQ'
+
+    /**
+     * Ongoing (not swipe-dismissible) notification: the update stays visible
+     * in the shade until it is installed. Tapping it opens the app, whose
+     * onCreate check finds the verified file and shows the install popup
+     * instantly. Never throws: notification posting must not break the
+     * background job.
+     */
+    private static void postUpdateReadyNotification(Context context, String newVersion) {
+        try {
+            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = manager.getNotificationChannel(UPDATE_READY_CHANNEL_ID);
+                if (channel == null) {
+                    channel = new NotificationChannel(UPDATE_READY_CHANNEL_ID,
+                            "Update available", NotificationManager.IMPORTANCE_HIGH);
+                    channel.setDescription("Shows when an app update is downloaded and ready to install.");
+                    manager.createNotificationChannel(channel);
+                }
+            }
+            Intent launchIntent = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+            PendingIntent contentIntent = null;
+            if (launchIntent != null) {
+                launchIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    flags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                contentIntent = PendingIntent.getActivity(context, 0, launchIntent, flags);
+            }
+            int smallIcon = 0;
+            try {
+                smallIcon = context.getApplicationInfo().icon;
+            } catch (Exception ignored) {}
+            if (smallIcon == 0) smallIcon = android.R.drawable.ic_dialog_info;
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder = new Notification.Builder(context, UPDATE_READY_CHANNEL_ID);
+            } else {
+                builder = new Notification.Builder(context);
+            }
+            builder.setSmallIcon(smallIcon)
+                    .setContentTitle("Update available")
+                    .setContentText(resolveAppName(context) + " v" + newVersion + " is ready to install")
+                    .setOngoing(true)
+                    .setAutoCancel(false);
+            if (contentIntent != null) builder.setContentIntent(contentIntent);
+            manager.notify(UPDATE_READY_NOTIFICATION_ID, builder.build());
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to post update-ready notification", e);
+        }
+    }
+
+    private static void cancelUpdateReadyNotification(Context context) {
+        try {
+            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) manager.cancel(UPDATE_READY_NOTIFICATION_ID);
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * Opens the "Install unknown apps" setting for this app. Used by the
+     * background install path, where no Activity exists to host a dialog.
+     */
+    static void openUnknownSourcesSettings(Context context) {
+        try {
+            Intent settingsIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+            settingsIntent.setData(Uri.parse("package:" + context.getPackageName()));
+            settingsIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(settingsIntent);
+        } catch (Exception ex) {
+            try {
+                Intent genericIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                genericIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(genericIntent);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static void showReadyToInstallDialog(final Context context, final String newVersion, final File apkFile,
+                                                 final String currentVersion, final boolean isRebuild, final String assetName) {
+        if (!(context instanceof Activity) || ((Activity) context).isFinishing()) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && ((Activity) context).isDestroyed()) {
+            return;
+        }
 
         String title = "Install Update";
-        String message;
-        if (isRebuild) {
-            message = "An updated build of " + appName + " (v" + newVersion + ") Available\n\n" +
-                      "Tap 'Install' to update instantly with zero wait time.";
-        } else {
-            message = "A new version of " + appName + " (v" + newVersion + ") Available\n\n" +
-                      "Tap 'Install' to update instantly with zero wait time.";
-        }
+        String message = buildUpdateMessage(context, newVersion, isRebuild);
 
         try {
             AlertDialog installReadyDialog = new AlertDialog.Builder(context, getDialogTheme(context))
@@ -1286,7 +1433,13 @@ public class GitHubReleaseChecker {
         }
     }
 
-    private static void installApk(Context context, File apkFile) {
+    // Package-visible: called by UpdateOverlayPopup for the Install button
+    // of the overlay popup. Background-safe: from a non-Activity context no
+    // AlertDialog is ever shown (a dialog needs a window token); the
+    // "Install unknown apps" case opens Settings directly instead, and a
+    // launch failure is only logged — the overlay popup + notification stay
+    // up and the next background cycle / app open shows the popup again.
+    static void installApk(Context context, File apkFile) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 boolean canInstall = false;
@@ -1296,6 +1449,13 @@ public class GitHubReleaseChecker {
                     canInstall = false;
                 }
                 if (!canInstall) {
+                    if (!(context instanceof Activity)) {
+                        // Background (overlay popup): no Activity to host a
+                        // dialog — open the setting directly. Allowed from
+                        // the background: the app holds SYSTEM_ALERT_WINDOW.
+                        openUnknownSourcesSettings(context);
+                        return;
+                    }
                     AlertDialog installPermissionDialog = new AlertDialog.Builder(context, getDialogTheme(context))
                             .setTitle("Permission Required")
                             .setMessage("Please allow 'Install unknown apps' permission to install updates instantly.")
@@ -1381,14 +1541,19 @@ public class GitHubReleaseChecker {
 
         } catch (Exception e) {
             Log.e(TAG, "Install failed", e);
-            try {
-                AlertDialog installFailedDialog = new AlertDialog.Builder(context, getDialogTheme(context))
-                        .setTitle("Installation Failed")
-                        .setMessage("Failed to launch package installer: " + e.getMessage())
-                        .setPositiveButton("OK", null)
-                        .show();
-                styleDialogButtons(installFailedDialog);
-            } catch (Exception ignored) {}
+            // A dialog needs a live Activity; from the background there is
+            // none — the overlay popup + notification stay up, and the next
+            // background cycle / app open shows the popup again.
+            if (context instanceof Activity) {
+                try {
+                    AlertDialog installFailedDialog = new AlertDialog.Builder(context, getDialogTheme(context))
+                            .setTitle("Installation Failed")
+                            .setMessage("Failed to launch package installer: " + e.getMessage())
+                            .setPositiveButton("OK", null)
+                            .show();
+                    styleDialogButtons(installFailedDialog);
+                } catch (Exception ignored) {}
+            }
         }
     }
 
@@ -1498,7 +1663,7 @@ public class GitHubReleaseChecker {
         }
     }
 
-    private static int getDialogTheme(Context context) {
+    static int getDialogTheme(Context context) {
         try {
             int nightModeFlags = context.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
             if (nightModeFlags == android.content.res.Configuration.UI_MODE_NIGHT_YES) {
