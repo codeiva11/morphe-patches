@@ -459,6 +459,14 @@ public class GitHubReleaseChecker {
         if (packageName.contains("twitter") || packageName.contains("x.android")) {
             return "x-new";
         }
+        if (packageName.contains("GoogleCamera") || packageName.contains("googlecamera")
+                || packageName.contains("pixelcamera") || packageName.contains("pixel-camera")) {
+            // Pixel Camera (e.g. com.google.android.GoogleCamera.morphe):
+            // without this branch the prefix fell through to the raw package
+            // name, which no release asset contains — so the updater could
+            // never find a Pixel Camera update at all.
+            return "pixel-camera";
+        }
         return packageName;
     }
 
@@ -646,9 +654,27 @@ public class GitHubReleaseChecker {
         }
     }
 
+    private static boolean isPackageMatch(Context context, File apkFile) {
+        try {
+            PackageManager pm = context.getPackageManager();
+            PackageInfo info = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), 0);
+            if (info == null || info.packageName == null) return false;
+            return info.packageName.equals(context.getPackageName());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static boolean isVerifiedUpdateApk(Context context, File apkFile, String apkDownloadUrl) {
         if (!isValidApk(context, apkFile)) {
             Log.i(TAG, "Update APK failed validity check");
+            return false;
+        }
+        // All Morphe-AutoBuilds APKs share one signing key, so the signature
+        // check alone cannot tell apps apart: the package-name check is the
+        // only guard against installing another app's APK.
+        if (!isPackageMatch(context, apkFile)) {
+            Log.i(TAG, "Update APK package name does not match installed app, rejecting");
             return false;
         }
         if (!isSignatureMatch(context, apkFile)) {
@@ -1270,19 +1296,44 @@ public class GitHubReleaseChecker {
      * (Package-visible: used by {@link UpdateOverlayPopup}.)
      */
     static String resolveAppName(Context context) {
-        String appName = "YouTube";
+        String appName = null;
         try {
             CharSequence label = context.getPackageManager().getApplicationLabel(context.getApplicationInfo());
             if (label != null && label.length() > 0) {
                 appName = label.toString();
-            } else {
-                String pkg = context.getPackageName();
-                if (pkg != null && pkg.contains("music")) {
-                    appName = "YouTube Music";
-                }
             }
         } catch (Exception ignored) {}
+        if (appName == null) {
+            // Fall back to a display name derived from the package — never a
+            // hardcoded other app's name: the old "YouTube" default showed
+            // up in other apps' popups when the label lookup failed.
+            try {
+                appName = displayNameForPackage(context.getPackageName());
+            } catch (Exception ignored) {
+                appName = "Morphe";
+            }
+        }
         return appName;
+    }
+
+    private static String displayNameForPackage(String packageName) {
+        if (packageName == null || packageName.isEmpty()) return "Morphe";
+        if (packageName.contains("youtube.music") || packageName.contains("music")) return "YouTube Music";
+        if (packageName.contains("youtube")) return "YouTube";
+        if (packageName.contains("photos")) return "Google Photos";
+        if (packageName.contains("instagram")) return "Instagram";
+        if (packageName.contains("prime") || packageName.contains("avod")) return "Prime Video";
+        if (packageName.contains("protonmail") || packageName.contains("proton.mail")) return "Proton Mail";
+        if (packageName.contains("protonvpn") || packageName.contains("proton.vpn")) return "Proton VPN";
+        if (packageName.contains("facebook") || packageName.contains("katana")) return "Facebook";
+        if (packageName.contains("twitter") || packageName.contains("x.android")) return "X";
+        if (packageName.contains("GoogleCamera") || packageName.contains("googlecamera")
+                || packageName.contains("pixelcamera") || packageName.contains("pixel-camera")) {
+            return "Pixel Camera";
+        }
+        String last = packageName.substring(packageName.lastIndexOf('.') + 1);
+        if (last.isEmpty()) return packageName;
+        return Character.toUpperCase(last.charAt(0)) + last.substring(1);
     }
 
     /**
@@ -1522,7 +1573,18 @@ public class GitHubReleaseChecker {
             }
 
             if (uri == null) {
-                uri = Uri.fromFile(apkFile);
+                // No FileProvider URI could be built. file:// URIs are
+                // rejected on Android N+ (FileUriExposedException) and the
+                // updater's minSdk is 26, so never fall back to
+                // Uri.fromFile here: fail cleanly instead — the outer catch
+                // shows the "Installation Failed" dialog (or logs from the
+                // background) and the overlay popup + notification stay up
+                // for the next retry.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+                    uri = Uri.fromFile(apkFile);
+                } else {
+                    throw new IOException("Could not create a shareable URI for the update file");
+                }
             }
 
             intent.setDataAndType(uri, "application/vnd.android.package-archive");
