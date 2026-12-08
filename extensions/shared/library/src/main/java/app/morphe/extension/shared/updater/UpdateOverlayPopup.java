@@ -311,6 +311,14 @@ public class UpdateOverlayPopup {
      * popup still appears on the next app open and the ongoing notification
      * stays in the shade. No-op if already granted or if prompted within
      * the last 24 hours.
+     *
+     * <p>Restricted settings (Android 13+): a sideloaded app cannot turn the
+     * toggle on at all — Android shows "App was denied access" — until the
+     * user first enables "Allow restricted settings" from the app's App info
+     * screen (⋮ menu). No code can bypass that OS restriction, so this prompt
+     * explains the step and offers an "App info" button that opens the app's
+     * App info screen directly, next to the "Allow" button that opens the
+     * overlay-permission page itself.</p>
      */
     public static void maybePromptOverlayPermission(final Activity activity) {
         if (activity == null || activity.isFinishing()) return;
@@ -324,7 +332,7 @@ public class UpdateOverlayPopup {
 
             AlertDialog dialog = new AlertDialog.Builder(activity, GitHubReleaseChecker.getDialogTheme(activity))
                     .setTitle("Show updates over other apps")
-                    .setMessage("To show the update popup immediately — even on the home screen or while you use another app — allow this app to 'Display over other apps'.\n\nYou only need to do this once. Until then, updates will only pop up when you open the app.")
+                    .setMessage("To show the update popup immediately — even on the home screen or while you use another app — allow this app to 'Display over other apps'.\n\nIf Android shows 'App was denied access', first allow its restricted settings: open App info → ⋮ → 'Allow restricted settings', then turn the toggle on.\n\nYou only need to do this once. Until then, updates will only pop up when you open the app.")
                     .setPositiveButton("Allow", (d, which) -> {
                         try {
                             Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -333,6 +341,16 @@ public class UpdateOverlayPopup {
                             activity.startActivity(intent);
                         } catch (Exception e) {
                             Log.e(TAG, "Failed to open overlay permission settings", e);
+                        }
+                    })
+                    .setNeutralButton("App info", (d, which) -> {
+                        try {
+                            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:" + activity.getPackageName()));
+                            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            activity.startActivity(intent);
+                        } catch (Exception e) {
+                            Log.e(TAG, "Failed to open app info settings", e);
                         }
                     })
                     .setNegativeButton("Later", null)

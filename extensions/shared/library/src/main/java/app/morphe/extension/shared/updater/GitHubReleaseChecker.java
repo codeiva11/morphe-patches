@@ -85,7 +85,11 @@ public class GitHubReleaseChecker {
     // the onCreate hook prompts for it). Until it is granted, the popup
     // still appears on the next app open, and an ongoing notification (no
     // POST_NOTIFICATIONS declared; best-effort on Android 13+) stays in the
-    // shade until the update is installed.
+    // shade until the update is installed. On Android 13+ a sideloaded app
+    // cannot turn the toggle on until "Allow restricted settings" is enabled
+    // from its App info screen (⋮ menu) — no code can bypass that OS
+    // restriction, so the prompt guides the user there (see
+    // UpdateOverlayPopup.maybePromptOverlayPermission: "App info" button).
     private static final int BACKGROUND_JOB_ID = 0x4D4F5250; // 'MORP'
     private static final long BACKGROUND_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L; // 6 hours
     private static final String BACKGROUND_PREFS_NAME = "morphe_updater";
