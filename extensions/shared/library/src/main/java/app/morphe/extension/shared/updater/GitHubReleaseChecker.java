@@ -473,6 +473,18 @@ public class GitHubReleaseChecker {
         if (packageName.contains("twitter") || packageName.contains("x.android")) {
             return "x-new";
         }
+        if (packageName.contains("chatgpt")) {
+            return "chatgpt";
+        }
+        if (packageName.contains("whatsapp")) {
+            return "whatsapp";
+        }
+        if (packageName.contains("sonyliv")) {
+            return "sonyliv";
+        }
+        if (packageName.contains("hotstar")) {
+            return "jiohotstar";
+        }
         if (packageName.contains("GoogleCamera") || packageName.contains("googlecamera")
                 || packageName.contains("pixelcamera") || packageName.contains("pixel-camera")) {
             // Pixel Camera (e.g. com.google.android.GoogleCamera.morphe):
@@ -1391,6 +1403,10 @@ public class GitHubReleaseChecker {
         if (packageName.contains("protonvpn") || packageName.contains("proton.vpn")) return "Proton VPN";
         if (packageName.contains("facebook") || packageName.contains("katana")) return "Facebook";
         if (packageName.contains("twitter") || packageName.contains("x.android")) return "X";
+        if (packageName.contains("chatgpt")) return "ChatGPT";
+        if (packageName.contains("whatsapp")) return "WhatsApp";
+        if (packageName.contains("sonyliv")) return "SonyLIV";
+        if (packageName.contains("hotstar")) return "JioHotstar";
         if (packageName.contains("GoogleCamera") || packageName.contains("googlecamera")
                 || packageName.contains("pixelcamera") || packageName.contains("pixel-camera")) {
             return "Pixel Camera";
@@ -1599,40 +1615,46 @@ public class GitHubReleaseChecker {
             Uri uri = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                try {
-                    Class<?> fpClass = Class.forName("androidx.core.content.FileProvider");
-                    Method getUriMethod = null;
+                String morpheAuth = context.getPackageName() + ".morphe.updater.provider";
+                if (MorpheUpdateFileProvider.isRegistered(context, morpheAuth)) {
+                    uri = MorpheUpdateFileProvider.getUriForFile(morpheAuth, apkFile);
+                }
+                if (uri == null) {
                     try {
-                        getUriMethod = fpClass.getMethod("getUriForFile", Context.class, String.class, File.class);
-                    } catch (NoSuchMethodException e) {
-                        for (Method m : fpClass.getDeclaredMethods()) {
-                            if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
-                                    && m.getReturnType() == Uri.class
-                                    && m.getParameterTypes().length == 3
-                                    && m.getParameterTypes()[0] == Context.class
-                                    && m.getParameterTypes()[1] == String.class
-                                    && m.getParameterTypes()[2] == File.class) {
-                                getUriMethod = m;
-                                getUriMethod.setAccessible(true);
-                                break;
+                        Class<?> fpClass = Class.forName("androidx.core.content.FileProvider");
+                        Method getUriMethod = null;
+                        try {
+                            getUriMethod = fpClass.getMethod("getUriForFile", Context.class, String.class, File.class);
+                        } catch (NoSuchMethodException e) {
+                            for (Method m : fpClass.getDeclaredMethods()) {
+                                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                                        && m.getReturnType() == Uri.class
+                                        && m.getParameterTypes().length == 3
+                                        && m.getParameterTypes()[0] == Context.class
+                                        && m.getParameterTypes()[1] == String.class
+                                        && m.getParameterTypes()[2] == File.class) {
+                                    getUriMethod = m;
+                                    getUriMethod.setAccessible(true);
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (getUriMethod != null) {
-                        String[] authorities = new String[] {
-                            context.getPackageName() + ".fileprovider",
-                            context.getPackageName() + ".morphe.updater.provider",
-                            context.getPackageName() + ".provider"
-                        };
-                        for (String auth : authorities) {
-                            try {
-                                uri = (Uri) getUriMethod.invoke(null, context, auth, apkFile);
-                                if (uri != null) break;
-                            } catch (Exception ignored) {}
+                        if (getUriMethod != null) {
+                            String[] authorities = new String[] {
+                                context.getPackageName() + ".fileprovider",
+                                morpheAuth,
+                                context.getPackageName() + ".provider"
+                            };
+                            for (String auth : authorities) {
+                                try {
+                                    uri = (Uri) getUriMethod.invoke(null, context, auth, apkFile);
+                                    if (uri != null) break;
+                                } catch (Exception ignored) {}
+                            }
                         }
+                    } catch (Exception ex) {
+                        Log.e(TAG, "FileProvider reflection failed", ex);
                     }
-                } catch (Exception ex) {
-                    Log.e(TAG, "FileProvider reflection failed", ex);
                 }
             }
 

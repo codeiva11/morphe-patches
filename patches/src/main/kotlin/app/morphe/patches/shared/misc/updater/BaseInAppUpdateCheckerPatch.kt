@@ -5,7 +5,9 @@ import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.patch.BytecodePatchBuilder
 import app.morphe.patcher.patch.Patch
 import app.morphe.patcher.patch.bytecodePatch
+import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.resourcePatch
+import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.patch.stringOption
 
 internal fun inAppUpdateCheckerResourcePatch() = resourcePatch {
@@ -44,6 +46,32 @@ internal fun inAppUpdateCheckerResourcePatch() = resourcePatch {
     }
 }
 
+private fun inAppUpdateCheckerProviderPatch() = patch {
+    finalize {
+        // Register MorpheUpdateFileProvider after Clone app / MicroG finalize
+        // so the authority always matches the final runtime package name.
+        resourceXml("AndroidManifest.xml").use { manifest ->
+            val pkg = manifest.root.attribute("package") ?: return@use
+            val application = manifest.elements("application").firstOrNull() ?: return@use
+            val providerName = "app.morphe.extension.shared.updater.MorpheUpdateFileProvider"
+            val authority = "$pkg.morphe.updater.provider"
+            val existing = manifest.elements("provider").firstOrNull {
+                it.attribute("android:name") == providerName
+            }
+            if (existing != null) {
+                existing.setAttribute("android:authorities", authority)
+            } else {
+                application.appendChild("provider") {
+                    setAttribute("android:name", providerName)
+                    setAttribute("android:authorities", authority)
+                    setAttribute("android:exported", "false")
+                    setAttribute("android:grantUriPermissions", "true")
+                }
+            }
+        }
+    }
+}
+
 fun inAppUpdateCheckerPatch(
     mainActivityOnCreateFingerprint: Fingerprint,
     extensionPatch: Patch,
@@ -70,6 +98,7 @@ fun inAppUpdateCheckerPatch(
     block()
 
     dependsOn(inAppUpdateCheckerResourcePatch())
+    dependsOn(inAppUpdateCheckerProviderPatch())
     dependsOn(extensionPatch)
 
     val releaseApiUrl = stringOption(
