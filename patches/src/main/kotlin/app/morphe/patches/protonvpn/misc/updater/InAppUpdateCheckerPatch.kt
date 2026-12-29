@@ -1,5 +1,6 @@
 package app.morphe.patches.protonvpn.misc.updater
 
+import app.morphe.patcher.patch.Compatibility
 import app.morphe.patches.protonvpn.misc.extension.sharedExtensionPatch
 import app.morphe.patches.protonvpn.shared.ProtonVpnActivityOnCreateFingerprint
 import app.morphe.patches.shared.misc.updater.inAppUpdateCheckerPatch
@@ -16,4 +17,12 @@ val inAppUpdateCheckerPatch = inAppUpdateCheckerPatch(
     // proved it: 12.46.1 fine, 12.48.1 broken, patcher still logs "Applied").
     // The wide move is safe at method entry, so use it before it breaks.
     useWideContextMove = true,
-)
+) {
+    compatibleWith(
+        Compatibility(
+            packageName = "ch.protonvpn.android",
+            name = "Proton VPN",
+            formFactor = null,
+        )
+    )
+}

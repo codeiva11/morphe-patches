@@ -1,5 +1,6 @@
 package app.morphe.patches.protonmail.misc.updater
 
+import app.morphe.patcher.patch.Compatibility
 import app.morphe.patches.protonmail.misc.extension.sharedExtensionPatch
 import app.morphe.patches.protonmail.shared.ProtonMailActivityOnCreateFingerprint
 import app.morphe.patches.shared.misc.updater.inAppUpdateCheckerPatch
@@ -17,4 +18,12 @@ val inAppUpdateCheckerPatch = inAppUpdateCheckerPatch(
     // (only the const-string survived, no call site). Copy the Context into
     // the low register v1 first with move-object/16.
     useWideContextMove = true,
-)
+) {
+    compatibleWith(
+        Compatibility(
+            packageName = "ch.protonmail.android",
+            name = "Proton Mail",
+            formFactor = null,
+        )
+    )
+}

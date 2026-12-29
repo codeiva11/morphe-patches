@@ -1,5 +1,6 @@
 package app.morphe.patches.xnew.misc.updater
 
+import app.morphe.patcher.patch.Compatibility
 import app.morphe.patches.xnew.misc.extension.sharedExtensionPatch
 import app.morphe.patches.xnew.shared.XActivityOnCreateFingerprint
 import app.morphe.patches.shared.misc.updater.inAppUpdateCheckerPatch
@@ -17,4 +18,12 @@ val inAppUpdateCheckerPatch = inAppUpdateCheckerPatch(
     // rejected and the hook lands half-applied while the patcher still logs
     // "Applied". Copy the Context into the low register v1 first.
     useWideContextMove = true,
-)
+) {
+    compatibleWith(
+        Compatibility(
+            packageName = "com.twitter.android",
+            name = "X",
+            formFactor = null,
+        )
+    )
+}

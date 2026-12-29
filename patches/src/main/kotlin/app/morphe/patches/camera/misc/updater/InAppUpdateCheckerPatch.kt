@@ -1,5 +1,6 @@
 package app.morphe.patches.camera.misc.updater
 
+import app.morphe.patcher.patch.Compatibility
 import app.morphe.patches.camera.misc.extension.sharedExtensionPatch
 import app.morphe.patches.camera.shared.CameraActivityOnCreateFingerprint
 import app.morphe.patches.shared.misc.updater.inAppUpdateCheckerPatch
@@ -16,4 +17,12 @@ val inAppUpdateCheckerPatch = inAppUpdateCheckerPatch(
     // fail the same way (X-new: 12.46.1 fine, 12.48.1 broken at v18, patcher
     // still logs "Applied"). The wide move is safe at method entry.
     useWideContextMove = true,
-)
+) {
+    compatibleWith(
+        Compatibility(
+            packageName = "com.google.android.GoogleCamera",
+            name = "Pixel Camera",
+            formFactor = null,
+        )
+    )
+}

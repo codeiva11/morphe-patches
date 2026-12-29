@@ -217,8 +217,21 @@ jobs:
           chmod +x ./gradlew
           # Verify strings and patch tests before pushing sync commit to main
           ./gradlew :patches:checkStringResources :patches:test --no-daemon -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
-          # Build all extensions + patches; run :patches:buildAndroid last so DEX is packaged into .mpp
-          ./gradlew build -x test -x lint -x lintVitalRelease --stacktrace -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
+          # Build all extensions + patches and regenerate patches-list.json BEFORE buildAndroid,
+          # because buildAndroid merges DEX files into the .mpp in place and must run last.
+          ./gradlew build :patches:generatePatchesList -x test -x lint -x lintVitalRelease --stacktrace -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
+          VERSION=$(grep -E '^version\s*=' gradle.properties | head -n1 | cut -d'=' -f2- | tr -d '[:space:]')
+          if [ -n "$VERSION" ] && [ -f patches-list.json ]; then
+            jq --arg v "$VERSION" '.version = $v' patches-list.json > patches-list.json.tmp && mv patches-list.json.tmp patches-list.json
+          fi
+          if ! git diff --quiet -- patches-list.json; then
+            git add patches-list.json
+            if [ "$(git rev-parse HEAD)" != "${{ steps.sync.outputs.local_head }}" ]; then
+              git commit --amend --no-edit
+            else
+              git commit -m "chore: update patches-list.json with fork patches"
+            fi
+          fi
           ./gradlew :patches:buildAndroid --stacktrace -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
 
       - name: Push Verified Sync to Main
