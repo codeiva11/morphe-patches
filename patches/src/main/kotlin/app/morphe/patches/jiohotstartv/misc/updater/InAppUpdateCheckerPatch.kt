@@ -1,6 +1,7 @@
 package app.morphe.patches.jiohotstartv.misc.updater
 
 import app.morphe.patcher.patch.Compatibility
+import app.morphe.patcher.patch.FormFactor
 import app.morphe.patches.jiohotstartv.misc.extension.sharedExtensionPatch
 import app.morphe.patches.jiohotstartv.shared.JioHotstarTvActivityOnCreateFingerprint
 import app.morphe.patches.shared.misc.updater.inAppUpdateCheckerPatch
@@ -19,17 +20,12 @@ val inAppUpdateCheckerPatch = inAppUpdateCheckerPatch(
         Compatibility(
             packageName = "in.startv.hotstar",
             name = "JioHotstar",
-            formFactor = null,
+            formFactor = FormFactor.TV,
         ),
         Compatibility(
             packageName = "in.startv.hotstar.tv.morphe",
             name = "JioHotstar",
-            formFactor = null,
-        ),
-        Compatibility(
-            packageName = "in.startv.hotstar.morphe",
-            name = "JioHotstar",
-            formFactor = null,
+            formFactor = FormFactor.TV,
         ),
     )
 }

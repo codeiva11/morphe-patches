@@ -9,7 +9,9 @@ GPLv3 Section 7b: Preservation of User Notices
 All derivative works (source code and binaries) must include this
 NOTICE text and provide it to the software user.
 
-Portions of this software are provided "AS IS" by the Morphe software project.
+Portions of this software are provided "AS IS" by the Morphe software project,
+the brokenn-patches project (https://github.com/vippium/brokenn-patches), and
+the aapam-patches project (https://github.com/WZSE/aapam-patches).
 Any express or implied warranties, including the implied warranties of
 merchantability and fitness for a particular purpose, are disclaimed.
 

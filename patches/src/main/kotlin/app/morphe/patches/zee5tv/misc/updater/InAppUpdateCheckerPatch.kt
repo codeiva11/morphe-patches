@@ -1,6 +1,7 @@
 package app.morphe.patches.zee5tv.misc.updater
 
 import app.morphe.patcher.patch.Compatibility
+import app.morphe.patcher.patch.FormFactor
 import app.morphe.patches.shared.misc.updater.inAppUpdateCheckerPatch
 import app.morphe.patches.zee5tv.misc.extension.sharedExtensionPatch
 import app.morphe.patches.zee5tv.shared.Zee5TvActivityOnCreateFingerprint
@@ -19,7 +20,7 @@ val inAppUpdateCheckerPatch = inAppUpdateCheckerPatch(
         Compatibility(
             packageName = "com.graymatrix.did",
             name = "ZEE5 Android TV",
-            formFactor = null,
+            formFactor = FormFactor.TV,
         )
     )
 }

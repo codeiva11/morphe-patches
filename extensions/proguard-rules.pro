@@ -6,6 +6,12 @@
 -keep class !app.morphe.extension.youtube.innertube.**,app.morphe.** {
   *;
 }
+-keep class app.brokenn.extension.** {
+  *;
+}
+-keep class app.aapam.extension.** {
+  *;
+}
 -keepclassmembers class app.morphe.extension.youtube.innertube.** extends com.google.protobuf.GeneratedMessageLite {
   <fields>;
 }
