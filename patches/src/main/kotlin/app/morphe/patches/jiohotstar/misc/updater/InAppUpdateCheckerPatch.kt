@@ -13,6 +13,7 @@ val inAppUpdateCheckerPatch = inAppUpdateCheckerPatch(
     description = "Checks for newer JioHotstar releases on GitHub and silently pre-downloads them for instant installation.",
     default = false,
     useWideContextMove = true,
+    appPrefix = "jiohotstar",
 ) {
     compatibleWith(
         Compatibility(

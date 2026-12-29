@@ -46,10 +46,11 @@ internal fun inAppUpdateCheckerResourcePatch() = resourcePatch {
     }
 }
 
-private fun inAppUpdateCheckerProviderPatch() = patch {
+private fun inAppUpdateCheckerManifestPatch(appPrefix: String? = null) = patch {
     finalize {
-        // Register MorpheUpdateFileProvider after Clone app / MicroG finalize
-        // so the authority always matches the final runtime package name.
+        // Register MorpheUpdateFileProvider and optional APP_PREFIX metadata after
+        // Clone app / MicroG finalize so the authority always matches the final
+        // runtime package name.
         resourceXml("AndroidManifest.xml").use { manifest ->
             val pkg = manifest.root.attribute("package") ?: return@use
             val application = manifest.elements("application").firstOrNull() ?: return@use
@@ -66,6 +67,20 @@ private fun inAppUpdateCheckerProviderPatch() = patch {
                     setAttribute("android:authorities", authority)
                     setAttribute("android:exported", "false")
                     setAttribute("android:grantUriPermissions", "true")
+                }
+            }
+            if (!appPrefix.isNullOrBlank()) {
+                val metaName = "app.morphe.updater.APP_PREFIX"
+                val existingMeta = manifest.elements("meta-data").firstOrNull {
+                    it.attribute("android:name") == metaName
+                }
+                if (existingMeta != null) {
+                    existingMeta.setAttribute("android:value", appPrefix)
+                } else {
+                    application.appendChild("meta-data") {
+                        setAttribute("android:name", metaName)
+                        setAttribute("android:value", appPrefix)
+                    }
                 }
             }
         }
@@ -89,6 +104,7 @@ fun inAppUpdateCheckerPatch(
     // const-string v0 already relies on. Default false keeps the other
     // apps' injected bytecode unchanged.
     useWideContextMove: Boolean = false,
+    appPrefix: String? = null,
     block: BytecodePatchBuilder.() -> Unit = {},
 ) = bytecodePatch(
     name = name,
@@ -98,7 +114,7 @@ fun inAppUpdateCheckerPatch(
     block()
 
     dependsOn(inAppUpdateCheckerResourcePatch())
-    dependsOn(inAppUpdateCheckerProviderPatch())
+    dependsOn(inAppUpdateCheckerManifestPatch(appPrefix))
     dependsOn(extensionPatch)
 
     val releaseApiUrl = stringOption(

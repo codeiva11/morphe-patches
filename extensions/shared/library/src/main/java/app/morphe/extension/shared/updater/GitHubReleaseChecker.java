@@ -59,6 +59,7 @@ public class GitHubReleaseChecker {
 
     private static final String TAG = "MorpheUpdater";
     private static final String DEFAULT_RELEASES_URL = "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest";
+    private static final String META_APP_PREFIX = "app.morphe.updater.APP_PREFIX";
     private static boolean hasCheckedThisSession = false;
     private static final AtomicBoolean isSilentDownloading = new AtomicBoolean(false);
 
@@ -324,8 +325,7 @@ public class GitHubReleaseChecker {
                         return;
                     }
 
-                    String currentPackageName = context.getPackageName();
-                    String appPrefix = resolveAppPrefix(currentPackageName);
+                    String appPrefix = resolveAppPrefix(context);
                     if (appPrefix == null) {
                         signalFinished.run();
                         return;
@@ -353,9 +353,10 @@ public class GitHubReleaseChecker {
                     }
 
                     PackageInfo pInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
-                    String currentVersion = pInfo.versionName != null
-                            ? pInfo.versionName.replaceAll("[^0-9.]", "").replaceAll("^\\.|\\.$", "")
-                            : "0.0.0";
+                    String currentVersion = normalizeVersionString(pInfo.versionName);
+                    if (currentVersion.isEmpty()) {
+                        currentVersion = "0.0.0";
+                    }
 
                     if (extractedLatestVersion == null || extractedLatestVersion.isEmpty()) {
                         String tagName = releaseJson.optString("tag_name", "");
@@ -435,6 +436,25 @@ public class GitHubReleaseChecker {
         }).start();
     }
 
+    private static String resolveAppPrefix(Context context) {
+        if (context != null) {
+            try {
+                android.content.pm.ApplicationInfo ai = context.getPackageManager().getApplicationInfo(
+                        context.getPackageName(), PackageManager.GET_META_DATA);
+                if (ai != null && ai.metaData != null) {
+                    String metaPrefix = ai.metaData.getString(META_APP_PREFIX);
+                    if (metaPrefix != null) {
+                        metaPrefix = metaPrefix.trim();
+                        if (!metaPrefix.isEmpty()) {
+                            return metaPrefix;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return resolveAppPrefix(context != null ? context.getPackageName() : null);
+    }
+
     private static String resolveAppPrefix(String packageName) {
         if (packageName == null) return null;
 
@@ -457,6 +477,9 @@ public class GitHubReleaseChecker {
         }
         if (packageName.contains("instagram")) {
             return "instagram";
+        }
+        if (packageName.contains("livingroom")) {
+            return "prime-video-tv";
         }
         if (packageName.contains("prime") || packageName.contains("avod")) {
             return "prime-video";
@@ -485,6 +508,9 @@ public class GitHubReleaseChecker {
         if (packageName.contains("hotstar")) {
             return "jiohotstar";
         }
+        if (packageName.contains("zee5") || packageName.contains("graymatrix")) {
+            return "zee5";
+        }
         if (packageName.contains("GoogleCamera") || packageName.contains("googlecamera")
                 || packageName.contains("pixelcamera") || packageName.contains("pixel-camera")) {
             // Pixel Camera (e.g. com.google.android.GoogleCamera.morphe):
@@ -494,6 +520,33 @@ public class GitHubReleaseChecker {
             return "pixel-camera";
         }
         return packageName;
+    }
+
+    private static boolean matchesAppPrefix(String assetName, String appPrefix) {
+        if (assetName == null || appPrefix == null || appPrefix.isEmpty()) {
+            return false;
+        }
+        String prefix = appPrefix + "-";
+        if (!assetName.startsWith(prefix)) {
+            return false;
+        }
+        String rest = assetName.substring(prefix.length());
+        return rest.startsWith("universal-")
+                || rest.startsWith("arm64-v8a-")
+                || rest.startsWith("armeabi-v7a-")
+                || rest.startsWith("armeabi-")
+                || rest.startsWith("x86_64-")
+                || rest.startsWith("x86-")
+                || rest.startsWith("noarch-")
+                || (rest.length() >= 2 && rest.charAt(0) == 'v' && Character.isDigit(rest.charAt(1)));
+    }
+
+    private static String normalizeVersionString(String raw) {
+        if (raw == null) return "";
+        // Preserve segment boundary for versions such as "6.24.15+v16.0.1.422-allAbis"
+        // so "+v16" becomes ".16" instead of smashing "15" + "16" into "1516".
+        String normalized = raw.replaceAll("(?i)\\+v", ".");
+        return normalized.replaceAll("[^0-9.]", "").replaceAll("^\\.|\\.$", "");
     }
 
     private static JSONObject findBestMatchingAsset(JSONArray assets, String appPrefix, String primaryAbi) {
@@ -515,18 +568,7 @@ public class GitHubReleaseChecker {
                 continue;
             }
 
-            boolean matchesApp = false;
-            if ("youtube".equals(appPrefix)) {
-                if (name.startsWith("youtube-") && !name.startsWith("youtube-music-")) {
-                    matchesApp = true;
-                }
-            } else {
-                if (name.startsWith(appPrefix + "-") || name.contains(appPrefix)) {
-                    matchesApp = true;
-                }
-            }
-
-            if (!matchesApp) continue;
+            if (!matchesAppPrefix(name, appPrefix)) continue;
 
             if (name.contains(primaryAbi)) {
                 abiMatch = asset;
@@ -545,10 +587,10 @@ public class GitHubReleaseChecker {
 
     private static String extractVersionFromAssetName(String assetName) {
         if (assetName == null) return null;
-        Pattern p = Pattern.compile("-v([0-9]+(?:\\.[0-9]+)+)");
+        Pattern p = Pattern.compile("-v([0-9]+(?:\\.[0-9]+)+(?:\\+[vV][0-9]+(?:\\.[0-9]+)+)?)");
         Matcher m = p.matcher(assetName);
         if (m.find()) {
-            return m.group(1);
+            return normalizeVersionString(m.group(1));
         }
         return null;
     }
@@ -1407,6 +1449,8 @@ public class GitHubReleaseChecker {
         if (packageName.contains("whatsapp")) return "WhatsApp";
         if (packageName.contains("sonyliv")) return "SonyLIV";
         if (packageName.contains("hotstar")) return "JioHotstar";
+        if (packageName.contains("livingroom")) return "Prime Video";
+        if (packageName.contains("zee5") || packageName.contains("graymatrix")) return "ZEE5";
         if (packageName.contains("GoogleCamera") || packageName.contains("googlecamera")
                 || packageName.contains("pixelcamera") || packageName.contains("pixel-camera")) {
             return "Pixel Camera";
