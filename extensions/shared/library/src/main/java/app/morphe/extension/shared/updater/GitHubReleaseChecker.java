@@ -377,6 +377,14 @@ public class GitHubReleaseChecker {
                         }
                     }
 
+                    // A rolling release recreation re-uploads unchanged APKs and bumps
+                    // their GitHub updated_at timestamp. Verify the installed APK's SHA-256
+                    // against the published sidecar before treating a timestamp bump as
+                    // a real rebuild, avoiding false "Build Update Available" prompts.
+                    if (!isNewerVer && isNewerBuild && isInstalledApkIdentical(context, pInfo, downloadUrl)) {
+                        isNewerBuild = false;
+                    }
+
                     if (isNewerVer || isNewerBuild) {
                         final String finalDownloadUrl = downloadUrl;
                         final String finalCurrentVersion = currentVersion;
@@ -698,6 +706,39 @@ public class GitHubReleaseChecker {
             Log.i(TAG, "No digest published for this update, signature check passed");
         }
         return true;
+    }
+
+    /**
+     * Checks whether the currently installed standalone APK is already byte-for-byte
+     * identical to the release asset's published {@code .sha256} sidecar.
+     *
+     * <p>Returns {@code false} (fail-open to normal update handling) if the installed
+     * app uses split APKs, its base APK cannot be read, or no {@code .sha256} sidecar
+     * is published.</p>
+     */
+    private static boolean isInstalledApkIdentical(Context context, PackageInfo pInfo, String apkDownloadUrl) {
+        try {
+            if (apkDownloadUrl == null) return false;
+            android.content.pm.ApplicationInfo appInfo = (pInfo != null && pInfo.applicationInfo != null)
+                    ? pInfo.applicationInfo : context.getApplicationInfo();
+            if (appInfo == null || appInfo.sourceDir == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
+                    && appInfo.splitSourceDirs != null && appInfo.splitSourceDirs.length > 0) {
+                return false;
+            }
+            File installedApk = new File(appInfo.sourceDir);
+            if (!installedApk.isFile() || !installedApk.canRead()) return false;
+            String expectedDigest = fetchExpectedDigest(apkDownloadUrl);
+            if (expectedDigest == null) return false;
+            String installedDigest = computeSha256(installedApk);
+            if (expectedDigest.equals(installedDigest)) {
+                Log.i(TAG, "Installed APK SHA-256 matches latest release asset; skipping identical rebuild");
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static void showUpdateDialog(final Context context, final String newVersion, final String downloadUrl,
