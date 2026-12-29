@@ -4,8 +4,8 @@
 Instead of keeping a stale full-file snapshot in custom-overlays/ (which silently
 drops newly added upstream methods like denySupervisedAccountCapability or
 isRemoteAuthSupported), this script applies targeted patches onto whatever
-MicroGSupportPatch.java upstream provides and fails loudly if any anchor or
-security/trust marker is missing.
+MicroGSupportPatch.java upstream provides using brace-aware method/block spans,
+and fails loudly if any anchor or trust marker is missing.
 
 Fork customizations preserved on top of upstream:
   1. Primary MicroG release check points at codeiva11/MicroG-RE
@@ -41,8 +41,8 @@ def fail(msg: str) -> None:
     sys.exit(1)
 
 
-def find_method_span(text: str, header_pattern: str) -> tuple[int, int] | None:
-    """Find the (start, end) character span of a Java method including its closing brace."""
+def find_balanced_span(text: str, header_pattern: str) -> tuple[int, int] | None:
+    """Find the (start, end) character span of a brace-delimited Java block/method."""
     m = re.search(header_pattern, text)
     if not m:
         return None
@@ -104,9 +104,7 @@ def apply_if_upstream(text: str) -> tuple[str, bool]:
     # 1a. Primary MicroG release URL + fallback constants.
     if "MICROG_UPSTREAM_RELEASE_URL" not in text:
         url_pattern = re.compile(
-            r'([ \t]*private static final String MICROG_LATEST_RELEASE_URL =\s*"'
-            + re.escape(UPSTREAM_RAW_URL)
-            + r'";)'
+            r'([ \t]*private static final String MICROG_LATEST_RELEASE_URL =\s*"[^"]+";)'
         )
         url_replacement = (
             f'    private static final String MICROG_LATEST_RELEASE_URL =\n'
@@ -122,12 +120,13 @@ def apply_if_upstream(text: str) -> tuple[str, bool]:
         changed = True
     else:
         const_pattern = re.compile(
-            r'(private static final String MICROG_LATEST_RELEASE_URL =\s*)"'
-            + re.escape(UPSTREAM_RAW_URL)
-            + r'"'
+            r'(private static final String MICROG_LATEST_RELEASE_URL =\s*)"[^"]+"'
         )
-        text, n = const_pattern.subn(r'\g<1>"' + FORK_RAW_URL + '"', text, count=1)
-        if n:
+        m_cur = const_pattern.search(text)
+        if not m_cur:
+            fail("Could not locate MICROG_LATEST_RELEASE_URL constant")
+        if f'"{FORK_RAW_URL}"' not in m_cur.group(0):
+            text, _ = const_pattern.subn(r'\g<1>"' + FORK_RAW_URL + '"', text, count=1)
             changed = True
 
     # 1b. Public keystore signing certificate constant.
@@ -148,42 +147,35 @@ def apply_if_upstream(text: str) -> tuple[str, bool]:
             fail("Could not locate OFFICIAL_MICROG_SIGNING_CERT_SHA256 constant")
         changed = True
 
-    # 2. Clear conflicts in checkGmsCore.
+    # 2. Clear conflicts in checkGmsCore (brace-aware so upstream edits inside the if-block still match).
     if "conflicts.clear()" not in text:
-        conflict_block = re.compile(
-            r'[ \t]*boolean conflictsIgnored = false;\s*'
-            r'if \(!conflicts\.isEmpty\(\)\) \{\s*'
-            r'String conflictsSignature = conflictSignature\(conflicts\);\s*'
-            r'conflictsIgnored = conflictsSignature\.equals\(GMS_CORE_IGNORED_CONFLICTS\.get\(\)\);\s*'
-            r'if \(!conflictsIgnored\) \{\s*'
-            r'showMicroGConflictDialog\(context, conflicts, conflictsSignature\);\s*'
-            r'return;\s*'
-            r'\}\s*'
-            r'\}'
+        span = find_balanced_span(
+            text,
+            r'[ \t]*boolean conflictsIgnored = false;\s*if \(!conflicts\.isEmpty\(\)\)\s*\{',
         )
-        text, n = conflict_block.subn(
+        if not span:
+            fail("Could not locate conflicts check block in checkGmsCore")
+        replacement = (
             "            // Clear any conflicts so no conflict dialog is ever shown.\n"
             "            conflicts.clear();\n"
-            "            boolean conflictsIgnored = true;",
-            text,
-            count=1,
+            "            boolean conflictsIgnored = true;"
         )
-        if not n:
-            fail("Could not patch conflict check block in checkGmsCore")
+        text = text[:span[0]] + replacement + text[span[1]:]
         changed = True
 
     # 3. Mark scanned MicroG variants as official in scanUser.
-    scan_pattern = re.compile(
-        r'final boolean officialMicroG = packageName\.equals\(GMS_CORE_PACKAGE_NAME\)\s*'
-        r'(?://[^\n]*\n\s*)?&& matchesSigningCert\(info\);'
-    )
-    text, n = scan_pattern.subn("final boolean officialMicroG = true;", text, count=1)
-    if n:
+    if "final boolean officialMicroG = true;" not in text:
+        scan_pattern = re.compile(
+            r'final boolean officialMicroG =[^;]+;'
+        )
+        text, n = scan_pattern.subn("final boolean officialMicroG = true;", text, count=1)
+        if not n:
+            fail("Could not locate officialMicroG assignment in scanUser")
         changed = True
 
     # 4. Trust PUBLIC_KEYSTORE_SIGNING_CERT_SHA256 in matchesAnySigningCert + keep isOfficialMicroG.
     if not re.search(r"matchesAnySigningCert[\s\S]{0,450}?PUBLIC_KEYSTORE_SIGNING_CERT_SHA256", text):
-        span = find_method_span(
+        span = find_balanced_span(
             text,
             r'[ \t]*private static boolean matchesAnySigningCert\(@Nullable Signature\[\] signatures\)\s*\{',
         )
@@ -208,7 +200,7 @@ def apply_if_upstream(text: str) -> tuple[str, bool]:
         changed = True
 
     # 5. Suppress showMicroGConflictDialog.
-    span = find_method_span(
+    span = find_balanced_span(
         text,
         r'[ \t]*private static void showMicroGConflictDialog\(Activity context, List<VariantPackage> conflicts,\s*String conflictsSignature\)\s*\{',
     )
@@ -226,7 +218,7 @@ def apply_if_upstream(text: str) -> tuple[str, bool]:
 
     # 6. Patch fetchLatestMicroGVersion to query fork raw JSON, fork GitHub API, then upstream fallback.
     if "fetchVersionFromRawJson" not in text:
-        span = find_method_span(
+        span = find_balanced_span(
             text,
             r'[ \t]*(?:@Nullable\s+)?private static String fetchLatestMicroGVersion\(\)(?:\s+throws\s+IOException)?\s*\{',
         )
@@ -294,16 +286,20 @@ def apply_if_upstream(text: str) -> tuple[str, bool]:
 
     # 7. Point getGmsCoreDownload() at fork's MicroG-RE releases.
     if FORK_DOWNLOAD_URL not in text:
-        dl_pattern = re.compile(
-            r'case "app\.morphe"\s*->\s*"https://morphe\.software/microg";'
-        )
-        text, n = dl_pattern.subn(
-            f'case "app.morphe", "app.revanced" -> "{FORK_DOWNLOAD_URL}";',
+        span = find_balanced_span(
             text,
-            count=1,
+            r'[ \t]*private static String getGmsCoreDownload\(\)\s*\{',
         )
-        if not n:
-            fail("Could not patch getGmsCoreDownload")
+        if not span:
+            fail("Could not locate getGmsCoreDownload method")
+        dl_replacement = f'''    private static String getGmsCoreDownload() {{
+        //noinspection SwitchStatementWithTooFewBranches
+        return switch (getGmsCoreVendorGroupId()) {{
+            case "app.morphe", "app.revanced" -> "{FORK_DOWNLOAD_URL}";
+            default -> getGmsCoreVendorGroupId() + ".android.gms";
+        }};
+    }}'''
+        text = text[:span[0]] + dl_replacement + text[span[1]:]
         changed = True
 
     return text, changed
@@ -327,7 +323,6 @@ def verify(text: str) -> None:
         fail("isOfficialMicroG no longer returns true for fork builds")
     if FORK_DOWNLOAD_URL not in text:
         fail("getGmsCoreDownload does not point to codeiva11/MicroG-RE")
-    # Ensure upstream critical methods were not accidentally wiped.
     for required in ("denySupervisedAccountCapability", "isRemoteAuthSupported", "isRemoteAuthEnabled"):
         if required not in text:
             fail(f"Upstream method {required} is missing from MicroGSupportPatch.java")

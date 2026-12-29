@@ -2,13 +2,13 @@ name: Sync Upstream, Patch and Release
 
 on:
   schedule:
-    - cron: "0 4 * * *" # Daily at 04:00 UTC
+    - cron: "*/10 * * * *" # Check upstream MorpheApp/morphe-patches every 10 minutes
   workflow_dispatch:
     inputs:
       force_build:
         description: "Force rebuild even if no upstream changes"
         type: boolean
-        default: false
+        default: true
   push:
     branches:
       - main
@@ -16,9 +16,60 @@ on:
       - '**.md'
       - '.gitignore'
 
+concurrency:
+  group: auto-sync-and-build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  check-upstream:
+    name: Check Upstream Changes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+    steps:
+      - name: Check Upstream Commits
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "Push event on main -> running build."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force_build }}" = "true" ]; then
+            echo "Manual dispatch with force_build=true -> running build."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RESP=$(curl -fsSL --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/compare/main...MorpheApp:main") || {
+            if [ "${{ github.event_name }}" = "schedule" ]; then
+              echo "Transient GitHub API error during scheduled check; skipping until next 10-min check."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit 1
+          }
+
+          AHEAD_BY=$(echo "$RESP" | jq -r '.ahead_by // 0')
+          echo "Upstream MorpheApp/morphe-patches commits ahead of fork: $AHEAD_BY"
+          if [ "$AHEAD_BY" -gt 0 ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   sync-and-build:
     name: Sync, Patch & Release
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_run == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -35,7 +86,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Fetch and Merge Upstream
+      - name: Fetch and Merge Upstream (Local)
         id: sync
         run: |
           git remote add upstream https://github.com/MorpheApp/morphe-patches.git || true
@@ -43,6 +94,7 @@ jobs:
 
           UPSTREAM_HEAD=$(git rev-parse upstream/main)
           LOCAL_HEAD=$(git rev-parse HEAD)
+          echo "local_head=$LOCAL_HEAD" >> "$GITHUB_OUTPUT"
           echo "Upstream HEAD: $UPSTREAM_HEAD"
           echo "Local HEAD:    $LOCAL_HEAD"
 
@@ -52,18 +104,26 @@ jobs:
           if [ "$BEHIND_COUNT" -gt 0 ]; then
             echo "New upstream commits found ($BEHIND_COUNT). Merging upstream/main..."
             if git merge upstream/main --no-edit -m "chore: sync upstream MorpheApp/morphe-patches"; then
-              echo "Successfully merged upstream/main."
+              echo "Successfully merged upstream/main cleanly."
             else
               echo "Merge conflict detected. Resolving known upstream-owned/script-patched files with upstream's version..."
-              # Known paths whose fork customizations are re-applied programmatically by
-              # scripts/ensure_gms_fork_markers.py and scripts/apply_custom_defaults.py,
-              # or whose dependency wiring is owned by upstream:
               for path in \
                 extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java \
                 extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java \
                 extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/GmsCoreSupportPatch.java \
                 extensions/youtube/build.gradle.kts \
-                extensions/music/build.gradle.kts; do
+                extensions/music/build.gradle.kts \
+                extensions/shared-youtube/library/build.gradle.kts \
+                extensions/shared/library/build.gradle.kts \
+                extensions/shared/build.gradle.kts \
+                patches/build.gradle.kts \
+                settings.gradle.kts \
+                gradle.properties \
+                gradle/libs.versions.toml \
+                patches-bundle.json \
+                patches-list.json \
+                CHANGELOG.md \
+                README.md; do
                 if git ls-files --error-unmatch "$path" >/dev/null 2>&1 || git cat-file -e "upstream/main:$path" 2>/dev/null; then
                   git checkout --theirs -- "$path" 2>/dev/null || true
                   git add -- "$path" 2>/dev/null || true
@@ -71,8 +131,8 @@ jobs:
               done
 
               # Fork rule: GITHUB_TOKEN can never create or update workflow files.
-              # Upstream's CI-only workflows stay deleted; build_pull_request.yml stays at
-              # the fork's version; auto-sync-and-build.yml is never auto-resolved.
+              # Upstream's CI-only workflows stay deleted; fork's two workflows keep
+              # the fork's version (auto-sync-and-build.yml never auto-resolves).
               git diff --name-only --diff-filter=U -z | while IFS= read -r -d '' conflicted; do
                 case "$conflicted" in
                   .github/workflows/auto-sync-and-build.yml) ;;
@@ -86,7 +146,7 @@ jobs:
                 esac
               done
               if git diff --name-only --diff-filter=U | grep -q .; then
-                echo "ERROR: Unresolved conflicts in files other than the known custom files. Failing loudly instead of building stale code."
+                echo "ERROR: Unresolved conflicts in fork-owned custom files. Failing loudly instead of overwriting custom code."
                 git diff --name-only --diff-filter=U
                 exit 1
               fi
@@ -94,10 +154,7 @@ jobs:
               echo "Merge completed with known files resolved."
             fi
 
-            # Fork rule: GITHUB_TOKEN can never create or update workflow files.
-            # Strip any .github/workflows/*.yml that is not one of the fork's own
-            # workflows, and restore the fork's build_pull_request.yml if upstream
-            # modified it cleanly (otherwise git push with GITHUB_TOKEN is rejected).
+            # Exclude upstream-only workflows and keep fork workflows unchanged so GITHUB_TOKEN push succeeds.
             for wf in .github/workflows/*.yml; do
               [ -e "$wf" ] || continue
               case "$wf" in
@@ -107,41 +164,40 @@ jobs:
                    rm -f "$wf" ;;
               esac
             done
-            if ! git diff --quiet "$LOCAL_HEAD" HEAD -- .github/workflows/build_pull_request.yml; then
-              echo "Preserving fork's .github/workflows/build_pull_request.yml (GITHUB_TOKEN cannot push workflow updates)"
-              git checkout "$LOCAL_HEAD" -- .github/workflows/build_pull_request.yml
-            fi
+            for fork_wf in .github/workflows/auto-sync-and-build.yml .github/workflows/build_pull_request.yml; do
+              if ! git diff --quiet "$LOCAL_HEAD" HEAD -- "$fork_wf"; then
+                echo "Preserving fork's $fork_wf (GITHUB_TOKEN cannot push workflow updates)"
+                git checkout "$LOCAL_HEAD" -- "$fork_wf"
+              fi
+            done
             if ! git diff --cached --quiet; then
               git commit --amend --no-edit
               echo "Merge commit amended: workflow changes excluded for GITHUB_TOKEN push."
             fi
-            git push origin main || { echo "ERROR: Failed to push merge to fork."; exit 1; }
-            echo "has_changes=true" >> $GITHUB_OUTPUT
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Fork is already completely up to date with upstream."
-            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "Fork is already up to date with upstream."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Apply Custom Overlay
+      - name: Apply Custom Overlay & Fork Patches
         run: |
           python3 custom-overlays/apply_overlay.py
-
-      - name: Ensure Fork MicroG Trust Markers
-        run: |
           python3 scripts/ensure_gms_fork_markers.py
-          if [[ -n $(git status --porcelain -- extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java) ]]; then
-            git add extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java
-            git commit -m "chore: restore fork MicroG trust markers after upstream sync" || true
-            git push origin main || true
-          fi
-
-      - name: Apply Custom Premium & Swipe Defaults
-        run: |
           python3 scripts/apply_custom_defaults.py
-          if [[ -n $(git status --porcelain -- extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java) ]]; then
-            git add extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java
-            git commit -m "chore: ensure custom YouTube settings defaults" || true
-            git push origin main || true
+
+          if [[ -n $(git status --porcelain -- \
+            extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java \
+            extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java) ]]; then
+            git add \
+              extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java \
+              extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java
+            if [ "${{ steps.sync.outputs.has_changes }}" = "true" ]; then
+              git commit --amend --no-edit
+              echo "Folded fork MicroG & Settings customizations into sync merge commit."
+            else
+              git commit -m "chore: restore fork MicroG trust markers and custom defaults"
+            fi
           fi
 
       - name: Setup Java
@@ -150,18 +206,37 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+      - name: Cache Gradle
+        uses: burrunan/gradle-cache-action@v3
 
-      - name: Build Patches (.mpp)
+      - name: Verify & Build Patches (.mpp)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_ACTOR: ${{ github.actor }}
         run: |
           chmod +x ./gradlew
-          # 4 GB daemon heap: patch builds OOM at the 2 GB gradle.properties default
+          # Verify strings and patch tests before pushing sync commit to main
+          ./gradlew :patches:checkStringResources :patches:test --no-daemon -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
+          # Build all extensions + patches; run :patches:buildAndroid last so DEX is packaged into .mpp
           ./gradlew build -x test -x lint -x lintVitalRelease --stacktrace -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
           ./gradlew :patches:buildAndroid --stacktrace -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
+
+      - name: Push Verified Sync to Main
+        run: |
+          LOCAL_HEAD="${{ steps.sync.outputs.local_head }}"
+          CURRENT_HEAD=$(git rev-parse HEAD)
+          if [ "$CURRENT_HEAD" != "$LOCAL_HEAD" ]; then
+            git fetch origin main
+            REMOTE_HEAD=$(git rev-parse origin/main)
+            if [ "$REMOTE_HEAD" != "$LOCAL_HEAD" ]; then
+              echo "origin/main moved during build ($LOCAL_HEAD -> $REMOTE_HEAD); skipping push to avoid overwriting newer commits."
+              exit 1
+            fi
+            git push origin main
+            echo "✅ Pushed verified commit $CURRENT_HEAD to origin/main"
+          else
+            echo "No new commit to push to origin/main."
+          fi
 
       - name: Publish Custom Release
         env:
@@ -178,14 +253,32 @@ jobs:
           echo "✅ Generated custom binary: $MPP_FILE"
 
           ALL_MPP=$(find patches/build/libs build/libs -name "*.mpp" 2>/dev/null | sort -u)
+          TITLE="Custom Morphe Patches (Premium & Swipe Controls Defaults)"
+          NOTES="Automated build of Morphe Patches with YouTube Premium Header Logo, Swipe Controls enabled, SponsorBlock intro auto-skip, Morphe queue default, in-app updater, and complete MicroG RE compatibility."
 
-          # Replace latest release with new binary in this fork repo
-          gh release delete latest --repo "$GH_REPO" --yes || true
-          git tag -d latest 2>/dev/null || true
-          git push origin :refs/tags/latest 2>/dev/null || true
+          if gh release view latest --repo "$GH_REPO" >/dev/null 2>&1; then
+            # Zero-downtime update: update tag & upload new assets before deleting stale version files
+            git tag -f latest HEAD
+            git push -f origin HEAD:refs/tags/latest
+            gh release upload latest $ALL_MPP --repo "$GH_REPO" --clobber
 
-          gh release create latest $ALL_MPP \
-            --repo "$GH_REPO" \
-            --title "Custom Morphe Patches (Premium & Swipe Controls Defaults)" \
-            --notes "Automated build of Morphe Patches with YouTube Premium Header Logo, Swipe Controls enabled, and complete MicroG RE compatibility." \
-            --latest
+            KEEP_NAMES=$(printf '%s\n' $ALL_MPP | xargs -n1 basename)
+            gh release view latest --repo "$GH_REPO" --json assets --jq '.assets[].name' | while IFS= read -r existing; do
+              if ! echo "$KEEP_NAMES" | grep -Fxq "$existing"; then
+                echo "Removing stale release asset: $existing"
+                gh release delete-asset latest "$existing" --repo "$GH_REPO" --yes || true
+              fi
+            done
+
+            gh release edit latest \
+              --repo "$GH_REPO" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest
+          else
+            gh release create latest $ALL_MPP \
+              --repo "$GH_REPO" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --latest
+          fi
