@@ -63,6 +63,11 @@ public class SimpMusicProviderStaticTest {
         String out = SimpMusicProvider.sanitizeLrc(
                 "[00:00.00] <00:00.00>We're&nbsp;&nbsp;no\n", new long[1]);
         assertEquals("[00:00.00] <00:00.00>We're\u00A0\u00A0no", out);
+
+        Lyrics parsed = SimpMusicProvider.parseLrc(
+                "[00:00.00] <00:00.00>It&apos;s <00:00.50>&amp;apos;\n", "vid");
+        assertNotNull(parsed);
+        assertEquals("It's &apos;", parsed.lines().get(0).text());
     }
 
     @Test
@@ -146,6 +151,7 @@ public class SimpMusicProviderStaticTest {
     public void parseLrcCjkRisyncMergesWordSpaces() {
         Lyrics lyrics = SimpMusicProvider.parseLrc(
                 "[00:00.88] <00:00.88>沈 <00:01.30>む <00:01.78>ように <00:02.47>溶けて\n", "video");
+        assertNotNull(lyrics);
         assertEquals("沈むように溶けて", lyrics.lines().get(0).text());
     }
 
@@ -153,6 +159,7 @@ public class SimpMusicProviderStaticTest {
     public void parseLrcLatinKeepsSpaceSeparatedWords() {
         Lyrics lyrics = SimpMusicProvider.parseLrc(
                 "[00:00.00] <00:00.00>Tum<00:00.51> <00:01.03>Hi<00:01.54> <00:02.06>Ho\n", "video");
+        assertNotNull(lyrics);
         assertEquals("Tum Hi Ho", lyrics.lines().get(0).text());
     }
 
@@ -160,6 +167,7 @@ public class SimpMusicProviderStaticTest {
     public void parseLrcCollapsesNbspInBody() {
         Lyrics lyrics = SimpMusicProvider.parseLrc(
                 "[00:00.00] <00:00.00>We're&nbsp;&nbsp;no\n", "video");
+        assertNotNull(lyrics);
         assertEquals("We're no", lyrics.lines().get(0).text());
     }
 
@@ -170,7 +178,7 @@ public class SimpMusicProviderStaticTest {
         assertEquals("如何瞬間凍結時間", lines.get(0).text());
     }
 
-    // ── sourceUrl ──
+    // -- sourceUrl --
 
     @Test
     public void sourceUrlBuildsUrl() {
@@ -184,134 +192,7 @@ public class SimpMusicProviderStaticTest {
                 SimpMusicProvider.sourceUrl(""));
     }
 
-    // ── decodeHtmlEntities ──
-
-    @Test
-    public void decodeHtmlEntitiesDecimal() {
-        assertEquals("A", SimpMusicProvider.decodeHtmlEntities("&#65;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesHex() {
-        assertEquals("B", SimpMusicProvider.decodeHtmlEntities("&#x42;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesHexLowercase() {
-        assertEquals("B", SimpMusicProvider.decodeHtmlEntities("&#x42;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesHexDecodesLargeValue() {
-        // 0x4a = 74 = 'J'
-        assertEquals("J", SimpMusicProvider.decodeHtmlEntities("&#x4a;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesMultiple() {
-        assertEquals("AB", SimpMusicProvider.decodeHtmlEntities("&#65;&#66;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesNbsp() {
-        assertEquals("\u00A0", SimpMusicProvider.decodeHtmlEntities("&nbsp;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesAmp() {
-        assertEquals("&", SimpMusicProvider.decodeHtmlEntities("&amp;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesLt() {
-        assertEquals("<", SimpMusicProvider.decodeHtmlEntities("&lt;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesGt() {
-        assertEquals(">", SimpMusicProvider.decodeHtmlEntities("&gt;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesQuot() {
-        assertEquals("\"", SimpMusicProvider.decodeHtmlEntities("&quot;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesApos() {
-        assertEquals("'", SimpMusicProvider.decodeHtmlEntities("&apos;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesInvalidEntityKeepsRaw() {
-        // Invalid hex: not a valid number
-        String result = SimpMusicProvider.decodeHtmlEntities("&#xZZZ;");
-        assertEquals("&#xZZZ;", result);
-    }
-
-    @Test
-    public void decodeHtmlEntitiesInvalidDecimalKeepsRaw() {
-        String result = SimpMusicProvider.decodeHtmlEntities("&#abc;");
-        assertEquals("&#abc;", result);
-    }
-
-    @Test
-    public void decodeHtmlEntitiesNoEntities() {
-        assertEquals("Hello World", SimpMusicProvider.decodeHtmlEntities("Hello World"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesEmpty() {
-        assertEquals("", SimpMusicProvider.decodeHtmlEntities(""));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesSurroundedByText() {
-        assertEquals("Tom & Jerry",
-                SimpMusicProvider.decodeHtmlEntities("Tom &amp; Jerry"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesNumericAndNamed() {
-        assertEquals("A&B",
-                SimpMusicProvider.decodeHtmlEntities("&#65;&amp;&#66;"));
-    }
-
-    @Test
-    public void decodeHtmlEntitiesOutOfRangeChar() {
-        // 9999999 parses as a valid int and casts to a char without throwing
-        String result = SimpMusicProvider.decodeHtmlEntities("&#9999999;");
-        assertEquals("陿", result);
-    }
-
-    @Test
-    public void decodeHtmlEntitiesHexOutOfRange() {
-        // "ZZZZZZ" is not valid hex, so NumberFormatException is caught
-        String result = SimpMusicProvider.decodeHtmlEntities("&#xZZZZZZ;");
-        assertEquals("&#xZZZZZZ;", result);
-    }
-
-    @Test
-    public void decodeHtmlEntitiesNonNumericDecimal() {
-        // "abc" is not a valid decimal number
-        String result = SimpMusicProvider.decodeHtmlEntities("&#abc;");
-        assertEquals("&#abc;", result);
-    }
-
-    @Test
-    public void decodeHtmlEntitiesUppercaseHexPrefixNotMatched() {
-        // The regex only matches lowercase 'x', so uppercase 'X' is not decoded
-        String result = SimpMusicProvider.decodeHtmlEntities("&#X42;");
-        assertEquals("&#X42;", result);
-    }
-
-    @Test
-    public void decodeHtmlEntitiesHexDecodesCorrectly() {
-        // 0x42 = 66 = 'B'
-        assertEquals("B", SimpMusicProvider.decodeHtmlEntities("&#x42;"));
-    }
-
-    // ── removeCjkSpaces ──
+    // -- removeCjkSpaces --
 
     @Test
     public void removeCjkSpacesBetweenHan() {
@@ -394,7 +275,7 @@ public class SimpMusicProviderStaticTest {
         assertEquals("69 回", SimpMusicProvider.removeCjkSpaces("69 回"));
     }
 
-    // ── withContributor ──
+    // -- withContributor --
 
     @Test
     public void withContributorAddsCredit() {
@@ -466,7 +347,7 @@ public class SimpMusicProviderStaticTest {
         assertNotSame(lyrics, result);
     }
 
-    // ── applyOffset safety / side-effect tests ──
+    // -- applyOffset safety / side-effect tests --
 
     @Test
     public void applyOffsetDoesNotMutateInput() {
@@ -566,22 +447,22 @@ public class SimpMusicProviderStaticTest {
         assertEquals(LyricsLine.NO_TIME, result.get(0).endTimeMs());
     }
 
-    // ── search ranking ──
+    // -- search ranking --
 
-    private static JSONObject hit(String videoId, String title, String artist, long duration)
+    private static JSONObject hit(String videoId, String title, String artist)
             throws JSONException {
         return new JSONObject()
                 .put("videoId", videoId)
                 .put("songTitle", title)
                 .put("artistName", artist)
-                .put("durationSeconds", duration);
+                .put("durationSeconds", (long) 200);
     }
 
     @Test
     public void rankSearchHitsPrefersMatchingArtist() throws JSONException {
         JSONArray data = new JSONArray()
-                .put(hit("wrong", "Stay", "Someone Else", 200))
-                .put(hit("right", "Stay", "The Kid LAROI", 200));
+                .put(hit("wrong", "Stay", "Someone Else"))
+                .put(hit("right", "Stay", "The Kid LAROI"));
 
         List<SimpMusicProvider.SearchHit> hits = SimpMusicProvider.rankSearchHits(
                 data, new TrackInfo("Stay", "The Kid LAROI", "", 200));
@@ -594,8 +475,8 @@ public class SimpMusicProviderStaticTest {
     @Test
     public void rankSearchHitsKeepsOnlyTheFallbackWhenNothingPasses() throws JSONException {
         JSONArray data = new JSONArray()
-                .put(hit("a", "Completely Different Song", "Someone Else", 200))
-                .put(hit("b", "Stay", "Another Artist", 200));
+                .put(hit("a", "Completely Different Song", "Someone Else"))
+                .put(hit("b", "Stay", "Another Artist"));
 
         List<SimpMusicProvider.SearchHit> hits = SimpMusicProvider.rankSearchHits(
                 data, new TrackInfo("Stay", "The Kid LAROI", "", 200));
@@ -608,7 +489,7 @@ public class SimpMusicProviderStaticTest {
     public void rankSearchHitsSkipsEntriesWithoutVideoId() throws JSONException {
         JSONArray data = new JSONArray()
                 .put(new JSONObject().put("songTitle", "Stay").put("artistName", "The Kid LAROI"))
-                .put(hit("right", "Stay", "The Kid LAROI", 200));
+                .put(hit("right", "Stay", "The Kid LAROI"));
 
         List<SimpMusicProvider.SearchHit> hits = SimpMusicProvider.rankSearchHits(
                 data, new TrackInfo("Stay", "The Kid LAROI", "", 200));
@@ -621,7 +502,7 @@ public class SimpMusicProviderStaticTest {
     public void rankSearchHitsCapsAtMaxCandidates() throws JSONException {
         JSONArray data = new JSONArray();
         for (int i = 0; i < 8; i++) {
-            data.put(hit("v" + i, "Stay", "The Kid LAROI", 200));
+            data.put(hit("v" + i, "Stay", "The Kid LAROI"));
         }
 
         List<SimpMusicProvider.SearchHit> hits = SimpMusicProvider.rankSearchHits(

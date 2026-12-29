@@ -14,10 +14,10 @@ import app.morphe.patcher.patch.patch
 import app.morphe.patches.shared.misc.fix.proto.fixProtoLibraryPatch
 import app.morphe.patches.shared.misc.litho.filter.addLithoFilter
 import app.morphe.patches.shared.misc.proto.hookElement
-import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
 import app.morphe.patches.shared.misc.settings.preference.PreferenceCategory
 import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPreference
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
+import app.morphe.patches.shared.misc.settings.preference.seekBarPreference
 import app.morphe.patches.youtube.misc.extension.sharedExtensionPatch
 import app.morphe.patches.youtube.misc.fix.videoactionbar.restoreOldVideoActionBarPatch
 import app.morphe.patches.youtube.misc.litho.filter.lithoFilterPatch
@@ -67,8 +67,10 @@ val hideVideoActionButtonsPatch = patch(
                             SwitchPreference("morphe_hide_clip_button", summary = true),
                             SwitchPreference("morphe_hide_comments_button"),
                             SwitchPreference("morphe_hide_connect_button"),
+                            SwitchPreference("morphe_hide_disabled_comments_button", summary = true),
                             SwitchPreference("morphe_hide_download_button"),
                             SwitchPreference("morphe_hide_hype_button"),
+                            SwitchPreference("morphe_hide_like_count", summary = true),
                             SwitchPreference("morphe_hide_like_dislike_button"),
                             SwitchPreference("morphe_hide_more_button"),
                             SwitchPreference("morphe_hide_promote_button"),
@@ -84,15 +86,12 @@ val hideVideoActionButtonsPatch = patch(
                     PreferenceCategory(
                         titleKey = "morphe_fullscreen_buttons",
                         preferences = setOf(
-                            NonInteractivePreference(
-                                key = "morphe_quick_actions_top_margin",
-                                tag = "app.morphe.extension.shared.settings.preference.SeekBarPreference"
-                            ),
+                            seekBarPreference("morphe_quick_actions_top_margin"),
                             SwitchPreference("morphe_hide_quick_actions", titleKey = "morphe_hide_action_bar_title"),
                             SwitchPreference("morphe_hide_quick_actions_ask_button", titleKey = "morphe_hide_ask_button_title"),
                             SwitchPreference("morphe_hide_quick_actions_comments_button", titleKey = "morphe_hide_comments_button_title"),
-                            SwitchPreference("morphe_hide_quick_actions_dislike_button"),
-                            SwitchPreference("morphe_hide_quick_actions_like_button"),
+                            SwitchPreference("morphe_hide_quick_actions_dislike_button", titleKey = "morphe_hide_dislike_button_title"),
+                            SwitchPreference("morphe_hide_quick_actions_like_button", titleKey = "morphe_hide_like_button_title"),
                             SwitchPreference("morphe_hide_quick_actions_live_chat_button"),
                             SwitchPreference("morphe_hide_quick_actions_mix_button"),
                             SwitchPreference("morphe_hide_quick_actions_more_button", titleKey = "morphe_hide_more_button_title"),

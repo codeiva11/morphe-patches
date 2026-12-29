@@ -11,7 +11,6 @@ import static app.morphe.extension.shared.StringRef.str;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.DashPathEffect;
@@ -20,7 +19,6 @@ import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.preference.Preference;
-import android.preference.PreferenceManager;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
 import android.view.View;
@@ -31,7 +29,9 @@ import androidx.annotation.ColorInt;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import java.util.List;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -40,6 +40,7 @@ import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.settings.StringSetting;
 import app.morphe.extension.shared.settings.preference.CustomDialogListPreference;
 import app.morphe.extension.shared.settings.preference.SeekBarPreference;
+import app.morphe.extension.shared.settings.preference.SelfUpdatingPreference;
 import app.morphe.extension.shared.theme.ThemeUtils;
 import app.morphe.extension.shared.ui.Dim;
 import app.morphe.extension.youtube.settings.Settings;
@@ -52,7 +53,7 @@ import app.morphe.extension.youtube.swipecontrols.SwipeControlsConfigurationProv
  * Adapts colors to the active light / dark theme.
  */
 @SuppressWarnings({"unused", "deprecation"})
-public final class SwipeZonePreference extends Preference {
+public final class SwipeZonePreference extends SelfUpdatingPreference {
 
     /**
      * A tappable zone of the preview, and the setting it edits.
@@ -69,87 +70,38 @@ public final class SwipeZonePreference extends Preference {
         }
     }
 
+    /**
+     * All settings the preview shows.
+     */
+    private static final List<Setting<?>> SHOWN_SETTINGS = List.of(
+            Settings.SWIPE_LEFT_ZONE,
+            Settings.SWIPE_RIGHT_ZONE,
+            Settings.SWIPE_TOP_ZONE,
+            Settings.SWIPE_ZONE_WIDTH,
+            Settings.SWIPE_SPEED_ZONE_HEIGHT,
+            Settings.SWIPE_OVERLAY_BRIGHTNESS_COLOR,
+            Settings.SWIPE_OVERLAY_VOLUME_COLOR,
+            Settings.SWIPE_OVERLAY_SPEED_COLOR
+    );
+
     private ZoneView zoneView;
 
-    private SwipeZoneAction lastLeftAction;
-    private SwipeZoneAction lastRightAction;
-    private SwipeZoneAction lastTopAction;
-    private String lastBrightnessColor;
-    private String lastVolumeColor;
-    private String lastSpeedColor;
-    private int lastZoneWidth = -1;
-    private int lastSpeedZoneHeight = -1;
+    private List<Object> shownValues = List.of();
 
-    private final SharedPreferences.OnSharedPreferenceChangeListener listener =
-            (sharedPreferences, str) -> Utils.runOnMainThread(this::updateUI);
-
-    private void updateUI() {
+    @Override
+    protected void updateUI() {
         if (zoneView == null || !zoneView.isAttachedToWindow()) return;
         Logger.printDebug(() -> "updateUI");
 
-        String brightnessColor = Settings.SWIPE_OVERLAY_BRIGHTNESS_COLOR.get();
-        String volumeColor = Settings.SWIPE_OVERLAY_VOLUME_COLOR.get();
-        String speedColor = Settings.SWIPE_OVERLAY_SPEED_COLOR.get();
-        final SwipeZoneAction leftAction = Settings.SWIPE_LEFT_ZONE.get();
-        final SwipeZoneAction rightAction = Settings.SWIPE_RIGHT_ZONE.get();
-        final SwipeZoneAction topAction = Settings.SWIPE_TOP_ZONE.get();
-        final int zoneWidth = Settings.SWIPE_ZONE_WIDTH.get();
-        final int speedZoneHeight = Settings.SWIPE_SPEED_ZONE_HEIGHT.get();
-
-        if (leftAction != lastLeftAction
-                || rightAction != lastRightAction
-                || topAction != lastTopAction
-                || zoneWidth != lastZoneWidth
-                || speedZoneHeight != lastSpeedZoneHeight
-                || !brightnessColor.equals(lastBrightnessColor)
-                || !volumeColor.equals(lastVolumeColor)
-                || !speedColor.equals(lastSpeedColor)) {
-            lastZoneWidth = zoneWidth;
-            lastBrightnessColor = brightnessColor;
-            lastVolumeColor = volumeColor;
-            lastSpeedColor = speedColor;
-            lastLeftAction = leftAction;
-            lastRightAction = rightAction;
-            lastTopAction = topAction;
-            lastSpeedZoneHeight = speedZoneHeight;
+        List<Object> values = SHOWN_SETTINGS.stream().map(Setting::get).collect(Collectors.toList());
+        if (!values.equals(shownValues)) {
+            shownValues = values;
             zoneView.invalidate();
         }
     }
 
-    public SwipeZonePreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        init();
-    }
-
-    public SwipeZonePreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        init();
-    }
-
     public SwipeZonePreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-        init();
-    }
-
-    public SwipeZonePreference(Context context) {
-        super(context);
-        init();
-    }
-
-    @Override
-    protected void onAttachedToHierarchy(PreferenceManager preferenceManager) {
-        super.onAttachedToHierarchy(preferenceManager);
-        updateUI();
-        Setting.preferences.preferences.registerOnSharedPreferenceChangeListener(listener);
-    }
-
-    @Override
-    protected void onPrepareForRemoval() {
-        super.onPrepareForRemoval();
-        Setting.preferences.preferences.unregisterOnSharedPreferenceChangeListener(listener);
-    }
-
-    private void init() {
         setSelectable(false);
         setPersistent(false);
     }
@@ -271,9 +223,9 @@ public final class SwipeZonePreference extends Preference {
 
         private int getActionColor(SwipeZoneAction action, int brightnessColor, int volumeColor, int speedColor) {
             return switch (action) {
-                case VOLUME -> withAlpha(volumeColor, ZONE_FILL_ALPHA);
-                case BRIGHTNESS -> withAlpha(brightnessColor, ZONE_FILL_ALPHA);
-                case SPEED -> withAlpha(speedColor, ZONE_FILL_ALPHA);
+                case VOLUME -> Utils.withAlpha(volumeColor, ZONE_FILL_ALPHA);
+                case BRIGHTNESS -> Utils.withAlpha(brightnessColor, ZONE_FILL_ALPHA);
+                case SPEED -> Utils.withAlpha(speedColor, ZONE_FILL_ALPHA);
                 case OFF -> ZONE_OFF_COLOR;
             };
         }
@@ -284,13 +236,13 @@ public final class SwipeZonePreference extends Preference {
             setClickable(true);
 
             fgColor = ThemeUtils.getAppForegroundColor();
-            final int separatorColor = withAlpha(fgColor, SEPARATOR_ALPHA);
+            final int separatorColor = Utils.withAlpha(fgColor, SEPARATOR_ALPHA);
 
             final int bgColor = ThemeUtils.getAppBackgroundColor();
             screenBgColor  = bgColor;
             edgeBgColor    = Utils.adjustColorBrightness(bgColor, Utils.isDarkModeEnabled() ? 0.90f : 0.97f);
-            dimTextColor   = withAlpha(fgColor, DIM_TEXT_ALPHA);
-            pressedColor   = withAlpha(fgColor, ZONE_PRESSED_ALPHA);
+            dimTextColor   = Utils.withAlpha(fgColor, DIM_TEXT_ALPHA);
+            pressedColor   = Utils.withAlpha(fgColor, ZONE_PRESSED_ALPHA);
 
             fillPaint.setStyle(Paint.Style.FILL);
 
@@ -423,9 +375,9 @@ public final class SwipeZonePreference extends Preference {
 
             computeZoneRects();
 
-            final SwipeZoneAction leftAction  = Settings.SWIPE_LEFT_ZONE.get();
-            final SwipeZoneAction rightAction = Settings.SWIPE_RIGHT_ZONE.get();
-            final SwipeZoneAction topAction   = Settings.SWIPE_TOP_ZONE.get();
+            SwipeZoneAction leftAction  = Settings.SWIPE_LEFT_ZONE.get();
+            SwipeZoneAction rightAction = Settings.SWIPE_RIGHT_ZONE.get();
+            SwipeZoneAction topAction   = Settings.SWIPE_TOP_ZONE.get();
 
             final boolean leftOn  = leftAction != SwipeZoneAction.OFF;
             final boolean rightOn = rightAction != SwipeZoneAction.OFF;
@@ -595,11 +547,6 @@ public final class SwipeZonePreference extends Preference {
             final float g = Color.green(color) / 255f;
             final float b = Color.blue(color)  / 255f;
             return 0.2126f * r + 0.7152f * g + 0.0722f * b;
-        }
-
-        @ColorInt
-        private static int withAlpha(int color, int alpha) {
-            return (color & 0x00FFFFFF) | (alpha << 24);
         }
     }
 }

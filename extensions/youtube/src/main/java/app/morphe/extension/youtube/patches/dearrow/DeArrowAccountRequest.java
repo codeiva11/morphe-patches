@@ -15,13 +15,12 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.requests.Requester;
 import app.morphe.extension.shared.requests.Route;
+import app.morphe.extension.shared.requests.UrlEncoding;
 import app.morphe.extension.youtube.settings.Settings;
 
 /**
@@ -101,20 +100,20 @@ public final class DeArrowAccountRequest {
         Utils.verifyOffMainThread();
         try {
             HttpURLConnection connection = getConnection(SET_USERNAME, Settings.SB_PRIVATE_USER_ID.get(),
-                    URLEncoder.encode(userName, StandardCharsets.UTF_8.name()));
+                    UrlEncoding.encode(userName));
             final int responseCode = connection.getResponseCode();
             String responseMessage = connection.getResponseMessage();
             connection.disconnect();
             if (responseCode == Requester.HTTP_STATUS_CODE_SUCCESS) {
                 return null;
             }
-            return str("morphe_dearrow_account_username_change_error", responseCode, responseMessage);
+            return str("morphe_username_change_unknown_error", responseCode, responseMessage);
         } catch (IOException ex) {
             Logger.printInfo(() -> "Could not change DeArrow username", ex);
-            return str("morphe_dearrow_account_username_change_error", 0, ex.getMessage());
+            return str("morphe_username_change_unknown_error", 0, ex.getMessage());
         } catch (Exception ex) {
             Logger.printException(() -> "setUsername failure", ex);
-            return str("morphe_dearrow_account_username_change_error", 0, ex.getMessage());
+            return str("morphe_username_change_unknown_error", 0, ex.getMessage());
         }
     }
 

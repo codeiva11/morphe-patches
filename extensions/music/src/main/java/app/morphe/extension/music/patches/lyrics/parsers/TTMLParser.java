@@ -64,7 +64,9 @@ public final class TTMLParser {
     private static final String NS_XML = "http://www.w3.org/XML/1998/namespace";
     private static final String NS_TTS = "http://www.w3.org/ns/ttml#styling";
     private static final String NS_AMLL = "http://www.example.com/ns/amll";
-    private static final String NS_MORPHE = "http://morphe.app/lyrics";
+    // Canonical namespace; the legacy value is still read for older saved documents.
+    private static final String NS_MORPHE = "https://morphe.software/ttml";
+    private static final String NS_MORPHE_LEGACY = "http://morphe.app/lyrics";
     private static final String NS_COMPOSER = "https://composer.betterlyrics.org/ttml";
     private static final String NS_COMPOSER_LEGACY = "https://composer.boidu.dev/ttml";
 
@@ -78,7 +80,7 @@ public final class TTMLParser {
 
     /** IoU minimum overlap threshold for romanization alignment. */
     private static final double MIN_IOU = 0.1;
-    /** Fast-track tolerance: if start times differ by ≤2ms, consider them aligned. */
+    /** Fast-track tolerance: if start times differ by <=2ms, consider them aligned. */
     private static final long FAST_TRACK_MS = 2;
     private static final String AGENT_TYPE_PERSON = "person";
     private static final String AGENT_TYPE_GROUP = "group";
@@ -91,6 +93,7 @@ public final class TTMLParser {
         List<String> songwriters = new ArrayList<>();
         List<String> amllCredits = new ArrayList<>();
         List<String> morpheCredits = new ArrayList<>();
+        List<String> standardCredits = new ArrayList<>();
         Map<String, AgentInfo> agentTypes = new HashMap<>();
         Map<String, List<RomajiSyllable>> sidecarRoman = new HashMap<>();
         Map<String, SidecarTranslation> sidecarTrans = new HashMap<>();
@@ -100,9 +103,9 @@ public final class TTMLParser {
         int offsetMs = 0;
 
         try {
-            final XmlPullParserFactory factory = XmlPullParserFactory.newInstance();
+            XmlPullParserFactory factory = XmlPullParserFactory.newInstance();
             factory.setNamespaceAware(true);
-            final XmlPullParser p = factory.newPullParser();
+            XmlPullParser p = factory.newPullParser();
             p.setInput(new StringReader(ttml));
 
             boolean inHead = false;
@@ -117,7 +120,7 @@ public final class TTMLParser {
             int event = p.getEventType();
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG) {
-                    final String local = localName(p.getName());
+                    String local = localName(p.getName());
                     if ("head".equals(local)) {
                         inHead = true;
                     } else if (inHead) {
@@ -130,7 +133,7 @@ public final class TTMLParser {
                                 // one would leave songwritersDepth above zero at
                                 // </songwriters> and latch inSongwriters, which swallows
                                 // the transliterations below.
-                                final String name = readTextContent(p);
+                                String name = readTextContent(p);
                                 if (!name.trim().isEmpty()) {
                                     songwriters.add(name.trim());
                                 }
@@ -141,17 +144,31 @@ public final class TTMLParser {
                             collectMetaCredit(p, amllCredits);
                         } else if ("agent".equals(local)) {
                             agentId = getAttr(p, NS_TTM, "id", "xml:id");
+                            if (agentId != null) {
+                                agentId = agentId.trim();
+                                if (agentId.isEmpty()) {
+                                    agentId = null;
+                                }
+                            }
                             agentType = getAttr(p, NS_TTM, "type", "ttm:type");
-                            if (agentType == null) {
+                            if (agentType == null || agentType.isBlank()) {
                                 agentType = getAttr(p, null, "type", "type");
                             }
-                            agentName = null;
+                            if (agentType == null || agentType.isBlank()) {
+                                agentType = AGENT_TYPE_PERSON;
+                            }
+                            agentName = getAttr(p, NS_TTM, "name", "name");
+                            if (agentName != null) {
+                                agentName = agentName.trim();
+                                if (agentName.isEmpty()) {
+                                    agentName = null;
+                                }
+                            }
                             inAgent = true;
                         } else if (inAgent && "name".equals(local)) {
-                            final String name = readTextContent(p);
-                            if (!name.trim().isEmpty()) {
-                                agentName = name.trim();
-                            }
+                            String name = readTextContent(p).trim();
+                            // An explicit <ttm:name> always wins over inline agent text.
+                            agentName = name.isEmpty() ? null : name;
                         } else if ("transliterations".equals(local)) {
                             collectSidecarTransliterations(p, sidecarRoman);
                         } else if ("translations".equals(local)) {
@@ -160,7 +177,7 @@ public final class TTMLParser {
                             inItunesMetadata = true;
                         } else if (inItunesMetadata && "audio".equals(local)) {
                             // <audio lyricOffset="0.940" role="base"/>: seconds every timing is late by.
-                            final String offset = getAttr(p, NS_ITUNES, "lyricOffset", null);
+                            String offset = getAttr(p, NS_ITUNES, "lyricOffset", null);
                             if (offset != null) {
                                 try {
                                     offsetMs = (int) Math.round(Double.parseDouble(offset) * 1000);
@@ -169,8 +186,9 @@ public final class TTMLParser {
                                 }
                             }
                         } else {
-                            // Morphe namespace metadata (non-standard)
-                            if (NS_MORPHE.equals(p.getNamespace())) {
+                            // Morphe metadata (non-standard); accept the legacy namespace too.
+                            String ns = p.getNamespace();
+                            if (NS_MORPHE.equals(ns) || NS_MORPHE_LEGACY.equals(ns)) {
                                 switch (local) {
                                     case "source" -> {
                                         morpheSource = readTextContent(p).trim();
@@ -189,15 +207,32 @@ public final class TTMLParser {
                                 }
                             }
 
-                            // Whether inside <metadata> or directly in <head>.
+                            // Standard head fields have no model slot, so show them as credit lines.
+                            switch (local) {
+                                case "title" -> addStandardCredit(standardCredits, "Title", p);
+                                case "artist" -> addStandardCredit(standardCredits, "Artist", p);
+                                case "album" -> addStandardCredit(standardCredits, "Album", p);
+                            }
+
                             if (desc == null && "desc".equals(local)) {
                                 desc = readTextContent(p).trim();
                                 if (desc.isEmpty()) desc = null;
                             }
                         }
                     }
+                } else if (event == XmlPullParser.TEXT) {
+                    // Some agents carry their name as inline text instead of a <ttm:name> child.
+                    if (inAgent) {
+                        String text = p.getText();
+                        if (text != null) {
+                            String trimmed = text.trim();
+                            if (!trimmed.isEmpty() && agentName == null) {
+                                agentName = trimmed;
+                            }
+                        }
+                    }
                 } else if (event == XmlPullParser.END_TAG) {
-                    final String local = localName(p.getName());
+                    String local = localName(p.getName());
                     if ("head".equals(local)) {
                         inHead = false;
                     } else if (inSongwriters && "songwriters".equals(local)) {
@@ -208,6 +243,9 @@ public final class TTMLParser {
                     } else if (inAgent && "agent".equals(local)) {
                         if (agentId != null && agentType != null) {
                             agentTypes.put(agentId, new AgentInfo(agentType, agentName));
+                        } else if (agentName != null) {
+                            // No id to key a line tag by, so surface the name as a credit.
+                            standardCredits.add(agentName);
                         }
                         inAgent = false;
                         agentId = null;
@@ -223,8 +261,17 @@ public final class TTMLParser {
             Logger.printDebug(() -> "Could not parse TTML head metadata", ex);
         }
 
-        return new HeadMetadata(songwriters, amllCredits, morpheCredits, agentTypes, sidecarRoman,
-                sidecarTrans, desc, morpheSource, morpheSourceUrl, offsetMs);
+        return new HeadMetadata(songwriters, amllCredits, morpheCredits, standardCredits,
+                agentTypes, sidecarRoman, sidecarTrans, desc, morpheSource, morpheSourceUrl, offsetMs);
+    }
+
+    /** Reads a standard head element's text and adds it as a {@code "Label: value"} credit. */
+    private static void addStandardCredit(List<String> credits, String label, XmlPullParser p)
+            throws XmlPullParserException, IOException {
+        String value = readTextContent(p).trim();
+        if (!value.isEmpty()) {
+            credits.add(label + ": " + value);
+        }
     }
 
     @Nullable
@@ -233,27 +280,30 @@ public final class TTMLParser {
             return null;
         }
         try {
-            final HeadMetadata hm = parseHeadMetadata(ttml);
+            HeadMetadata hm = parseHeadMetadata(ttml);
 
             // Title/Artist/Album/Copyright are standard metadata, not songwriters.
-            final List<String> songwriters = hm.songwriters().isEmpty()
+            List<String> songwriters = hm.songwriters().isEmpty()
                     ? null : hm.songwriters();
-            // Credits: non-standard metadata with no standard TTML equivalent.
-            final List<String> credits = combineCreditLists(hm.amllCredits(), hm.morpheCredits());
-            final String about = hm.desc();
-            final Map<String, AgentInfo> agentTypes = hm.agentTypes();
-            final Map<String, List<RomajiSyllable>> sidecarRoman = hm.sidecarRoman();
-            final Map<String, SidecarTranslation> sidecarTrans = hm.sidecarTrans();
+            // Credits: standard head fields first, then non-standard metadata. Head and meta
+            // sources can name the same field with different case, so collapse them to one line.
+            List<String> credits = LyricsMerge.dedupeCredits(combineCreditLists(
+                    combineCreditLists(hm.standardCredits(), hm.amllCredits()),
+                    hm.morpheCredits()));
+            String about = hm.desc();
+            Map<String, AgentInfo> agentTypes = hm.agentTypes();
+            Map<String, List<RomajiSyllable>> sidecarRoman = hm.sidecarRoman();
+            Map<String, SidecarTranslation> sidecarTrans = hm.sidecarTrans();
 
-            final XmlPullParserFactory factory = XmlPullParserFactory.newInstance();
+            XmlPullParserFactory factory = XmlPullParserFactory.newInstance();
             factory.setNamespaceAware(true);
-            final XmlPullParser p = factory.newPullParser();
+            XmlPullParser p = factory.newPullParser();
             p.setInput(new StringReader(ttml));
 
-            final List<LyricsLine> lines = new ArrayList<>();
-            final List<LyricsLine> romanization = new ArrayList<>();
-            final Map<String, List<LyricsLine>> translations = new HashMap<>();
-            final Map<String, List<LyricsLine>> romanizations = new HashMap<>();
+            List<LyricsLine> lines = new ArrayList<>();
+            List<LyricsLine> romanization = new ArrayList<>();
+            Map<String, List<LyricsLine>> translations = new HashMap<>();
+            Map<String, List<LyricsLine>> romanizations = new HashMap<>();
             int mainLineCount;
 
             boolean noTiming = false;
@@ -266,7 +316,7 @@ public final class TTMLParser {
             int event = p.getEventType();
             while (event != XmlPullParser.END_DOCUMENT) {
                 if (event == XmlPullParser.START_TAG) {
-                    final String local = localName(p.getName());
+                    String local = localName(p.getName());
 
                     if ("tt".equals(local)) {
                         noTiming = "none".equalsIgnoreCase(
@@ -283,41 +333,43 @@ public final class TTMLParser {
                             divSongPart = part;
                         }
                     } else if ("p".equals(local) && inBody && !inHead) {
-                        final String lineId = getLyricAttr(p, "key", "itunes:key");
-                        final String agentId = getAttr(p, NS_TTM, "agent", "ttm:agent");
-                        final String ownSongPart = readSongPart(p);
-                        final String lineSongPart = ownSongPart != null ? ownSongPart : divSongPart;
-                        final String pBeginRaw = noTiming ? null : getAttr(p, null, "begin", "begin");
-                        final String pEndRaw = noTiming ? null : getAttr(p, null, "end", "end");
-                        final String pDurRaw = noTiming ? null : getAttr(p, null, "dur", "dur");
+                        String lineId = getLyricAttr(p, "key", "itunes:key");
+                        String agentId = getAttr(p, NS_TTM, "agent", "ttm:agent");
+                        String ownSongPart = readSongPart(p);
+                        String lineSongPart = ownSongPart != null ? ownSongPart : divSongPart;
+                        String pBeginRaw = noTiming ? null : getAttr(p, null, "begin", "begin");
+                        String pEndRaw = noTiming ? null : getAttr(p, null, "end", "end");
+                        String pDurRaw = noTiming ? null : getAttr(p, null, "dur", "dur");
                         final long pBegin = noTiming ? 0 : parseTime(pBeginRaw, frameRate);
                         final long pEnd = noTiming ? 0 : resolveEndTime(pBegin, pEndRaw, pDurRaw, frameRate);
 
-                        final ParsedLine pl = processPElement(p, pBegin, pEnd, frameRate);
+                        ParsedLine pl = processPElement(p, pBegin, pEnd, frameRate);
 
                         final boolean hasText = pl != null && !pl.text().trim().isEmpty();
                         if (pl != null && (hasText || !pl.bgLines().isEmpty())) {
-                            final List<RomajiSyllable> lineSidecar =
+                            List<RomajiSyllable> lineSidecar =
                                     findSidecarRoman(lineId, sidecarRoman);
                             // Read off the sidecar before the words carry a reading, or the
                             // line loses the parts no word matched.
-                            final String romaText = buildLineRomaji(pl.words(), lineSidecar);
-                            // The panel draws a reading over the words, not beside them.
+                            String romaText = buildLineRomaji(pl.words(), lineSidecar);
+                            // Only assign per-word embedded romaji when every readable non-Latin word
+                            // receives a reading; otherwise keep words clean so whole-line `romaText`
+                            // is rendered without mixing scripts.
                             if (lineSidecar != null && !lineSidecar.isEmpty()) {
-                                alignRomajiToWords(pl.words(), lineSidecar);
+                                alignRomajiToWordsIfComplete(pl.words(), lineSidecar);
                             }
 
                             if (hasText) {
-                                final LyricsLine line = new LyricsLine(
+                                LyricsLine line = new LyricsLine(
                                         pl.begin(), pl.end(), pl.text(), pl.words(),
                                         agentId, false, false, lineSongPart);
                                 lines.add(line);
                             }
                             mainLineCount = lines.size();
 
-                            final String bgAgent = pl.bgAgentId() != null ? pl.bgAgentId() : agentId;
+                            String bgAgent = pl.bgAgentId() != null ? pl.bgAgentId() : agentId;
                             for (LyricsLine bgSrc : pl.bgLines()) {
-                                final LyricsLine bgLine = new LyricsLine(
+                                LyricsLine bgLine = new LyricsLine(
                                         bgSrc.startTimeMs(), bgSrc.endTimeMs(),
                                         bgSrc.text(), bgSrc.words(),
                                         bgAgent, false, true, lineSongPart);
@@ -339,65 +391,13 @@ public final class TTMLParser {
                                     mainLineCount - 1, pl.bgLines().size());
 
                             if (pl.inlineTranslations() != null) {
-                                for (Map.Entry<String, String> e : pl.inlineTranslations().entrySet()) {
-                                    final String lang = e.getKey();
-                                    final String text = e.getValue();
-                                    if (text.isEmpty()) continue;
-                                    final List<LyricsLine> langLines = translations.computeIfAbsent(
-                                            lang, k -> new ArrayList<>());
-                                    while (langLines.size() < mainLineCount - 1) {
-                                        langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
-                                    }
-                                    langLines.add(new LyricsLine(LyricsLine.NO_TIME, text));
-                                }
-                                for (Map.Entry<String, List<LyricsLine>> e : translations.entrySet()) {
-                                    while (e.getValue().size() < lines.size()) {
-                                        e.getValue().add(new LyricsLine(LyricsLine.NO_TIME, ""));
-                                    }
-                                }
+                                addInlineLines(translations, "", pl.inlineTranslations(), mainLineCount - 1);
+                                padDerivedTo(translations, lines.size());
                             }
 
-                            if (pl.inlineRomanizations() != null) {
-                                for (Map.Entry<String, String> e : pl.inlineRomanizations().entrySet()) {
-                                    final String lang = e.getKey();
-                                    final String text = e.getValue();
-                                    if (text.isEmpty()) continue;
-                                    final List<LyricsLine> langLines = romanizations.computeIfAbsent(
-                                            lang, k -> new ArrayList<>());
-                                    while (langLines.size() < mainLineCount - 1) {
-                                        langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
-                                    }
-                                    langLines.add(new LyricsLine(LyricsLine.NO_TIME, text));
-                                }
-                            }
-
-                            if (pl.bgInlineTranslations() != null) {
-                                for (Map.Entry<String, String> e : pl.bgInlineTranslations().entrySet()) {
-                                    final String lang = "bg:" + e.getKey();
-                                    final String text = e.getValue();
-                                    if (text.isEmpty()) continue;
-                                    final List<LyricsLine> langLines = translations.computeIfAbsent(
-                                            lang, k -> new ArrayList<>());
-                                    while (langLines.size() < mainLineCount) {
-                                        langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
-                                    }
-                                    langLines.add(new LyricsLine(LyricsLine.NO_TIME, text));
-                                }
-                            }
-
-                            if (pl.bgInlineRomanizations() != null) {
-                                for (Map.Entry<String, String> e : pl.bgInlineRomanizations().entrySet()) {
-                                    final String lang = "bg:" + e.getKey();
-                                    final String text = e.getValue();
-                                    if (text.isEmpty()) continue;
-                                    final List<LyricsLine> langLines = romanizations.computeIfAbsent(
-                                            lang, k -> new ArrayList<>());
-                                    while (langLines.size() < mainLineCount) {
-                                        langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
-                                    }
-                                    langLines.add(new LyricsLine(LyricsLine.NO_TIME, text));
-                                }
-                            }
+                            addInlineLines(romanizations, "", pl.inlineRomanizations(), mainLineCount - 1);
+                            addInlineLines(translations, "bg:", pl.bgInlineTranslations(), mainLineCount);
+                            addInlineLines(romanizations, "bg:", pl.bgInlineRomanizations(), mainLineCount);
                         }
                     }
                 } else if (event == XmlPullParser.END_TAG) {
@@ -422,16 +422,16 @@ public final class TTMLParser {
             padDerivedTo(translations, lines.size());
             padDerivedTo(romanizations, lines.size());
 
-            final Map<String, List<LyricsLine>> transOut =
+            Map<String, List<LyricsLine>> transOut =
                     translations.isEmpty() ? null : translations;
-            final Map<String, List<LyricsLine>> romaOut =
+            Map<String, List<LyricsLine>> romaOut =
                     romanizations.isEmpty() ? null : romanizations;
 
-            final Map<String, String> agentNames;
+            Map<String, String> agentNames;
             if (agentTypes.isEmpty()) {
                 agentNames = null;
             } else {
-                final Map<String, String> names = new HashMap<>();
+                Map<String, String> names = new HashMap<>();
                 for (Map.Entry<String, AgentInfo> e : agentTypes.entrySet()) {
                     if (e.getValue().name() != null) {
                         names.put(e.getKey(), e.getValue().name());
@@ -461,8 +461,8 @@ public final class TTMLParser {
         boolean lastPersonIsDuet = false;
 
         for (int i = 0; i < lines.size(); i++) {
-            final LyricsLine original = lines.get(i);
-            final String agentId = original.agentId();
+            LyricsLine original = lines.get(i);
+            String agentId = original.agentId();
             if (agentId == null) {
                 continue;
             }
@@ -473,8 +473,8 @@ public final class TTMLParser {
             if (agentNum > 0) {
                 isDuet = !LyricsLine.isCenteredAgentId(agentId) && (agentNum % 2 == 0);
             } else {
-                final AgentInfo info = agentTypes.get(agentId);
-                final String type = info != null ? info.type() : AGENT_TYPE_PERSON;
+                AgentInfo info = agentTypes.get(agentId);
+                String type = info != null ? info.type() : AGENT_TYPE_PERSON;
 
                 if (AGENT_TYPE_GROUP.equals(type)) {
                     isDuet = false;
@@ -499,7 +499,7 @@ public final class TTMLParser {
         }
     }
 
-    /** Extracts trailing integer from agent ID (e.g. "v1" → 1, "singer2" → 2). Returns 0 if none. */
+    /** Extracts trailing integer from agent ID (e.g. "v1" -> 1, "singer2" -> 2). Returns 0 if none. */
     private static int extractAgentNumber(String agentId) {
         int end = agentId.length();
         while (end > 0 && Character.isDigit(agentId.charAt(end - 1))) {
@@ -514,32 +514,26 @@ public final class TTMLParser {
         }
     }
 
-    private static void collectSidecarTransliterations(XmlPullParser p,
-                                                       Map<String, List<RomajiSyllable>> map)
-            throws XmlPullParserException, IOException {
-        int depth = 1;
-        while (depth > 0) {
-            final int event = p.next();
-            if (event == XmlPullParser.END_DOCUMENT) {
-                break;
-            }
-            if (event == XmlPullParser.START_TAG) {
-                final String local = localName(p.getName());
-                if ("transliteration".equals(local)) {
-                    final String lang = getAttr(p, NS_XML, "lang", "xml:lang");
-                    collectOneTransliteration(p, lang, map);
-                    continue;
-                }
-                depth++;
-            } else if (event == XmlPullParser.END_TAG) {
-                depth--;
-            }
-        }
+    private interface ElementReader {
+        /**
+         * Reads the rest of the element, including its end tag.
+         */
+        void read() throws XmlPullParserException, IOException;
     }
 
-    private static void collectOneTransliteration(XmlPullParser p,
-                                                  @Nullable String lang,
-                                                  Map<String, List<RomajiSyllable>> map)
+    private interface SidecarTextReader {
+        /**
+         * Reads the rest of the text element, including its end tag.
+         *
+         * @param lineKey Key of the line that the text is for.
+         */
+        void read(String lineKey) throws XmlPullParserException, IOException;
+    }
+
+    /**
+     * Reads the rest of the current element, and passes all elements inside it that have the name to the reader.
+     */
+    private static void readElements(XmlPullParser p, String name, ElementReader reader)
             throws XmlPullParserException, IOException {
         int depth = 1;
         while (depth > 0) {
@@ -548,19 +542,8 @@ public final class TTMLParser {
                 break;
             }
             if (event == XmlPullParser.START_TAG) {
-                final String local = localName(p.getName());
-                if ("text".equals(local)) {
-                    final String forKey = getAttr(p, null, "for", "for");
-                    if (forKey != null && !forKey.isEmpty()) {
-                        final List<RomajiSyllable> syllables = parseTransliterationText(p);
-                        if (!syllables.isEmpty()) {
-                            final String key = (lang != null && !lang.isEmpty())
-                                    ? lang + ":" + forKey : forKey;
-                            map.put(key, syllables);
-                            continue;
-                        }
-                    }
-                    skipElement(p);
+                if (name.equals(localName(p.getName()))) {
+                    reader.read();
                 } else {
                     depth++;
                 }
@@ -570,9 +553,39 @@ public final class TTMLParser {
         }
     }
 
+    /**
+     * Reads the rest of a transliteration or a translation, which has a text element for each line.
+     */
+    private static void readSidecarTexts(XmlPullParser p, SidecarTextReader reader)
+            throws XmlPullParserException, IOException {
+        readElements(p, "text", () -> {
+            String lineKey = getAttr(p, null, "for", "for");
+            if (lineKey == null || lineKey.isEmpty()) {
+                skipElement(p);
+            } else {
+                reader.read(lineKey);
+            }
+        });
+    }
+
+    private static void collectSidecarTransliterations(XmlPullParser p,
+                                                       Map<String, List<RomajiSyllable>> map)
+            throws XmlPullParserException, IOException {
+        readElements(p, "transliteration", () -> {
+            String lang = getAttr(p, NS_XML, "lang", "xml:lang");
+            String keyPrefix = lang == null || lang.isEmpty() ? "" : lang + ":";
+            readSidecarTexts(p, lineKey -> {
+                List<RomajiSyllable> syllables = parseTransliterationText(p);
+                if (!syllables.isEmpty()) {
+                    map.put(keyPrefix + lineKey, syllables);
+                }
+            });
+        });
+    }
+
     private static List<RomajiSyllable> parseTransliterationText(XmlPullParser p)
             throws XmlPullParserException, IOException {
-        final List<RomajiSyllable> syllables = new ArrayList<>();
+        List<RomajiSyllable> syllables = new ArrayList<>();
         int depth = 1;
         while (depth > 0) {
             final int event = p.next();
@@ -580,17 +593,17 @@ public final class TTMLParser {
                 break;
             }
             if (event == XmlPullParser.START_TAG) {
-                final String local = localName(p.getName());
+                String local = localName(p.getName());
                 if ("span".equals(local)) {
-                    final String begin = getAttr(p, null, "begin", "begin");
-                    final String end = getAttr(p, null, "end", "end");
-                    final String dur = getAttr(p, null, "dur", "dur");
+                    String begin = getAttr(p, null, "begin", "begin");
+                    String end = getAttr(p, null, "end", "end");
+                    String dur = getAttr(p, null, "dur", "dur");
                     if (hasTiming(begin, end, dur)) {
-                        final String text = normalizeText(readTextContent(p));
-                        if (!text.isEmpty()) {
+                        String raw = normalizeTextRaw(readTextContent(p));
+                        if (!raw.trim().isEmpty()) {
                             final long beginMs = parseTime(begin);
                             final long endMs = resolveEndTime(beginMs, end, dur, DEFAULT_FRAME_RATE);
-                            syllables.add(new RomajiSyllable(beginMs, endMs, text));
+                            appendRomajiSyllable(syllables, beginMs, endMs, raw);
                         }
                     } else {
                         skipElement(p);
@@ -601,11 +614,13 @@ public final class TTMLParser {
             } else if (event == XmlPullParser.END_TAG) {
                 depth--;
             } else if (event == XmlPullParser.TEXT) {
-                final String text = p.getText();
+                String text = p.getText();
                 if (text != null) {
-                    final String trimmed = normalizeText(text);
-                    if (!trimmed.isEmpty()) {
-                        syllables.add(new RomajiSyllable(0, 0, trimmed));
+                    String raw = normalizeTextRaw(text);
+                    if (!raw.trim().isEmpty()) {
+                        appendRomajiSyllable(syllables, 0, 0, raw);
+                    } else if (!raw.isEmpty() && !syllables.isEmpty()) {
+                        appendTrailingSpace(syllables);
                     }
                 }
             }
@@ -613,81 +628,64 @@ public final class TTMLParser {
         return syllables;
     }
 
-    private static void collectSidecarTranslations(XmlPullParser p,
-                                                   Map<String, SidecarTranslation> map)
-            throws XmlPullParserException, IOException {
-        int depth = 1;
-        int eventCount = 0;
-        while (depth > 0 && eventCount < 100_000) {
-            final int event = p.next();
-            eventCount++;
-            if (event == XmlPullParser.END_DOCUMENT) {
-                break;
-            }
+    private static void appendRomajiSyllable(List<RomajiSyllable> syllables,
+                                             long beginMs, long endMs, String raw) {
+        if (raw.isEmpty()) {
+            return;
+        }
+        if (Character.isWhitespace(raw.charAt(0)) && !syllables.isEmpty()) {
+            appendTrailingSpace(syllables);
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return;
+        }
+        String withTrail = Character.isWhitespace(raw.charAt(raw.length() - 1))
+                ? trimmed + " " : trimmed;
+        syllables.add(new RomajiSyllable(beginMs, endMs, withTrail));
+    }
 
-            if (event == XmlPullParser.START_TAG) {
-                final String local = localName(p.getName());
-                if ("translation".equals(local)) {
-                    final String lang = getAttr(p, NS_XML, "lang", "xml:lang");
-                    if (lang != null && !lang.isEmpty()) {
-                        collectOneTranslation(p, lang, map);
-                        continue;
-                    }
-                    skipElement(p);
-                } else {
-                    depth++;
-                }
-            } else if (event == XmlPullParser.END_TAG) {
-                depth--;
-            }
+    private static void appendTrailingSpace(List<RomajiSyllable> syllables) {
+        final int lastIdx = syllables.size() - 1;
+        RomajiSyllable prev = syllables.get(lastIdx);
+        if (!prev.text().isEmpty() && !Character.isWhitespace(prev.text().charAt(prev.text().length() - 1))) {
+            syllables.set(lastIdx, new RomajiSyllable(prev.startMs(), prev.endMs(), prev.text() + " "));
         }
     }
 
-    private static void collectOneTranslation(XmlPullParser p, String lang,
-                                              Map<String, SidecarTranslation> map)
+    private static void collectSidecarTranslations(XmlPullParser p,
+                                                   Map<String, SidecarTranslation> map)
             throws XmlPullParserException, IOException {
-        int depth = 1;
-        while (depth > 0) {
-            final int event = p.next();
-            if (event == XmlPullParser.END_DOCUMENT) {
-                break;
+        readElements(p, "translation", () -> {
+            String lang = getAttr(p, NS_XML, "lang", "xml:lang");
+            if (lang == null || lang.isEmpty()) {
+                skipElement(p);
+                return;
             }
-            if (event == XmlPullParser.START_TAG) {
-                final String local = localName(p.getName());
-                if ("text".equals(local)) {
-                    final String forKey = getAttr(p, null, "for", "for");
-                    if (forKey != null && !forKey.isEmpty()) {
-                        final SidecarTranslation st = parseTranslationText(p);
-                        if (!st.text().isEmpty()) {
-                            map.put(lang + ":" + forKey, st);
-                        }
-                        continue;
-                    }
-                    skipElement(p);
-                } else {
-                    depth++;
+            readSidecarTexts(p, lineKey -> {
+                SidecarTranslation translation = parseTranslationText(p);
+                if (!translation.text().isEmpty()) {
+                    map.put(lang + ":" + lineKey, translation);
                 }
-            } else if (event == XmlPullParser.END_TAG) {
-                depth--;
-            }
-        }
+            });
+        });
     }
 
     private static SidecarTranslation parseTranslationText(XmlPullParser p)
             throws XmlPullParserException, IOException {
-        final StringBuilder mainFullText = new StringBuilder();
-        final List<Word> mainWords = new ArrayList<>();
-        final StringBuilder bgFullText = new StringBuilder();
-        final List<Word> bgWords = new ArrayList<>();
+        StringBuilder mainFullText = new StringBuilder();
+        List<Word> mainWords = new ArrayList<>();
+        StringBuilder bgFullText = new StringBuilder();
+        List<Word> bgWords = new ArrayList<>();
         boolean inBg = false;
         int bgWrapperDepth = 0;
 
         boolean inMainWord = false;
-        final StringBuilder mainWordBuf = new StringBuilder();
+        StringBuilder mainWordBuf = new StringBuilder();
         long mainWordBegin = 0, mainWordEnd = 0;
 
         boolean inBgWord = false;
-        final StringBuilder bgWordBuf = new StringBuilder();
+        StringBuilder bgWordBuf = new StringBuilder();
         long bgWordBegin = 0, bgWordEnd = 0;
 
         int depth = 1;
@@ -699,8 +697,8 @@ public final class TTMLParser {
             }
             if (event == XmlPullParser.START_TAG) {
                 depth++;
-                final String local = localName(p.getName());
-                final String role = getAttr(p, NS_TTM, "role", "ttm:role");
+                String local = localName(p.getName());
+                String role = getAttr(p, NS_TTM, "role", "ttm:role");
 
                 if ("x-bg".equals(role)) {
                     inBg = true;
@@ -716,9 +714,9 @@ public final class TTMLParser {
                         endWordWithBreak(mainWords, mainFullText);
                     }
                 } else if ("span".equals(local)) {
-                    final String beginAttr = getAttr(p, null, "begin", "begin");
-                    final String endAttr = getAttr(p, null, "end", "end");
-                    final String durAttr = getAttr(p, null, "dur", "dur");
+                    String beginAttr = getAttr(p, null, "begin", "begin");
+                    String endAttr = getAttr(p, null, "end", "end");
+                    String durAttr = getAttr(p, null, "dur", "dur");
                     if (hasTiming(beginAttr, endAttr, durAttr)) {
                         if (inBg) {
                             inBgWord = true;
@@ -744,42 +742,10 @@ public final class TTMLParser {
                 if (depth <= 1) {
                     if (inBgWord) {
                         inBgWord = false;
-                        final String normalized = normalizeTextRaw(bgWordBuf.toString());
-                        final boolean startsWithSpace = !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(0));
-                        final boolean endsWithSpace = !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(normalized.length() - 1));
-                        final String text = normalized.trim();
-                        bgFullText.append(normalized);
-                        if (startsWithSpace && !bgWords.isEmpty()) {
-                            final Word prev = bgWords.get(bgWords.size() - 1);
-                            bgWords.set(bgWords.size() - 1,
-                                    new Word(prev.startMs(), prev.endMs(), prev.text(),
-                                            prev.romaji(), true, prev.ruby()));
-                        }
-                        if (!text.isEmpty()) {
-                            bgWords.add(new Word(bgWordBegin, bgWordEnd, text, null,
-                                    endsWithSpace));
-                        }
+                        addWord(bgWords, bgFullText, bgWordBuf.toString(), bgWordBegin, bgWordEnd, false);
                     } else if (inMainWord) {
                         inMainWord = false;
-                        final String normalized = normalizeTextRaw(mainWordBuf.toString());
-                        final boolean startsWithSpace = !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(0));
-                        final boolean endsWithSpace = !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(normalized.length() - 1));
-                        final String text = normalized.trim();
-                        mainFullText.append(normalized);
-                        if (startsWithSpace && !mainWords.isEmpty()) {
-                            final Word prev = mainWords.get(mainWords.size() - 1);
-                            mainWords.set(mainWords.size() - 1,
-                                    new Word(prev.startMs(), prev.endMs(), prev.text(),
-                                            prev.romaji(), true, prev.ruby()));
-                        }
-                        if (!text.isEmpty()) {
-                            mainWords.add(new Word(mainWordBegin, mainWordEnd, text, null,
-                                    endsWithSpace));
-                        }
+                        addWord(mainWords, mainFullText, mainWordBuf.toString(), mainWordBegin, mainWordEnd, false);
                     } else if (inBg && bgWrapperDepth > 0) {
                         bgWrapperDepth--;
                     } else if (inBg) {
@@ -787,7 +753,7 @@ public final class TTMLParser {
                     }
                 }
             } else if (event == XmlPullParser.TEXT) {
-                final String raw = p.getText();
+                String raw = p.getText();
                 if (raw == null || raw.isEmpty()) continue;
                 if (inBgWord) {
                     bgWordBuf.append(raw);
@@ -796,80 +762,106 @@ public final class TTMLParser {
                 } else if (inBg && bgWrapperDepth == 0) {
                     bgFullText.append(raw);
                     // Whitespace between bg word spans
-                    if (!raw.contains("\n") && raw.trim().isEmpty() && !bgWords.isEmpty()) {
-                        final Word prev = bgWords.get(bgWords.size() - 1);
-                        if (!prev.endsWithSpace()) {
-                            bgWords.set(bgWords.size() - 1, new Word(
-                                    prev.startMs(), prev.endMs(),
-                                    prev.text(), prev.romaji(), true, prev.ruby()));
-                        }
+                    if (!raw.contains("\n") && raw.trim().isEmpty()) {
+                        endLastWordWithSpace(bgWords);
                     }
                 } else if (!inBg) {
                     mainFullText.append(raw);
                     // Whitespace between main word spans
-                    if (!raw.contains("\n") && raw.trim().isEmpty() && !mainWords.isEmpty()) {
-                        final Word prev = mainWords.get(mainWords.size() - 1);
-                        if (!prev.endsWithSpace()) {
-                            mainWords.set(mainWords.size() - 1, new Word(
-                                    prev.startMs(), prev.endMs(),
-                                    prev.text(), prev.romaji(), true, prev.ruby()));
-                        }
+                    if (!raw.contains("\n") && raw.trim().isEmpty()) {
+                        endLastWordWithSpace(mainWords);
                     }
                 }
             }
         }
 
-        final String main = normalizeText(mainFullText.toString());
-        final String bg = normalizeText(bgFullText.toString());
+        String main = normalizeText(mainFullText.toString());
+        String bg = normalizeText(bgFullText.toString());
 
-        if (!mainWords.isEmpty()) {
-            final Word first = mainWords.get(0);
-            if (first.text().startsWith(" ")) {
-                mainWords.set(0, new Word(first.startMs(), first.endMs(),
-                        first.text().substring(1).trim(), first.romaji(), first.endsWithSpace(), first.ruby()));
-            }
-            final int lastIdx = mainWords.size() - 1;
-            final Word last = mainWords.get(lastIdx);
-            if (last.text().endsWith(" ") || last.endsWithSpace()) {
-                mainWords.set(lastIdx, new Word(last.startMs(), last.endMs(),
-                        last.text().trim(), last.romaji(), false, last.ruby()));
-            }
+        trimWords(mainWords);
+        trimWords(bgWords);
+
+        return new SidecarTranslation(main, timedWordsOrNull(mainWords),
+                bg.isEmpty() ? null : bg, timedWordsOrNull(bgWords));
+    }
+
+    /**
+     * @return The words, or null if there are none or the only one has no time.
+     */
+    @Nullable
+    private static List<Word> timedWordsOrNull(List<Word> words) {
+        final boolean untimed = words.isEmpty()
+                || (words.size() == 1 && words.get(0).startMs() == 0 && words.get(0).endMs() == 0);
+        return untimed ? null : words;
+    }
+
+    /**
+     * Adds the text of a span as a word. A space before the text belongs to the word before it.
+     *
+     * @param ignoreSpaces If spaces around the text are not spaces between words.
+     */
+    private static void addWord(List<Word> words, StringBuilder fullText, String rawText,
+                                long startMs, long endMs, boolean ignoreSpaces) {
+        String normalized = normalizeTextRaw(rawText);
+        fullText.append(normalized);
+        if (normalized.isEmpty()) {
+            return;
         }
 
-        if (!bgWords.isEmpty()) {
-            final Word first = bgWords.get(0);
-            if (first.text().startsWith(" ")) {
-                bgWords.set(0, new Word(first.startMs(), first.endMs(),
-                        first.text().substring(1).trim(), first.romaji(), first.endsWithSpace(), first.ruby()));
-            }
-            final int lastIdx = bgWords.size() - 1;
-            final Word last = bgWords.get(lastIdx);
-            if (last.text().endsWith(" ") || last.endsWithSpace()) {
-                bgWords.set(lastIdx, new Word(last.startMs(), last.endMs(),
-                        last.text().trim(), last.romaji(), false, last.ruby()));
-            }
+        final boolean startsWithSpace = !ignoreSpaces && Character.isWhitespace(normalized.charAt(0));
+        final boolean endsWithSpace = !ignoreSpaces
+                && Character.isWhitespace(normalized.charAt(normalized.length() - 1));
+        if (startsWithSpace) {
+            endLastWordWithSpace(words);
         }
+        String text = normalized.trim();
+        if (!text.isEmpty()) {
+            words.add(new Word(startMs, endMs, text, null, endsWithSpace));
+        }
+    }
 
-        final List<Word> finalMainWords = (mainWords.size() == 1
-                && mainWords.get(0).startMs() == 0 && mainWords.get(0).endMs() == 0)
-                ? null : (mainWords.isEmpty() ? null : mainWords);
-        final List<Word> finalBgWords = (bgWords.size() == 1
-                && bgWords.get(0).startMs() == 0 && bgWords.get(0).endMs() == 0)
-                ? null : (bgWords.isEmpty() ? null : bgWords);
+    /**
+     * Adds the text of a translation or romanization span after the text the language already has.
+     */
+    private static void addInlineText(Map<String, String> texts, @Nullable String lang, StringBuilder spanText) {
+        String text = spanText.toString().trim();
+        if (lang != null && !text.isEmpty()) {
+            texts.merge(lang, text, (first, second) -> first + " " + second);
+        }
+    }
 
-        return new SidecarTranslation(main, finalMainWords,
-                bg.isEmpty() ? null : bg, finalBgWords);
+    private static void endLastWordWithSpace(List<Word> words) {
+        if (words.isEmpty()) {
+            return;
+        }
+        final int lastIndex = words.size() - 1;
+        Word last = words.get(lastIndex);
+        if (!last.endsWithSpace()) {
+            words.set(lastIndex, last.withEndsWithSpace(true));
+        }
+    }
+
+    /**
+     * Removes the space before the first and after the last word.
+     */
+    private static void trimWords(List<Word> words) {
+        if (words.isEmpty()) {
+            return;
+        }
+        Word first = words.get(0);
+        if (first.text().startsWith(" ")) {
+            words.set(0, first.withText(first.text().trim()));
+        }
+        final int lastIndex = words.size() - 1;
+        Word last = words.get(lastIndex);
+        if (last.text().endsWith(" ") || last.endsWithSpace()) {
+            words.set(lastIndex, last.withText(last.text().trim()).withEndsWithSpace(false));
+        }
     }
 
     /** A line break between words: the word before it now ends in a space, as does the text. */
     private static void endWordWithBreak(List<Word> words, StringBuilder text) {
-        if (!words.isEmpty()) {
-            final Word last = words.get(words.size() - 1);
-            if (!last.endsWithSpace()) {
-                words.set(words.size() - 1, new Word(last.startMs(), last.endMs(), last.text(),
-                        last.romaji(), true, last.ruby()));
-            }
-        }
+        endLastWordWithSpace(words);
         if (Utils.isNotEmpty(text) && text.charAt(text.length() - 1) != ' ') {
             text.append(' ');
         }
@@ -879,38 +871,38 @@ public final class TTMLParser {
     private static ParsedLine processPElement(XmlPullParser p, long pBegin, long pEnd, int frameRate)
             throws XmlPullParserException, IOException {
 
-        final List<Word> words = new ArrayList<>();
-        final StringBuilder fullText = new StringBuilder();
+        List<Word> words = new ArrayList<>();
+        StringBuilder fullText = new StringBuilder();
 
         boolean inTranslation = false;
-        final StringBuilder transBuf = new StringBuilder();
+        StringBuilder transBuf = new StringBuilder();
         String transLang = null;
         boolean inRoman = false;
-        final StringBuilder romanBuf = new StringBuilder();
+        StringBuilder romanBuf = new StringBuilder();
         String romanLang = null;
 
-        final Map<String, String> inlineTrans = new HashMap<>();
-        final Map<String, String> inlineRoma = new HashMap<>();
-        final Map<String, String> bgInlineTrans = new HashMap<>();
-        final Map<String, String> bgInlineRoma = new HashMap<>();
+        Map<String, String> inlineTrans = new HashMap<>();
+        Map<String, String> inlineRoma = new HashMap<>();
+        Map<String, String> bgInlineTrans = new HashMap<>();
+        Map<String, String> bgInlineRoma = new HashMap<>();
 
         boolean inBg = false;
-        final List<Word> bgWords = new ArrayList<>();
-        final StringBuilder bgFullText = new StringBuilder();
-        final StringBuilder bgWordBuf = new StringBuilder();
+        List<Word> bgWords = new ArrayList<>();
+        StringBuilder bgFullText = new StringBuilder();
+        StringBuilder bgWordBuf = new StringBuilder();
         long bgWordBegin = 0, bgWordEnd = 0;
         int bgWrapperDepth = 0;
         String bgAgentId = null;
         long bgBeginMs = 0, bgEndMs = 0;
-        final StringBuilder bgTransBuf = new StringBuilder();
-        final StringBuilder bgRomanBuf = new StringBuilder();
+        StringBuilder bgTransBuf = new StringBuilder();
+        StringBuilder bgRomanBuf = new StringBuilder();
         boolean inBgTranslation = false;
         boolean inBgRoman = false;
         boolean inBgWord = false;
-        final List<LyricsLine> bgLines = new ArrayList<>();
+        List<LyricsLine> bgLines = new ArrayList<>();
 
         boolean inWord = false;
-        final StringBuilder wordBuf = new StringBuilder();
+        StringBuilder wordBuf = new StringBuilder();
         long wordBegin = 0, wordEnd = 0;
         int wrapperDepth = 0;
 
@@ -918,15 +910,15 @@ public final class TTMLParser {
         int rubyContainerInnerDepth = 0;
         boolean inRubyBase = false;
         int rubyBaseInnerDepth = 0;
-        final StringBuilder rubyBaseBuf = new StringBuilder();
+        StringBuilder rubyBaseBuf = new StringBuilder();
         boolean inRubyTextContainer = false;
         int rubyTextContainerInnerDepth = 0;
         boolean inRubyText = false;
         int rubyTextInnerDepth = 0;
-        final StringBuilder rubyTextBuf = new StringBuilder();
+        StringBuilder rubyTextBuf = new StringBuilder();
         long rubyTextBegin = 0, rubyTextEnd = 0;
         long rubyContainerBegin = 0, rubyContainerEnd = 0;
-        final List<RomajiSyllable> rubyTags = new ArrayList<>();
+        List<RomajiSyllable> rubyTags = new ArrayList<>();
 
         int depth = 1;
 
@@ -937,8 +929,8 @@ public final class TTMLParser {
             }
             if (event == XmlPullParser.START_TAG) {
                 depth++;
-                final String local = localName(p.getName());
-                final String htmlRuby = htmlRubyRole(local);
+                String local = localName(p.getName());
+                String htmlRuby = htmlRubyRole(local);
 
                 if ("br".equals(local)) {
                     // A line break inside a paragraph: treat as a word separator.
@@ -972,12 +964,12 @@ public final class TTMLParser {
                     continue;
                 }
 
-                final String role = getAttr(p, NS_TTM, "role", "ttm:role");
-                final String rubyAttr = getAttr(p, NS_TTS, "ruby", "tts:ruby");
-                final String ruby = rubyAttr != null ? rubyAttr : htmlRuby;
-                final String beginAttr = getAttr(p, null, "begin", "begin");
-                final String endAttr = getAttr(p, null, "end", "end");
-                final String durAttr = getAttr(p, null, "dur", "dur");
+                String role = getAttr(p, NS_TTM, "role", "ttm:role");
+                String rubyAttr = getAttr(p, NS_TTS, "ruby", "tts:ruby");
+                String ruby = rubyAttr != null ? rubyAttr : htmlRuby;
+                String beginAttr = getAttr(p, null, "begin", "begin");
+                String endAttr = getAttr(p, null, "end", "end");
+                String durAttr = getAttr(p, null, "dur", "dur");
 
                 // Ruby is settled first: an annotation sits inside the vocal it reads,
                 // so the background branch below would drop its base text.
@@ -1080,48 +1072,26 @@ public final class TTMLParser {
                     wrapperDepth++;
                 }
             } else if (event == XmlPullParser.END_TAG) {
-                final String local = localName(p.getName());
+                String local = localName(p.getName());
 
                 if ("span".equals(local) || htmlRubyRole(local) != null) {
                     if (inBgTranslation) {
                         inBgTranslation = false;
-                        final String btText = bgTransBuf.toString().trim();
-                        if (!btText.isEmpty()) {
-                            bgInlineTrans.merge("bg", btText, (a, b) -> a + " " + b);
-                        }
+                        addInlineText(bgInlineTrans, "bg", bgTransBuf);
                     } else if (inBgRoman) {
                         inBgRoman = false;
-                        final String brText = bgRomanBuf.toString().trim();
-                        if (!brText.isEmpty()) {
-                            bgInlineRoma.merge("bg", brText, (a, b) -> a + " " + b);
-                        }
+                        addInlineText(bgInlineRoma, "bg", bgRomanBuf);
                     } else if (inBgWord) {
                         inBgWord = false;
-                        final String rawBgWord = bgWordBuf.toString();
-                        final String normalized = normalizeTextRaw(rawBgWord);
-                        final boolean isFormatting = rawBgWord.contains("\n");
-                        final boolean startsWithSpace = !isFormatting && !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(0));
-                        final boolean endsWithSpace = !isFormatting && !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(normalized.length() - 1));
-                        final String text = normalized.trim();
-                        bgFullText.append(normalized);
-                        if (startsWithSpace && !bgWords.isEmpty()) {
-                            final Word prev = bgWords.get(bgWords.size() - 1);
-                            bgWords.set(bgWords.size() - 1,
-                                    new Word(prev.startMs(), prev.endMs(), prev.text(),
-                                            prev.romaji(), true, prev.ruby()));
-                        }
-                        if (!text.isEmpty()) {
-                            bgWords.add(new Word(bgWordBegin, bgWordEnd, text, null,
-                                    endsWithSpace));
-                        }
+                        // A line break in the word is only layout of the file.
+                        String rawBgWord = bgWordBuf.toString();
+                        addWord(bgWords, bgFullText, rawBgWord, bgWordBegin, bgWordEnd, rawBgWord.contains("\n"));
                     } else if (inRubyText && inRubyContainer) {
                         if (rubyTextInnerDepth > 0) {
                             rubyTextInnerDepth--;
                         } else {
                             inRubyText = false;
-                            final String text = normalizeText(rubyTextBuf.toString());
+                            String text = normalizeText(rubyTextBuf.toString());
                             if (!text.isEmpty()) {
                                 rubyTags.add(new RomajiSyllable(
                                         rubyTextBegin, rubyTextEnd, text));
@@ -1144,7 +1114,7 @@ public final class TTMLParser {
                             rubyContainerInnerDepth--;
                         } else {
                             inRubyContainer = false;
-                            final String baseText = normalizeText(rubyBaseBuf.toString());
+                            String baseText = normalizeText(rubyBaseBuf.toString());
                             if (!baseText.isEmpty()) {
                                 long rBegin = 0, rEnd = 0;
                                 if (!rubyTags.isEmpty()) {
@@ -1160,10 +1130,10 @@ public final class TTMLParser {
                                     if (Utils.isNotEmpty(rubyBuilder)) rubyBuilder.append(' ');
                                     rubyBuilder.append(rs.text());
                                 }
-                                final String rubyText = Utils.isNotEmpty(rubyBuilder) ? rubyBuilder.toString() : null;
+                                String rubyText = Utils.isNotEmpty(rubyBuilder) ? rubyBuilder.toString() : null;
                                 // The ruby is drawn as furigana. The romaji reads the kana, which is
                                 // the ruby unless that is a gloss, such as "Normal" over ノルマ.
-                                final String romaji;
+                                String romaji;
                                 if (ScriptDetector.containsKana(rubyText)) {
                                     romaji = KanaRomanizer.romanizeSyllables(rubyText);
                                 } else if (ScriptDetector.containsKana(baseText)) {
@@ -1173,7 +1143,7 @@ public final class TTMLParser {
                                 }
 
                                 // The base is the sung text either way, only the line differs.
-                                final Word word = new Word(rBegin, rEnd, baseText, romaji, false, rubyText);
+                                Word word = new Word(rBegin, rEnd, baseText, romaji, false, rubyText);
                                 if (inBg) {
                                     bgFullText.append(baseText);
                                     bgWords.add(word);
@@ -1193,44 +1163,22 @@ public final class TTMLParser {
                         inBg = false;
                     } else if (inTranslation) {
                         inTranslation = false;
-                        final String tText = transBuf.toString().trim();
-                        if (!tText.isEmpty() && transLang != null) {
-                            inlineTrans.merge(transLang, tText, (a, b) -> a + " " + b);
-                        }
+                        addInlineText(inlineTrans, transLang, transBuf);
                     } else if (inRoman) {
                         inRoman = false;
-                        final String rText = romanBuf.toString().trim();
-                        if (!rText.isEmpty() && romanLang != null) {
-                            inlineRoma.merge(romanLang, rText, (a, b) -> a + " " + b);
-                        }
+                        addInlineText(inlineRoma, romanLang, romanBuf);
                     } else if (inWord) {
                         inWord = false;
-                        final String rawWord = wordBuf.toString();
-                        final String normalized = normalizeTextRaw(rawWord);
-                        final boolean isFormatting = rawWord.contains("\n");
-                        final boolean startsWithSpace = !isFormatting && !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(0));
-                        final boolean endsWithSpace = !isFormatting && !normalized.isEmpty()
-                                && Character.isWhitespace(normalized.charAt(normalized.length() - 1));
-                        final String text = normalized.trim();
-                        fullText.append(normalized);
-                        if (startsWithSpace && !words.isEmpty()) {
-                            final Word prev = words.get(words.size() - 1);
-                            words.set(words.size() - 1,
-                                    new Word(prev.startMs(), prev.endMs(), prev.text(),
-                                            prev.romaji(), true, prev.ruby()));
-                        }
-                        if (!text.isEmpty()) {
-                            words.add(new Word(wordBegin, wordEnd, text, null,
-                                    endsWithSpace));
-                        }
+                        // A line break in the word is only layout of the file.
+                        String rawWord = wordBuf.toString();
+                        addWord(words, fullText, rawWord, wordBegin, wordEnd, rawWord.contains("\n"));
                     } else if (wrapperDepth > 0) {
                         wrapperDepth--;
                     }
                 }
                 depth--;
             } else if (event == XmlPullParser.TEXT) {
-                final String raw = p.getText();
+                String raw = p.getText();
                 if (raw == null || raw.isEmpty()) continue;
                 final boolean isWhitespace = raw.trim().isEmpty();
                 final boolean hasNewline = raw.contains("\n");
@@ -1248,23 +1196,11 @@ public final class TTMLParser {
                 } else if (inRubyContainer) {
                     // Text between the base and the ruby text is only layout whitespace.
                 } else if (inBg && bgWrapperDepth == 0) {
-                    if (isWhitespace) {
-                        if (!bgWords.isEmpty()) {
-                            final Word prev = bgWords.get(bgWords.size() - 1);
-                            final boolean cjk = isContinuousCjk(prev.text());
-                            if (!hasNewline || !cjk) {
-                                if (Utils.isNotEmpty(bgFullText) && bgFullText.charAt(bgFullText.length() - 1) != ' ') {
-                                    bgFullText.append(' ');
-                                }
-                                if (!prev.endsWithSpace()) {
-                                    bgWords.set(bgWords.size() - 1, new Word(
-                                            prev.startMs(), prev.endMs(),
-                                            prev.text(), prev.romaji(), true, prev.ruby()));
-                                }
-                            }
-                        }
-                    } else {
+                    if (!isWhitespace) {
                         bgFullText.append(raw);
+                    } else if (!bgWords.isEmpty()
+                            && (!hasNewline || !isContinuousCjk(bgWords.get(bgWords.size() - 1).text()))) {
+                        endWordWithBreak(bgWords, bgFullText);
                     }
                 } else if (inTranslation) {
                     transBuf.append(raw);
@@ -1273,23 +1209,11 @@ public final class TTMLParser {
                 } else if (inWord && !inRubyContainer) {
                     wordBuf.append(raw);
                 } else if (!inBg && !inRubyContainer) {
-                    if (isWhitespace) {
-                        if (!words.isEmpty()) {
-                            final Word prev = words.get(words.size() - 1);
-                            final boolean cjk = isContinuousCjk(prev.text());
-                            if (!hasNewline || !cjk) {
-                                if (Utils.isNotEmpty(fullText) && fullText.charAt(fullText.length() - 1) != ' ') {
-                                    fullText.append(' ');
-                                }
-                                if (!prev.endsWithSpace()) {
-                                    words.set(words.size() - 1, new Word(
-                                            prev.startMs(), prev.endMs(),
-                                            prev.text(), prev.romaji(), true, prev.ruby()));
-                                }
-                            }
-                        }
-                    } else {
+                    if (!isWhitespace) {
                         fullText.append(raw);
+                    } else if (!words.isEmpty()
+                            && (!hasNewline || !isContinuousCjk(words.get(words.size() - 1).text()))) {
+                        endWordWithBreak(words, fullText);
                     }
                 }
             }
@@ -1335,19 +1259,7 @@ public final class TTMLParser {
             effectiveEnd = LyricsLine.NO_TIME;
         }
 
-        if (!words.isEmpty()) {
-            final Word first = words.get(0);
-            if (first.text().startsWith(" ")) {
-                words.set(0, new Word(first.startMs(), first.endMs(),
-                        first.text().substring(1).trim(), first.romaji(), first.endsWithSpace(), first.ruby()));
-            }
-            final int lastIdx = words.size() - 1;
-            final Word last = words.get(lastIdx);
-            if (last.text().endsWith(" ") || last.endsWithSpace()) {
-                words.set(lastIdx, new Word(last.startMs(), last.endMs(),
-                        last.text().trim(), last.romaji(), false, last.ruby()));
-            }
-        }
+        trimWords(words);
 
         if (inBg) {
             // Defensive: only reachable if an x-bg span was never closed.
@@ -1394,20 +1306,18 @@ public final class TTMLParser {
 
     private static void stripBgWordParens(List<Word> bgWords) {
         if (bgWords.isEmpty()) return;
-        final Word first = bgWords.get(0);
-        final String strippedFirst = TextTrim.stripLeading(
+        Word first = bgWords.get(0);
+        String strippedFirst = TextTrim.stripLeading(
                 first.text().replaceAll("^[(（]+", ""));
         if (!strippedFirst.equals(first.text())) {
-            bgWords.set(0, new Word(first.startMs(), first.endMs(),
-                    strippedFirst, first.romaji(), first.endsWithSpace(), first.ruby()));
+            bgWords.set(0, first.withText(strippedFirst));
         }
         final int lastIdx = bgWords.size() - 1;
-        final Word last = bgWords.get(lastIdx);
-        final String strippedLast = TextTrim.stripTrailing(
+        Word last = bgWords.get(lastIdx);
+        String strippedLast = TextTrim.stripTrailing(
                 last.text().replaceAll("[)）]+$", ""));
         if (!strippedLast.equals(last.text())) {
-            bgWords.set(lastIdx, new Word(last.startMs(), last.endMs(),
-                    strippedLast, last.romaji(), false, last.ruby()));
+            bgWords.set(lastIdx, last.withText(strippedLast).withEndsWithSpace(false));
         }
     }
 
@@ -1424,16 +1334,74 @@ public final class TTMLParser {
                 || b == Character.UnicodeBlock.KATAKANA;
     }
 
+    /**
+     * Aligns sidecar transliteration syllables to {@code words} into a scratch list and commits
+     * back only if every readable non-Latin word receives a reading, preventing partial Kanji leaks.
+     */
+    private static void alignRomajiToWordsIfComplete(List<Word> words,
+                                                     List<RomajiSyllable> sidecar) {
+        if (words.isEmpty() || sidecar.isEmpty()) {
+            return;
+        }
+        List<Word> candidate = new ArrayList<>(words);
+        alignRomajiToWords(candidate, sidecar);
+        for (Word w : candidate) {
+            String text = w.text() != null ? w.text().trim() : "";
+            if (text.isEmpty() || !hasReadableLetterOrDigit(text)
+                    || LyricsRomanizer.isPurelyLatinScript(text)) {
+                continue;
+            }
+            if (w.romaji() == null || w.romaji().trim().isEmpty()) {
+                return;
+            }
+        }
+        for (int i = 0; i < words.size(); i++) {
+            words.set(i, candidate.get(i));
+        }
+    }
+
+    private static boolean hasReadableLetterOrDigit(String text) {
+        for (int i = 0; i < text.length(); ) {
+            final int cp = Character.codePointAt(text, i);
+            i += Character.charCount(cp);
+            if (Character.isLetterOrDigit(cp)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasSidecarTiming(List<RomajiSyllable> sidecar) {
+        for (RomajiSyllable sub : sidecar) {
+            if (sub.endMs() > sub.startMs()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void alignRomajiToWords(List<Word> words,
                                            List<RomajiSyllable> sidecar) {
         if (words.isEmpty() || sidecar.isEmpty()) {
+            return;
+        }
+        // Pair syllables directly by index only when the sidecar has no per-syllable timing
+        // and matches the word count 1:1; timed sidecars must satisfy interval matching.
+        if (sidecar.size() == words.size() && !hasSidecarTiming(sidecar)) {
+            for (int i = 0; i < words.size(); i++) {
+                Word main = words.get(i);
+                String piece = sidecar.get(i).text().trim();
+                if (!piece.isEmpty()) {
+                    words.set(i, main.withRomaji(piece));
+                }
+            }
             return;
         }
 
         int romanSearchStart = 0;
 
         for (int i = 0; i < words.size(); i++) {
-            final Word main = words.get(i);
+            Word main = words.get(i);
             final long nextWordStart = (i + 1 < words.size()) ? words.get(i + 1).startMs() : Long.MAX_VALUE;
             final long mainEndBound = Math.min(main.endMs(), nextWordStart);
 
@@ -1446,7 +1414,7 @@ public final class TTMLParser {
 
             int j = romanSearchStart;
             while (j < sidecar.size()) {
-                final RomajiSyllable sub = sidecar.get(j);
+                RomajiSyllable sub = sidecar.get(j);
                 if (sub.startMs() >= mainEndBound + FAST_TRACK_MS && sub.startMs() > main.startMs() + FAST_TRACK_MS) {
                     break;
                 }
@@ -1483,13 +1451,11 @@ public final class TTMLParser {
             }
 
             if (multiLastIdx >= 0 && Utils.isNotEmpty(multiRoma)) {
-                words.set(i, new Word(main.startMs(), main.endMs(), main.text(),
-                        multiRoma.toString(), main.endsWithSpace(), main.ruby()));
+                words.set(i, main.withRomaji(multiRoma.toString()));
                 romanSearchStart = multiLastIdx + 1;
             } else if (bestIdx >= 0 && maxIou >= MIN_IOU) {
-                final RomajiSyllable sub = sidecar.get(bestIdx);
-                words.set(i, new Word(main.startMs(), main.endMs(), main.text(),
-                        sub.text(), main.endsWithSpace(), main.ruby()));
+                RomajiSyllable sub = sidecar.get(bestIdx);
+                words.set(i, main.withRomaji(sub.text().trim()));
                 romanSearchStart = bestIdx + 1;
             }
         }
@@ -1498,10 +1464,10 @@ public final class TTMLParser {
     @Nullable
     private static List<RomajiSyllable> findSidecarRoman(String lineId,
                                                          Map<String, List<RomajiSyllable>> sidecarRoman) {
-        final List<RomajiSyllable> exact = sidecarRoman.get(lineId);
+        List<RomajiSyllable> exact = sidecarRoman.get(lineId);
         if (exact != null) return exact;
         for (Map.Entry<String, List<RomajiSyllable>> e : sidecarRoman.entrySet()) {
-            final String key = e.getKey();
+            String key = e.getKey();
             final int sep = key.indexOf(':');
             if (sep > 0 && key.substring(sep + 1).equals(lineId)) {
                 return e.getValue();
@@ -1513,18 +1479,18 @@ public final class TTMLParser {
     private static String buildLineRomaji(List<Word> words,
                                           @Nullable List<RomajiSyllable> sidecar) {
         if (sidecar != null && !sidecar.isEmpty()) {
-            final StringBuilder sb = new StringBuilder();
+            StringBuilder sb = new StringBuilder();
             for (RomajiSyllable s : sidecar) {
                 if (s.text().isEmpty()) continue;
                 sb.append(s.text());
             }
-            final String result = sb.toString().trim();
+            String result = sb.toString().trim();
             if (!result.isEmpty() && LyricsRomanizer.isPurelyLatinScript(result)) {
                 return result;
             }
         }
 
-        final StringBuilder perWord = new StringBuilder();
+        StringBuilder perWord = new StringBuilder();
         boolean hasPerWord = false;
         for (Word w : words) {
             if (w.romaji() != null && !w.romaji().isEmpty() && LyricsRomanizer.isPurelyLatinScript(w.romaji())) {
@@ -1557,9 +1523,9 @@ public final class TTMLParser {
                                            int mainIndex, int bgCount) {
         // Keys may be "lang:lineId" or just "lineId" (no language)
         for (Map.Entry<String, List<RomajiSyllable>> entry : sidecarRoman.entrySet()) {
-            final String key = entry.getKey();
-            final String forId;
-            final String lang;
+            String key = entry.getKey();
+            String forId;
+            String lang;
 
             final int sep = key.indexOf(':');
             if (sep > 0) {
@@ -1572,17 +1538,17 @@ public final class TTMLParser {
 
             if (!lineId.equals(forId)) continue;
 
-            final List<RomajiSyllable> sidecar = entry.getValue();
+            List<RomajiSyllable> sidecar = entry.getValue();
             if (sidecar.isEmpty()) continue;
 
             if (sidecar.size() == 1 && sidecar.get(0).startMs() == 0 && sidecar.get(0).endMs() == 0) {
                 continue;
             }
 
-            final List<Word> alignedWords = new ArrayList<>(words);
+            List<Word> alignedWords = new ArrayList<>(words);
             alignRomajiToWords(alignedWords, sidecar);
 
-            final StringBuilder sb = new StringBuilder();
+            StringBuilder sb = new StringBuilder();
             for (Word w : alignedWords) {
                 if (w.romaji() != null && !w.romaji().isEmpty()) {
                     sb.append(w.romaji());
@@ -1591,29 +1557,56 @@ public final class TTMLParser {
                     }
                 }
             }
-            final String text = sb.toString().trim();
-            final String langKey = lang != null ? lang : "romaji";
-            final List<LyricsLine> langLines = romanizations.computeIfAbsent(
-                    langKey, k -> new ArrayList<>());
-            while (langLines.size() < mainIndex) {
-                langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
-            }
+            String text = sb.toString().trim();
+            String langKey = lang != null ? lang : "romaji";
+            List<LyricsLine> langLines = derivedLines(romanizations, langKey, mainIndex);
             if (langLines.size() == mainIndex) {
-                String lineContent = (!text.isEmpty() && LyricsRomanizer.isPurelyLatinScript(text)) ? text : "";
+                String rawSidecar = buildLineRomaji(words, sidecar);
+                String bestText = !rawSidecar.isEmpty() ? rawSidecar : text;
+                String lineContent = (!bestText.isEmpty() && LyricsRomanizer.isPurelyLatinScript(bestText)) ? bestText : "";
                 langLines.add(new LyricsLine(LyricsLine.NO_TIME, lineContent));
             }
         }
         padDerivedTo(romanizations, mainIndex + 1 + bgCount);
     }
 
-    private static void padDerivedTo(Map<String, List<LyricsLine>> derived, int size) {
-        if (derived == null || derived.isEmpty()) {
+    /**
+     * Adds the text of each language to the lines of the language.
+     *
+     * @param inlineTexts The text by language, or null for none.
+     * @param index       Index the added line has, unless there are more lines already.
+     */
+    private static void addInlineLines(Map<String, List<LyricsLine>> derived, String langPrefix,
+                                       @Nullable Map<String, String> inlineTexts, int index) {
+        if (inlineTexts == null) {
             return;
         }
-        for (List<LyricsLine> langLines : derived.values()) {
-            while (langLines.size() < size) {
-                langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
+        for (Map.Entry<String, String> entry : inlineTexts.entrySet()) {
+            if (!entry.getValue().isEmpty()) {
+                derivedLines(derived, langPrefix + entry.getKey(), index)
+                        .add(new LyricsLine(LyricsLine.NO_TIME, entry.getValue()));
             }
+        }
+    }
+
+    /**
+     * @return The lines of the language, filled up with empty lines to the size.
+     */
+    private static List<LyricsLine> derivedLines(Map<String, List<LyricsLine>> derived, String lang, int size) {
+        List<LyricsLine> lines = derived.computeIfAbsent(lang, key -> new ArrayList<>());
+        padTo(lines, size);
+        return lines;
+    }
+
+    private static void padDerivedTo(Map<String, List<LyricsLine>> derived, int size) {
+        for (List<LyricsLine> lines : derived.values()) {
+            padTo(lines, size);
+        }
+    }
+
+    private static void padTo(List<LyricsLine> lines, int size) {
+        while (lines.size() < size) {
+            lines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
         }
     }
 
@@ -1621,18 +1614,18 @@ public final class TTMLParser {
                                           Map<String, SidecarTranslation> sidecarTrans,
                                           Map<String, List<LyricsLine>> translations, int mainIndex, int bgCount) {
 
-        final Map<String, SidecarTranslation> mainByLang = new HashMap<>();
-        final Map<String, SidecarTranslation> bgByLang = new HashMap<>();
+        Map<String, SidecarTranslation> mainByLang = new HashMap<>();
+        Map<String, SidecarTranslation> bgByLang = new HashMap<>();
 
         for (Map.Entry<String, SidecarTranslation> entry : sidecarTrans.entrySet()) {
-            final String key = entry.getKey();
+            String key = entry.getKey();
             final int sep = key.indexOf(':');
             if (sep < 0) continue;
-            final String lang = key.substring(0, sep);
-            final String forId = key.substring(sep + 1);
+            String lang = key.substring(0, sep);
+            String forId = key.substring(sep + 1);
             if (!lineId.equals(forId)) continue;
 
-            final SidecarTranslation st = entry.getValue();
+            SidecarTranslation st = entry.getValue();
             mainByLang.put(lang, st);
             if (st.bgText() != null) {
                 bgByLang.put(lang, st);
@@ -1640,29 +1633,21 @@ public final class TTMLParser {
         }
 
         for (Map.Entry<String, SidecarTranslation> entry : mainByLang.entrySet()) {
-            final String lang = entry.getKey();
-            final SidecarTranslation st = entry.getValue();
-            final List<LyricsLine> langLines = translations.computeIfAbsent(
-                    lang, k -> new ArrayList<>());
-            while (langLines.size() < mainIndex) {
-                langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
-            }
+            String lang = entry.getKey();
+            SidecarTranslation st = entry.getValue();
+            List<LyricsLine> langLines = derivedLines(translations, lang, mainIndex);
             if (langLines.size() == mainIndex) {
                 langLines.add(new LyricsLine(LyricsLine.NO_TIME, st.text(), st.words()));
             }
         }
 
         for (Map.Entry<String, SidecarTranslation> entry : bgByLang.entrySet()) {
-            final String lang = "bg:" + entry.getKey();
-            final SidecarTranslation st = entry.getValue();
-            final List<LyricsLine> langLines = translations.computeIfAbsent(
-                    lang, k -> new ArrayList<>());
+            String lang = "bg:" + entry.getKey();
+            SidecarTranslation st = entry.getValue();
             final int firstBg = mainIndex + 1;
-            while (langLines.size() < firstBg) {
-                langLines.add(new LyricsLine(LyricsLine.NO_TIME, ""));
-            }
+            List<LyricsLine> langLines = derivedLines(translations, lang, firstBg);
             if (langLines.size() == firstBg) {
-                final String bgText = st.bgText() == null ? "" : st.bgText();
+                String bgText = st.bgText() == null ? "" : st.bgText();
                 langLines.add(bgText.isEmpty()
                         ? new LyricsLine(LyricsLine.NO_TIME, "")
                         : new LyricsLine(LyricsLine.NO_TIME, bgText, st.bgWords()));
@@ -1674,7 +1659,7 @@ public final class TTMLParser {
 
     private static String readTextContent(XmlPullParser p)
             throws XmlPullParserException, IOException {
-        final StringBuilder sb = new StringBuilder();
+        StringBuilder sb = new StringBuilder();
         int depth = 1;
         while (depth > 0) {
             final int event = p.next();
@@ -1686,7 +1671,7 @@ public final class TTMLParser {
             } else if (event == XmlPullParser.END_TAG) {
                 depth--;
             } else if (event == XmlPullParser.TEXT) {
-                final String text = p.getText();
+                String text = p.getText();
                 if (text != null) {
                     sb.append(text);
                 }
@@ -1724,14 +1709,14 @@ public final class TTMLParser {
      */
     private static long parseTime(@Nullable String raw, int frameRate) {
         if (raw == null || raw.isEmpty()) return 0;
-        final String trimmed = raw.trim();
+        String trimmed = raw.trim();
 
         // "indefinite" means the timing is not known yet.
         if (INDEFINITE.equalsIgnoreCase(trimmed)) {
             return 0;
         }
 
-        final Matcher sm = TIME_SMPTE.matcher(trimmed);
+        Matcher sm = TIME_SMPTE.matcher(trimmed);
         if (sm.matches()) {
             final long seconds = Long.parseLong(Objects.requireNonNull(sm.group(1))) * 3600
                     + Long.parseLong(Objects.requireNonNull(sm.group(2))) * 60
@@ -1740,10 +1725,10 @@ public final class TTMLParser {
         }
 
         // Try colon-separated format first: HH:MM:SS.mmm or MM:SS.mmm
-        final Matcher cm = TIME_COLON.matcher(trimmed);
+        Matcher cm = TIME_COLON.matcher(trimmed);
         if (cm.matches()) {
-            final String g1 = cm.group(1); // hours (HH:MM:SS) or minutes (MM:SS)
-            final String g2 = cm.group(2); // minutes (HH:MM:SS only)
+            String g1 = cm.group(1); // hours (HH:MM:SS) or minutes (MM:SS)
+            String g2 = cm.group(2); // minutes (HH:MM:SS only)
             // Seconds are the only mandatory group of TIME_COLON.
             final double sec = Double.parseDouble(Objects.requireNonNull(cm.group(3)));
             if (g1 != null && g2 != null) {
@@ -1759,7 +1744,7 @@ public final class TTMLParser {
         }
 
         // Try unit-suffixed format: 3.5s, 100ms, etc.
-        final Matcher m = TIME_UNIT.matcher(trimmed);
+        Matcher m = TIME_UNIT.matcher(trimmed);
         if (m.find()) {
             final double value = Double.parseDouble(Objects.requireNonNull(m.group(1)));
             return switch (Objects.requireNonNull(m.group(2))) {
@@ -1848,22 +1833,22 @@ public final class TTMLParser {
     }
 
     private static boolean isMetaNamespace(XmlPullParser p) {
-        final String ns = p.getNamespace();
+        String ns = p.getNamespace();
         if (NS_AMLL.equals(ns) || NS_COMPOSER.equals(ns) || NS_COMPOSER_LEGACY.equals(ns)) {
             return true;
         }
-        final String raw = p.getName();
+        String raw = p.getName();
         return raw != null && raw.startsWith("composer:");
     }
 
     private static void collectMetaCredit(XmlPullParser p, List<String> credits) {
-        final String ns = p.getNamespace();
-        final String key = getAttr(p, ns, "key", "key");
-        final String value = getAttr(p, ns, "value", "value");
+        String ns = p.getNamespace();
+        String key = getAttr(p, ns, "key", "key");
+        String value = getAttr(p, ns, "value", "value");
         if (key == null || value == null || key.isEmpty() || value.isEmpty()) {
             return;
         }
-        final Set<String> excluded = NS_AMLL.equals(ns) ? AMLL_EXCLUDED_KEYS : COMPOSER_EXCLUDED_KEYS;
+        Set<String> excluded = NS_AMLL.equals(ns) ? AMLL_EXCLUDED_KEYS : COMPOSER_EXCLUDED_KEYS;
         if (!excluded.contains(key)) {
             credits.add(key + ": " + value.trim());
         }
@@ -1887,25 +1872,25 @@ public final class TTMLParser {
      */
     @Nullable
     private static String getLyricAttr(XmlPullParser p, String local, @Nullable String fallbackQName) {
-        final String lrcRed = getAttr(p, NS_LRC_RED, local, null);
+        String lrcRed = getAttr(p, NS_LRC_RED, local, null);
         return lrcRed != null ? lrcRed : getAttr(p, NS_ITUNES, local, fallbackQName);
     }
 
     private static String getAttr(XmlPullParser p, @Nullable String ns,
                                   String local, @Nullable String fallbackQName) {
         if (ns != null) {
-            final String val = p.getAttributeValue(ns, local);
+            String val = p.getAttributeValue(ns, local);
             if (val != null) return val;
         }
         if (fallbackQName != null) {
-            final String val = p.getAttributeValue(null, fallbackQName);
+            String val = p.getAttributeValue(null, fallbackQName);
             if (val != null) return val;
         }
         for (int i = 0, n = p.getAttributeCount(); i < n; i++) {
-            final String name = p.getAttributeName(i);
+            String name = p.getAttributeName(i);
             if (name != null) {
                 final int colon = name.indexOf(':');
-                final String attrLocal = colon >= 0 ? name.substring(colon + 1) : name;
+                String attrLocal = colon >= 0 ? name.substring(colon + 1) : name;
                 if (attrLocal.equals(local)) {
                     return p.getAttributeValue(i);
                 }
@@ -1922,17 +1907,17 @@ public final class TTMLParser {
         if (result == null || result.lines().isEmpty()) return null;
 
         final int offsetMs = result.offsetMs();
-        final List<LyricsLine> shiftedLines = shiftLines(result.lines(), offsetMs);
-        final List<LyricsLine> shiftedRoman = shiftLines(result.romanization(), offsetMs);
-        final Map<String, List<LyricsLine>> shiftedTrans = shiftLineMap(result.translations(), offsetMs);
-        final Map<String, List<LyricsLine>> shiftedRoma = shiftLineMap(result.romanizations(), offsetMs);
+        List<LyricsLine> shiftedLines = shiftLines(result.lines(), offsetMs);
+        List<LyricsLine> shiftedRoman = shiftLines(result.romanization(), offsetMs);
+        Map<String, List<LyricsLine>> shiftedTrans = shiftLineMap(result.translations(), offsetMs);
+        Map<String, List<LyricsLine>> shiftedRoma = shiftLineMap(result.romanizations(), offsetMs);
 
         boolean synced = shiftedLines.stream()
                 .anyMatch(line -> line.startTimeMs() != LyricsLine.NO_TIME);
 
-        final String finalProvider = (providerName != null && !providerName.isEmpty())
+        String finalProvider = (providerName != null && !providerName.isEmpty())
                 ? providerName : (result.source() != null ? result.source() : "");
-        final String finalSourceUrl = (sourceUrl != null && !sourceUrl.isEmpty())
+        String finalSourceUrl = (sourceUrl != null && !sourceUrl.isEmpty())
                 ? sourceUrl : result.sourceUrl();
 
         return new Lyrics(shiftedLines, finalProvider, synced,
@@ -2001,6 +1986,7 @@ public final class TTMLParser {
             List<String> songwriters,
             List<String> amllCredits,
             List<String> morpheCredits,
+            List<String> standardCredits,
             Map<String, AgentInfo> agentTypes,
             Map<String, List<RomajiSyllable>> sidecarRoman,
             Map<String, SidecarTranslation> sidecarTrans,

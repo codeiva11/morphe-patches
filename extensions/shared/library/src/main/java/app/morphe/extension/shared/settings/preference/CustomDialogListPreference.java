@@ -18,11 +18,11 @@ import android.os.Bundle;
 import android.preference.ListPreference;
 import android.preference.PreferenceManager;
 import android.util.AttributeSet;
-import android.util.Pair;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ArrayAdapter;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -32,7 +32,9 @@ import androidx.annotation.ColorInt;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import java.util.function.IntConsumer;
 
@@ -135,6 +137,48 @@ public class CustomDialogListPreference extends ListPreference implements Settin
         return createCheckedListItem(context, Dim.dp12, Dim.dp24);
     }
 
+    /**
+     * A row of {@link #createCheckedListItem(Context)} with the text and checkmark in a color,
+     * and the text taking the width left by any view added after it.
+     */
+    public static LinearLayout createCheckedListItem(Context context, @ColorInt int color) {
+        LinearLayout row = createCheckedListItem(context);
+        TextView text = row.findViewById(ID_MORPHE_ITEM_TEXT);
+        text.setTextColor(color);
+        text.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageView check = row.findViewById(ID_MORPHE_CHECK_ICON);
+        check.setColorFilter(color);
+        return row;
+    }
+
+    /**
+     * Shows the checkmark of a row of {@link #createCheckedListItem(Context)},
+     * or the empty space that keeps the text of all rows aligned.
+     */
+    public static void setItemChecked(View row, boolean checked) {
+        row.findViewById(ID_MORPHE_CHECK_ICON).setVisibility(checked ? View.VISIBLE : View.GONE);
+        row.findViewById(ID_MORPHE_CHECK_ICON_PLACEHOLDER)
+                .setVisibility(checked ? View.GONE : View.INVISIBLE);
+    }
+
+    /**
+     * Adds a dimmed second line below the text of a row of {@link #createCheckedListItem(Context, int)}.
+     */
+    public static TextView addItemSummary(LinearLayout row) {
+        TextView text = row.findViewById(ID_MORPHE_ITEM_TEXT);
+        final int index = row.indexOfChild(text);
+        LinearLayout column = new LinearLayout(row.getContext());
+        column.setOrientation(LinearLayout.VERTICAL);
+        row.removeView(text);
+        row.addView(column, index, text.getLayoutParams());
+
+        TextView summary = CustomDialog.createSecondaryText(row.getContext(), "", 12);
+        column.addView(text, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        column.addView(summary);
+        return summary;
+    }
+
     static LinearLayout createCheckedListItem(Context context, int verticalPadding, int checkMarginEnd) {
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -180,6 +224,10 @@ public class CustomDialogListPreference extends ListPreference implements Settin
 
         final CharSequence[] entryValues;
         String selectedValue;
+        /**
+         * If the rows keep a column for the checkmark, which a list of actions has no use for.
+         */
+        private boolean checkColumn = true;
 
         public ListPreferenceArrayAdapter(Context context,
                                           CharSequence[] entries,
@@ -197,7 +245,7 @@ public class CustomDialogListPreference extends ListPreference implements Settin
             SubViewDataContainer holder;
 
             if (view == null) {
-                view = createCheckedListItem(getContext());
+                view = createCheckedListItem(getContext(), ThemeUtils.getDialogTextColor());
                 holder = new SubViewDataContainer();
                 holder.placeholder = view.findViewById(ID_MORPHE_CHECK_ICON_PLACEHOLDER);
                 holder.itemText = view.findViewById(ID_MORPHE_ITEM_TEXT);
@@ -209,14 +257,12 @@ public class CustomDialogListPreference extends ListPreference implements Settin
 
             CharSequence itemText = getItem(position);
             holder.itemText.setText(itemText);
-            holder.itemText.setTextColor(ThemeUtils.getDialogTextColor());
 
             // Show or hide checkmark and placeholder.
             String currentValue = entryValues[position].toString();
             boolean isSelected = currentValue.equals(selectedValue);
             holder.checkIcon.setVisibility(isSelected ? View.VISIBLE : View.GONE);
-            holder.checkIcon.setColorFilter(ThemeUtils.getDialogTextColor());
-            holder.placeholder.setVisibility(isSelected ? View.GONE : View.VISIBLE);
+            holder.placeholder.setVisibility(isSelected || !checkColumn ? View.GONE : View.VISIBLE);
 
             return view;
         }
@@ -228,16 +274,6 @@ public class CustomDialogListPreference extends ListPreference implements Settin
         public CharSequence getEntryValue(int position) {
             return entryValues[position];
         }
-    }
-
-    public CustomDialogListPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        PreferenceTranslations.translateEntries(this, attrs);
-    }
-
-    public CustomDialogListPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        PreferenceTranslations.translateEntries(this, attrs);
     }
 
     public CustomDialogListPreference(Context context, AttributeSet attrs) {
@@ -273,11 +309,7 @@ public class CustomDialogListPreference extends ListPreference implements Settin
         if (setting == null) {
             setting = SettingChange.findSetting(this, Setting.class);
         }
-        savesSetting = setting != null && isPersistent();
-        if (savesSetting) {
-            // Before attaching, which would read the value from the shared preferences.
-            setPersistent(false);
-        }
+        savesSetting = SettingChange.takeOverPersisting(this, setting);
 
         super.onAttachedToHierarchy(preferenceManager);
         updateFromSetting();
@@ -285,7 +317,7 @@ public class CustomDialogListPreference extends ListPreference implements Settin
 
     @Override
     protected boolean persistString(String value) {
-        if (!savesSetting) {
+        if (!savesSetting || setting == null) {
             return super.persistString(value);
         }
 
@@ -344,64 +376,134 @@ public class CustomDialogListPreference extends ListPreference implements Settin
                                           @Nullable String selectedValue, IntConsumer onSelected,
                                           @Nullable CharSequence neutralText,
                                           @Nullable Runnable neutralClick) {
+        return createListDialog(context, title, entries, entryValues, selectedValue, onSelected,
+                neutralText, neutralClick, true, null);
+    }
+
+    /**
+     * Creates the styled single choice dialog with a search bar above the list.
+     * Typing filters the entries, and {@code onSelected} still receives the index in {@code entries}.
+     *
+     * @param searchHint The hint of the search bar.
+     */
+    public static Dialog createSearchableListDialog(Context context, String title,
+                                                    CharSequence[] entries, CharSequence[] entryValues,
+                                                    @Nullable String selectedValue, IntConsumer onSelected,
+                                                    String searchHint) {
+        return createListDialog(context, title, entries, entryValues, selectedValue, onSelected,
+                null, null, true, searchHint);
+    }
+
+    /**
+     * Creates the styled dialog of a list of actions without showing it. Unlike a list of choices,
+     * its rows have no checkmark column, as none of them is ever the current one.
+     *
+     * @param title The title, which can be styled, or null for none.
+     * @param onSelected Receives the index of the action tapped, and the dialog closes.
+     */
+    public static Dialog createActionListDialog(Context context, @Nullable CharSequence title,
+                                                CharSequence[] actions, IntConsumer onSelected) {
+        return createListDialog(context, title, actions, actions, null, onSelected, null, null, false, null);
+    }
+
+    private static Dialog createListDialog(Context context, @Nullable CharSequence title,
+                                           CharSequence[] entries, CharSequence[] entryValues,
+                                           @Nullable String selectedValue, IntConsumer onSelected,
+                                           @Nullable CharSequence neutralText,
+                                           @Nullable Runnable neutralClick, boolean checkColumn,
+                                           @Nullable String searchHint) {
         // Create ListView.
         ListView listView = new ListView(context);
         listView.setId(android.R.id.list);
         listView.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
         listView.setDividerHeight(0);
 
-        // Create custom adapter for the ListView.
+        // The index in entries of each row shown, which differ while a search filters the list.
+        List<Integer> shownIndexes = new ArrayList<>();
+        showEntries(listView, entries, entryValues, selectedValue, checkColumn, shownIndexes, "");
+
+        // Create the custom dialog without OK button.
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(title)
+                .setCancelButton()
+                .setNeutralButton(neutralText, neutralClick)
+                .build();
+
+        Dialog dialog = customDialog.getDialog();
+
+        // Add the ListView to the main layout.
+        LinearLayout.LayoutParams listViewParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1.0f
+        );
+        if (searchHint != null) {
+            EditText searchBar = CustomDialog.createSearchBar(context, searchHint,
+                    query -> showEntries(listView, entries, entryValues, selectedValue,
+                            checkColumn, shownIndexes, query));
+            LinearLayout.LayoutParams searchBarParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            searchBarParams.bottomMargin = Dim.dp8;
+            customDialog.addContent(searchBar, searchBarParams);
+        }
+        customDialog.addContent(listView, listViewParams);
+
+        // Handle item click to select value and dismiss dialog.
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            onSelected.accept(shownIndexes.get(position));
+            dialog.dismiss();
+        });
+
+        return dialog;
+    }
+
+    /**
+     * Shows the entries that contain {@code query}, and checks the selected one if it is shown.
+     *
+     * @param shownIndexes Receives the index in entries of each row shown.
+     */
+    private static void showEntries(ListView listView, CharSequence[] entries,
+                                    CharSequence[] entryValues, @Nullable String selectedValue,
+                                    boolean checkColumn, List<Integer> shownIndexes, String query) {
+        String normalizedQuery = Utils.normalizeTextToLowercase(query);
+        shownIndexes.clear();
+        for (int i = 0, length = entries.length; i < length; i++) {
+            if (normalizedQuery.isEmpty()
+                    || Utils.normalizeTextToLowercase(entries[i]).contains(normalizedQuery)) {
+                shownIndexes.add(i);
+            }
+        }
+
+        final int count = shownIndexes.size();
+        CharSequence[] shownEntries = new CharSequence[count];
+        CharSequence[] shownValues = new CharSequence[count];
+        for (int i = 0; i < count; i++) {
+            shownEntries[i] = entries[shownIndexes.get(i)];
+            shownValues[i] = entryValues[shownIndexes.get(i)];
+        }
+
         ListPreferenceArrayAdapter adapter = new ListPreferenceArrayAdapter(
-                context,
-                entries,
-                entryValues,
+                listView.getContext(),
+                shownEntries,
+                shownValues,
                 selectedValue
         );
+        adapter.checkColumn = checkColumn;
         listView.setAdapter(adapter);
 
         // Set checked item.
+        listView.clearChoices();
         if (selectedValue != null) {
-            for (int i = 0, length = entryValues.length; i < length; i++) {
-                if (selectedValue.equals(entryValues[i].toString())) {
+            for (int i = 0; i < count; i++) {
+                if (selectedValue.equals(shownValues[i].toString())) {
                     listView.setItemChecked(i, true);
                     listView.setSelection(i);
                     break;
                 }
             }
         }
-
-        // Create the custom dialog without OK button.
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                title,
-                null,
-                null,
-                null,
-                null,
-                () -> {}, // Cancel button action.
-                neutralText,
-                neutralClick,
-                true
-        );
-
-        Dialog dialog = dialogPair.first;
-
-        // Add the ListView to the main layout.
-        LinearLayout mainLayout = dialogPair.second;
-        LinearLayout.LayoutParams listViewParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1.0f
-        );
-        mainLayout.addView(listView, mainLayout.getChildCount() - 1, listViewParams);
-
-        // Handle item click to select value and dismiss dialog.
-        listView.setOnItemClickListener((parent, view, position, id) -> {
-            onSelected.accept(position);
-            dialog.dismiss();
-        });
-
-        return dialog;
     }
 
     @Override

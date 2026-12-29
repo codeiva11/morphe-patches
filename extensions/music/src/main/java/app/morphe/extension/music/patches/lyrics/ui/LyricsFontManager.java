@@ -16,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -34,6 +35,7 @@ import app.morphe.extension.music.patches.lyrics.LyricsDirectories;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.utils.Folders;
 
 /**
  * Manages user-uploaded custom {@code .ttf} / {@code .otf} fonts for the lyrics panel
@@ -60,6 +62,7 @@ public final class LyricsFontManager {
     private static final int TAG_WDTH = 0x77647468; // 'wdth'
 
     private static volatile boolean initialized;
+    private static volatile int fontRevision;
     @Nullable
     private static volatile Typeface cachedMainTypeface;
     @Nullable
@@ -118,7 +121,7 @@ public final class LyricsFontManager {
 
         int numTables = buf.getShort(sfntOffset + 4) & 0xFFFF;
         long dirEnd = (long) sfntOffset + 12L + (long) numTables * 16L;
-        if (numTables <= 0 || numTables > 256 || dirEnd > data.length) {
+        if (numTables == 0 || numTables > 256 || dirEnd > data.length) {
             return FontMetadata.INVALID;
         }
 
@@ -131,7 +134,7 @@ public final class LyricsFontManager {
             int tag = buf.getInt(rec);
             long tOff = buf.getInt(rec + 8) & 0xFFFFFFFFL;
             long tLen = buf.getInt(rec + 12) & 0xFFFFFFFFL;
-            if (tOff < 0 || tLen < 0 || tOff + tLen > data.length) {
+            if (tOff + tLen > data.length) {
                 continue;
             }
             if (tag == TAG_OS2) {
@@ -186,12 +189,19 @@ public final class LyricsFontManager {
 
         return new FontMetadata(true, displayName, weight, italic, hasWeightAxis, hasWidthAxis);
     }
+
+    private record NameEntry(int nameId, String text, boolean preferredEnglish) {
+    }
+
     private static String extractDisplayName(ByteBuffer buf, byte[] data, int nameOffset, int nameLen) {
         int count = buf.getShort(nameOffset + 2) & 0xFFFF;
         int stringStorageOffset = buf.getShort(nameOffset + 4) & 0xFFFF;
-        if (count <= 0 || count > 2048) {
+        if (count == 0 || count > 2048) {
             return "";
         }
+        long tableEnd = Math.min((long) nameOffset + nameLen, data.length);
+        int stringBase = nameOffset + stringStorageOffset;
+
         String fullName = null;
         String family = null;
         String subfamily = null;
@@ -200,80 +210,86 @@ public final class LyricsFontManager {
 
         for (int i = 0; i < count; i++) {
             long rec = (long) nameOffset + 6L + (long) i * 12L;
-            if (rec + 12 > nameOffset + nameLen || rec + 12 > data.length) {
+            if (rec + 12 > tableEnd) {
                 break;
             }
-            int platformId = buf.getShort((int) rec) & 0xFFFF;
-            int encodingId = buf.getShort((int) rec + 2) & 0xFFFF;
-            int languageId = buf.getShort((int) rec + 4) & 0xFFFF;
-            int nameId = buf.getShort((int) rec + 6) & 0xFFFF;
-            int strLen = buf.getShort((int) rec + 8) & 0xFFFF;
-            int strOff = buf.getShort((int) rec + 10) & 0xFFFF;
-
-            if (nameId != 1 && nameId != 2 && nameId != 4 && nameId != 16 && nameId != 17) {
+            NameEntry entry = decodeNameEntry(buf, data, (int) rec, stringBase, tableEnd);
+            if (entry == null) {
                 continue;
             }
-            long absStr = (long) nameOffset + stringStorageOffset + strOff;
-            if (strLen <= 0 || absStr < 0 || absStr + strLen > nameOffset + nameLen || absStr + strLen > data.length) {
-                continue;
-            }
-
-            String decoded = null;
-            boolean preferredEnglish = false;
-            if (platformId == 3 && (encodingId == 1 || encodingId == 10)) {
-                decoded = new String(data, (int) absStr, strLen, StandardCharsets.UTF_16BE).trim();
-                preferredEnglish = (languageId == 0x0409);
-            } else if (platformId == 0) {
-                decoded = new String(data, (int) absStr, strLen, StandardCharsets.UTF_16BE).trim();
-                preferredEnglish = (languageId == 0);
-            } else if (platformId == 1 && encodingId == 0) {
-                decoded = new String(data, (int) absStr, strLen, StandardCharsets.ISO_8859_1).trim();
-                preferredEnglish = (languageId == 0);
-            }
-            if (decoded == null || decoded.isEmpty()) {
-                continue;
-            }
-
-            switch (nameId) {
+            switch (entry.nameId()) {
                 case 4 -> {
-                    if (fullName == null || preferredEnglish) fullName = decoded;
+                    if (fullName == null || entry.preferredEnglish()) fullName = entry.text();
                 }
                 case 1 -> {
-                    if (family == null || preferredEnglish) family = decoded;
+                    if (family == null || entry.preferredEnglish()) family = entry.text();
                 }
                 case 2 -> {
-                    if (subfamily == null || preferredEnglish) subfamily = decoded;
+                    if (subfamily == null || entry.preferredEnglish()) subfamily = entry.text();
                 }
                 case 16 -> {
-                    if (typographicFamily == null || preferredEnglish) typographicFamily = decoded;
+                    if (typographicFamily == null || entry.preferredEnglish()) typographicFamily = entry.text();
                 }
                 case 17 -> {
-                    if (typographicSubfamily == null || preferredEnglish) typographicSubfamily = decoded;
+                    if (typographicSubfamily == null || entry.preferredEnglish()) {
+                        typographicSubfamily = entry.text();
+                    }
                 }
                 default -> {
                 }
             }
         }
 
-        if (typographicFamily != null && !typographicFamily.isEmpty()) {
-            if (typographicSubfamily != null && !typographicSubfamily.isEmpty()
-                    && !typographicFamily.toLowerCase(Locale.ROOT).contains(typographicSubfamily.toLowerCase(Locale.ROOT))) {
-                return typographicFamily + " " + typographicSubfamily;
-            }
-            return typographicFamily;
+        if (typographicFamily != null) {
+            return formatFamilyName(typographicFamily, typographicSubfamily);
         }
-        if (fullName != null && !fullName.isEmpty()) {
+        if (fullName != null) {
             return fullName;
         }
-        if (family != null && !family.isEmpty()) {
-            if (subfamily != null && !subfamily.isEmpty()
-                    && !family.toLowerCase(Locale.ROOT).contains(subfamily.toLowerCase(Locale.ROOT))) {
-                return family + " " + subfamily;
-            }
-            return family;
-        }
-        return "";
+        return family != null ? formatFamilyName(family, subfamily) : "";
     }
+
+    @Nullable
+    private static NameEntry decodeNameEntry(ByteBuffer buf, byte[] data, int rec,
+                                             int stringBase, long tableEnd) {
+        int platformId = buf.getShort(rec) & 0xFFFF;
+        int encodingId = buf.getShort(rec + 2) & 0xFFFF;
+        int languageId = buf.getShort(rec + 4) & 0xFFFF;
+        int nameId = buf.getShort(rec + 6) & 0xFFFF;
+        int strLen = buf.getShort(rec + 8) & 0xFFFF;
+        int strOff = buf.getShort(rec + 10) & 0xFFFF;
+
+        if (nameId != 1 && nameId != 2 && nameId != 4 && nameId != 16 && nameId != 17) {
+            return null;
+        }
+        long absStr = (long) stringBase + strOff;
+        if (strLen == 0 || absStr < 0 || absStr + strLen > tableEnd) {
+            return null;
+        }
+
+        String decoded = null;
+        boolean preferredEnglish = false;
+        if (platformId == 3 && (encodingId == 1 || encodingId == 10)) {
+            decoded = new String(data, (int) absStr, strLen, StandardCharsets.UTF_16BE).trim();
+            preferredEnglish = (languageId == 0x0409);
+        } else if (platformId == 0) {
+            decoded = new String(data, (int) absStr, strLen, StandardCharsets.UTF_16BE).trim();
+            preferredEnglish = (languageId == 0);
+        } else if (platformId == 1 && encodingId == 0) {
+            decoded = new String(data, (int) absStr, strLen, StandardCharsets.ISO_8859_1).trim();
+            preferredEnglish = (languageId == 0);
+        }
+        return decoded == null || decoded.isEmpty() ? null : new NameEntry(nameId, decoded, preferredEnglish);
+    }
+
+    private static String formatFamilyName(String family, @Nullable String subfamily) {
+        if (subfamily != null && !subfamily.isEmpty()
+                && !family.toLowerCase(Locale.ROOT).contains(subfamily.toLowerCase(Locale.ROOT))) {
+            return family + " " + subfamily;
+        }
+        return family;
+    }
+
     static FontMetadata parseFontMetadata(File file) {
         if (!file.isFile()) {
             return FontMetadata.INVALID;
@@ -297,6 +313,7 @@ public final class LyricsFontManager {
                 return parseFontMetadata(bytes);
             }
         } catch (Throwable ex) {
+            Logger.printExceptionIfDebug(() -> "Could not read font: " + file, ex);
             return FontMetadata.INVALID;
         }
     }
@@ -330,26 +347,10 @@ public final class LyricsFontManager {
         return null;
     }
 
-    /** {@return true when a valid user-uploaded custom lyrics font is currently active} */
-    public static boolean isCustomFontActive() {
-        ensureLoaded();
-        return cachedMainTypeface != null;
-    }
-
-    /** {@return whether the currently active lyrics font supports the OpenType 'wdth' axis} */
-    public static boolean activeFontSupportsWidthAxis() {
-        ensureLoaded();
-        FontMetadata meta = cachedMetadata;
-        if (cachedMainTypeface != null && meta != null) {
-            return meta.hasWidthAxis();
-        }
-        return true;
-    }
-
     /** {@return human-readable label for the active custom font, or empty string if default} */
     public static String activeFontSummaryName() {
         String raw = Settings.LYRICS_CUSTOM_FONT.get();
-        if (raw == null || raw.trim().isEmpty()) {
+        if (raw.trim().isEmpty()) {
             return "";
         }
         int sep = raw.indexOf('|');
@@ -359,7 +360,7 @@ public final class LyricsFontManager {
     @Nullable
     private static String storedFileNameFromSetting() {
         String raw = Settings.LYRICS_CUSTOM_FONT.get();
-        if (raw == null || raw.trim().isEmpty()) {
+        if (raw.trim().isEmpty()) {
             return null;
         }
         int sep = raw.indexOf('|');
@@ -388,9 +389,18 @@ public final class LyricsFontManager {
         }
     }
 
+    /**
+     * Monotonically incremented whenever the active lyrics font configuration reloads so cached
+     * layouts and word-sweep animators invalidate cleanly.
+     */
+    public static int revision() {
+        return fontRevision;
+    }
+
     /** Reloads the active custom font from disk (or clears caches when reset to default). */
     public static synchronized void reload(@Nullable Context context) {
         initialized = true;
+        fontRevision++;
         cachedMainTypeface = null;
         cachedRegularTypeface = null;
         cachedMetadata = null;
@@ -436,37 +446,45 @@ public final class LyricsFontManager {
     private static Typeface buildAndroidTypeface(File fontFile, FontMetadata meta, boolean boldRole) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                int targetWeight = meta.hasWeightAxis()
-                        ? (boldRole ? Math.max(700, meta.weight()) : 500)
-                        : meta.weight();
-                targetWeight = Math.max(100, Math.min(1000, targetWeight));
-                Font.Builder fb = new Font.Builder(fontFile)
-                        .setWeight(targetWeight)
-                        .setSlant(meta.italic()
-                                ? FontStyle.FONT_SLANT_ITALIC
-                                : FontStyle.FONT_SLANT_UPRIGHT);
-                if (meta.hasWeightAxis()) {
-                    fb.setFontVariationSettings("'wght' " + targetWeight);
-                }
-                Font font = fb.build();
-                FontFamily family = new FontFamily.Builder(font).build();
-                FontStyle style = new FontStyle(
-                        targetWeight,
-                        meta.italic() ? FontStyle.FONT_SLANT_ITALIC : FontStyle.FONT_SLANT_UPRIGHT);
-                return new Typeface.CustomFallbackBuilder(family)
-                        .setSystemFallback("sans-serif")
-                        .setStyle(style)
-                        .build();
+                return buildApi29Typeface(fontFile, meta, boldRole);
             }
             return new Typeface.Builder(fontFile).build();
         } catch (Throwable ex) {
             Logger.printException(() -> "Could not construct custom lyrics Typeface from " + fontFile, ex);
             try {
                 return Typeface.createFromFile(fontFile);
-            } catch (Throwable ignored) {
+            } catch (Throwable fallbackEx) {
+                Logger.printDebug(() -> "Fallback Typeface from file failed: " + fallbackEx);
                 return null;
             }
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private static Typeface buildApi29Typeface(File fontFile, FontMetadata meta, boolean boldRole)
+            throws IOException {
+        int rawWeight = meta.hasWeightAxis()
+                ? (boldRole ? Math.max(700, meta.weight()) : 500)
+                : meta.weight();
+        int targetWeight = Math.max(100, Math.min(1000, rawWeight));
+        int slant = meta.italic() ? FontStyle.FONT_SLANT_ITALIC : FontStyle.FONT_SLANT_UPRIGHT;
+        FontFamily family = buildApi29FontFamily(fontFile, meta, targetWeight, slant);
+        return new Typeface.CustomFallbackBuilder(family)
+                .setSystemFallback("sans-serif")
+                .setStyle(new FontStyle(targetWeight, slant))
+                .build();
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private static FontFamily buildApi29FontFamily(File fontFile, FontMetadata meta,
+                                                   int targetWeight, int slant) throws IOException {
+        Font.Builder builder = new Font.Builder(fontFile)
+                .setWeight(targetWeight)
+                .setSlant(slant);
+        if (meta.hasWeightAxis()) {
+            builder.setFontVariationSettings("'wght' " + targetWeight);
+        }
+        return new FontFamily.Builder(builder.build()).build();
     }
 
     /**
@@ -516,14 +534,7 @@ public final class LyricsFontManager {
             String targetName = STORED_FONT_BASENAME + ext;
             File targetFile = new File(dir, targetName);
             Files.move(tempFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            File[] existing = dir.listFiles();
-            if (existing != null) {
-                for (File f : existing) {
-                    if (!f.equals(tempFile) && !f.equals(targetFile)) {
-                        Utils.deleteQuietly(f);
-                    }
-                }
-            }
+            Folders.deleteFiles(dir, name -> !name.equals(tempFile.getName()) && !name.equals(targetFile.getName()));
 
             String label = !meta.displayName().isEmpty()
                     ? meta.displayName()
@@ -532,7 +543,6 @@ public final class LyricsFontManager {
 
             Settings.LYRICS_CUSTOM_FONT.save(targetName + "|" + label);
             reload(context);
-            LyricsFit.invalidateFontCache();
             return new FontImportResult(true, label);
         } catch (Exception ex) {
             Logger.printException(() -> "Failed to import custom lyrics font", ex);
@@ -544,17 +554,8 @@ public final class LyricsFontManager {
 
     /** Deletes the uploaded custom font and restores the default lyrics font. */
     public static synchronized void clearCustomFont(Context context) {
-        File dir = LyricsDirectories.directory(context, LyricsDirectories.FONT);
-        if (dir != null) {
-            File[] files = dir.listFiles();
-            if (files != null) {
-                for (File f : files) {
-                    Utils.deleteQuietly(f);
-                }
-            }
-        }
+        Folders.deleteFiles(LyricsDirectories.directory(context, LyricsDirectories.FONT));
         Settings.LYRICS_CUSTOM_FONT.resetToDefault();
         reload(context);
-        LyricsFit.invalidateFontCache();
     }
 }

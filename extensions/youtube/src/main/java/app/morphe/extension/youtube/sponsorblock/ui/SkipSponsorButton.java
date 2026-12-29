@@ -1,9 +1,20 @@
+/*
+ * Copyright 2026 Morphe.
+ * https://github.com/MorpheApp/morphe-patches
+ *
+ * Original hard forked code:
+ * https://github.com/ReVanced/revanced-patches/commit/724e6d61b2ecd868c1a9a37d465a688e83a74799
+ *
+ * See the included NOTICE file for GPLv3 Section 7 terms that apply to Morphe contributions.
+ */
+
 package app.morphe.extension.youtube.sponsorblock.ui;
 
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.drawable.GradientDrawable;
 import android.util.AttributeSet;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -12,16 +23,18 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import java.util.Objects;
 
 import app.morphe.extension.shared.ResourceType;
 import app.morphe.extension.shared.ResourceUtils;
-import app.morphe.extension.shared.ui.Dim;
-import app.morphe.extension.youtube.patches.LegacyPlayerControlsPatch;
-import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.shared.sponsorblock.SegmentPlaybackController;
 import app.morphe.extension.shared.sponsorblock.objects.SponsorSegment;
+import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.youtube.patches.GlassPlayerControlsPatch;
+import app.morphe.extension.youtube.patches.LegacyPlayerControlsPatch;
+import app.morphe.extension.youtube.settings.Settings;
 
 public class SkipSponsorButton extends FrameLayout {
     /**
@@ -30,7 +43,7 @@ public class SkipSponsorButton extends FrameLayout {
      * new player layouts, and it's not enough for the bold layout and the SB buttons clip
      * the bold player buttons.
      */
-    public static final int SB_BUTTON_EXTRA_VERTICAL_PADDING =
+    private static final int SB_BUTTON_EXTRA_VERTICAL_PADDING =
             LegacyPlayerControlsPatch.RESTORE_OLD_PLAYER_BUTTONS
             ? 0
             : Dim.dp10;
@@ -38,9 +51,14 @@ public class SkipSponsorButton extends FrameLayout {
     private final TextView skipSponsorTextView;
     private final Paint background;
     private final RectF backgroundRect = new RectF();
+    /**
+     * The background of the button while it is drawn as frosted glass, as the backgrounds of the player control
+     * buttons, otherwise null.
+     */
+    @Nullable
+    private final GradientDrawable glassBackground;
     private SponsorSegment segment;
-    final int defaultBottomMargin;
-    final int ctaBottomMargin;
+    final int bottomMargin;
 
     public SkipSponsorButton(Context context) {
         this(context, null);
@@ -68,10 +86,17 @@ public class SkipSponsorButton extends FrameLayout {
         background.setColor(ResourceUtils.getColor("skip_ad_button_background_color"));
         background.setStyle(Paint.Style.FILL);
 
+        if (GlassPlayerControlsPatch.ENABLED) {
+            glassBackground = new GradientDrawable();
+            glassBackground.setColor(background.getColor());
+            skipSponsorBtnContainer.setBackground(GlassPlayerControlsPatch.toGlass(glassBackground));
+        } else {
+            glassBackground = null;
+        }
+
         skipSponsorTextView = Objects.requireNonNull(findViewById(ResourceUtils.getIdentifier(context,
                 ResourceType.ID, "morphe_sb_skip_sponsor_button_text")));
-        ctaBottomMargin = ResourceUtils.getDimensionPixelSize("skip_button_cta_bottom_margin"); // Same as skip_button_default_portrait_bottom_margin
-        defaultBottomMargin = ResourceUtils.getDimensionPixelSize("skip_button_default_bottom_margin")
+        bottomMargin = ResourceUtils.getDimensionPixelSize("skip_button_default_bottom_margin")
                 + SB_BUTTON_EXTRA_VERTICAL_PADDING;
 
         updateLayout();
@@ -80,13 +105,27 @@ public class SkipSponsorButton extends FrameLayout {
     }
 
     public void skipButtonClicked() {
-        // The view controller handles hiding this button, but hide it here as well just in case something goofs.
-        setVisibility(View.GONE);
+        // The view controller fades this button out.
+        if (!isEnabled()) {
+            return;
+        }
         SegmentPlaybackController.onSkipSegmentClicked(segment);
+    }
+
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        updateGlassCorners();
     }
 
     @Override  // android.view.ViewGroup
     protected final void dispatchDraw(@NonNull Canvas canvas) {
+        if (glassBackground != null) {
+            // The glass is the background of the container.
+            super.dispatchDraw(canvas);
+            return;
+        }
+
         final int left = skipSponsorBtnContainer.getLeft();
         final int top = skipSponsorBtnContainer.getTop();
         final int right = left + skipSponsorBtnContainer.getWidth();
@@ -117,9 +156,23 @@ public class SkipSponsorButton extends FrameLayout {
             final int padding = SponsorBlockViewController.ROUNDED_LAYOUT_MARGIN;
             setPadding(padding, 0, padding, 0);
         }
+        updateGlassCorners();
     }
 
-    public void updateSkipButtonText(@NonNull SponsorSegment segment) {
+    /**
+     * Rounds the glass as the background of the button is drawn without the glass.
+     */
+    private void updateGlassCorners() {
+        if (glassBackground == null) {
+            return;
+        }
+        final float radius = Settings.SB_SQUARE_LAYOUT.get() ? 0 : skipSponsorBtnContainer.getHeight() / 2f;
+        if (glassBackground.getCornerRadius() != radius) {
+            glassBackground.setCornerRadius(radius);
+        }
+    }
+
+    public void updateSkipButtonText(SponsorSegment segment) {
         this.segment = segment;
         CharSequence newText = segment.getSkipButtonText();
 

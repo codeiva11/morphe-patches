@@ -20,6 +20,8 @@ import app.morphe.patches.shared.layout.theme.lithoColorHookPatch
 import app.morphe.patches.shared.layout.theme.lithoColorOverrideHook
 import app.morphe.patches.youtube.layout.theme.splashAnimationPatch
 import app.morphe.patches.youtube.misc.extension.sharedExtensionPatch
+import app.morphe.patches.youtube.misc.litho.rendernext.overrideRenderNextBackgroundColor
+import app.morphe.patches.youtube.misc.litho.rendernext.renderNextHookPatch
 import app.morphe.patches.youtube.misc.playservice.is_20_34_or_greater
 import app.morphe.patches.youtube.misc.playservice.is_21_21_or_greater
 import app.morphe.patches.youtube.misc.playservice.is_21_30_or_greater
@@ -39,6 +41,7 @@ val seekbarColorPatch = patch(
         // Owns the hook that loads the splash screen animation.
         splashAnimationPatch,
         versionCheckPatch,
+        renderNextHookPatch,
         lithoColorHookPatch { is_21_30_or_greater }
     )
 
@@ -75,6 +78,7 @@ val seekbarColorPatch = patch(
         }
 
         lithoColorOverrideHook(EXTENSION_CLASS, "getLithoColor")
+        overrideRenderNextBackgroundColor("$EXTENSION_CLASS->getLithoColor(I)I")
 
         if (is_21_21_or_greater) {
             ShortsWhiteSeekbarFeatureFlagFingerprint.matchAll().forEach {
@@ -120,7 +124,7 @@ val seekbarColorPatch = patch(
         LithoLinearGradientFingerprint.method.addInstructions(
             0,
             """
-                invoke-static/range { p4 .. p5 },  $EXTENSION_CLASS->getLithoLinearGradient([I[F)[I
+                invoke-static { p4, p5 },  $EXTENSION_CLASS->getLithoLinearGradient([I[F)[I
                 move-result-object p4   
             """
         )

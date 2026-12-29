@@ -9,11 +9,9 @@ package app.morphe.patches.youtube.interaction.nativeplaylistqueue
 
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.patch.mutableClassDefBy
+import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
 import app.morphe.patcher.util.addPatchInterface
-import app.morphe.patcher.util.findFreeRegister
-import app.morphe.patcher.util.matchSingle
 import app.morphe.patcher.util.smali.ExternalLabel
-import app.morphe.util.addInstructionsAtControlFlowLabel
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 
@@ -30,27 +28,26 @@ internal fun installQueueUndo(callback: MethodReference) {
         """
     )
 
-    val modern = QueueSnackbarModernFactoryFingerprint.matchSingle()
+    val modern = QueueSnackbarModernFactoryFingerprint.match()
     val listenerType = modern.instructionMatches.first().methodReference.definingClass
 
     installQueueSaveConfirmationDuration()
     installQueuePlayerClose(endpointType, callback)
 
-    val dispatcher = queueSnackbarDispatcherFingerprint(callback.definingClass).matchSingle()
+    val dispatcher = queueSnackbarDispatcherFingerprint(callback.definingClass).match()
         .instructionMatches.single().fieldReference
 
     // Modern buttons can carry service, navigation and command endpoints. Intercept
     // only the three dispatches supplied by this snackbar factory, not other lambda cases.
-    val click = queueUndoClickFingerprint(listenerType, dispatcher, callback).matchSingle()
+    val click = queueUndoClickFingerprint(listenerType, dispatcher, callback).match()
     click.instructionMatches.filterIndexed { index, _ -> index > 0 && index % 2 == 0 }.asReversed().forEach { call ->
         val registers = call.getInstruction<FiveRegisterInstruction>()
-        val consumed = click.method.findFreeRegister(call.index)
         click.method.addInstructionsAtControlFlowLabel(
             call.index,
             """
                 invoke-static {v${registers.registerD}}, $EXTENSION_CLASS->onQueueUndoCommand(Lcom/google/protobuf/MessageLite;)Z
-                move-result v$consumed
-                if-nez v$consumed, :local_undo_handled
+                move-result t0
+                if-nez t0, :local_undo_handled
             """,
             ExternalLabel("local_undo_handled", click.method.getInstruction(call.index + 1))
         )

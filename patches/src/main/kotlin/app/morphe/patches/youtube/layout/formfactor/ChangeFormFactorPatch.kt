@@ -11,15 +11,13 @@
 package app.morphe.patches.youtube.layout.formfactor
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.util.findFreeRegister
 import app.morphe.patcher.util.registersUsed
 import app.morphe.patches.shared.misc.settings.preference.ListPreference
-import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
 import app.morphe.patches.shared.misc.settings.preference.noTitleUnsortedPreferenceCategory
+import app.morphe.patches.shared.misc.settings.preference.seekBarPreference
 import app.morphe.patches.youtube.misc.cardisplay.carDisplayPatch
 import app.morphe.patches.youtube.misc.contexthook.Endpoint
 import app.morphe.patches.youtube.misc.contexthook.addBrowseClientFormFactorHook
@@ -53,14 +51,13 @@ val changeFormFactorPatch = patch(
     compatibleWith(COMPATIBILITY_YOUTUBE)
 
     execute {
-        PreferenceScreen.GENERAL.addPreferences(
+        PreferenceScreen.APPEARANCE.addPreferences(
             noTitleUnsortedPreferenceCategory(
                 ListPreference("morphe_change_form_factor"),
                 SwitchPreference("morphe_change_form_factor_car_display"),
                 SwitchPreference("morphe_change_form_factor_car_display_hide_navigation_bar"),
-                NonInteractivePreference(
-                    key = "morphe_change_form_factor_car_display_hide_navigation_bar_delay",
-                    tag = "app.morphe.extension.shared.settings.preference.SeekBarPreference",
+                seekBarPreference(
+                    "morphe_change_form_factor_car_display_hide_navigation_bar_delay",
                     selectable = true
                 ),
                 SwitchPreference("morphe_change_form_factor_car_display_any"),
@@ -101,7 +98,7 @@ val changeFormFactorPatch = patch(
         ResponsiveContainerPropertiesFingerprint.method.addInstructions(
             0,
             """
-                invoke-static/range { p1 .. p1 }, $EXTENSION_CLASS->getResponsiveContainerWidth(I)I
+                invoke-static { p1 }, $EXTENSION_CLASS->getResponsiveContainerWidth(I)I
                 move-result p1
             """
         )
@@ -113,18 +110,13 @@ val changeFormFactorPatch = patch(
                 val instruction = match.instruction
                 val listRegister = instruction.registersUsed[0]
                 val listIndexRegister = instruction.registersUsed[1]
-                val freeRegister = findFreeRegister(
-                    index,
-                    listRegister,
-                    listIndexRegister
-                )
 
-                addInstructionsWithLabels(
+                addInstructions(
                     index,
                     """
                         invoke-static { v$listRegister, v$listIndexRegister }, $EXTENSION_CLASS->checkItemSectionRenderer(Ljava/util/List;I)Z
-                        move-result v$freeRegister
-                        if-nez v$freeRegister, :empty_list_check
+                        move-result t0
+                        if-nez t0, :empty_list_check
                         return-void
                         :empty_list_check
                         nop

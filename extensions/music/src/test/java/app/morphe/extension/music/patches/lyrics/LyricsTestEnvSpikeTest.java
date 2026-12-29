@@ -32,7 +32,7 @@ public class LyricsTestEnvSpikeTest {
     @Test
     public void settingsLoadWithoutContextNpe() {
         assertTrue(Settings.LYRICS_ENABLED.get());
-        assertEquals("gpt-4o-mini", Settings.LYRICS_AI_MODEL.get());
+        assertEquals("openai/gpt-4o-mini", Settings.LYRICS_AI_MODEL.get());
     }
 
     @Test
@@ -56,14 +56,5 @@ public class LyricsTestEnvSpikeTest {
         assertNotNull(dir);
         assertTrue(dir.exists());
         assertTrue(dir.isDirectory());
-    }
-
-    @Test
-    public void calculateDriftSpeedFactorWorks() {
-        assertEquals(1.0f, LyricsManager.calculateDriftSpeedFactor(0L), 0.001f);
-        assertEquals(1.0f, LyricsManager.calculateDriftSpeedFactor(-15L), 0.001f);
-        assertEquals(0.94f, LyricsManager.calculateDriftSpeedFactor(-60L), 0.001f);
-        assertEquals(0.90f, LyricsManager.calculateDriftSpeedFactor(-100L), 0.001f);
-        assertEquals(0.88f, LyricsManager.calculateDriftSpeedFactor(-300L), 0.001f);
     }
 }

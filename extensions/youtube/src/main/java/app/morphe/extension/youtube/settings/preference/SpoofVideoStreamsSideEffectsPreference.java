@@ -13,67 +13,29 @@ package app.morphe.extension.youtube.settings.preference;
 import static app.morphe.extension.shared.StringRef.str;
 
 import android.content.Context;
-import android.content.SharedPreferences;
-import android.preference.Preference;
-import android.preference.PreferenceManager;
 import android.util.AttributeSet;
 
 import androidx.annotation.Nullable;
 
 import app.morphe.extension.shared.Logger;
-import app.morphe.extension.shared.Utils;
-import app.morphe.extension.shared.settings.Setting;
-import app.morphe.extension.shared.settings.SharedYouTubeSettings;
 import app.morphe.extension.shared.settings.preference.BulletPointPreference;
+import app.morphe.extension.shared.settings.preference.SelfUpdatingPreference;
 import app.morphe.extension.shared.spoof.ClientType;
 import app.morphe.extension.shared.spoof.WebViewCheck;
 import app.morphe.extension.youtube.settings.Settings;
 
 @SuppressWarnings({"deprecation", "unused"})
-public class SpoofVideoStreamsSideEffectsPreference extends Preference {
+public class SpoofVideoStreamsSideEffectsPreference extends SelfUpdatingPreference {
 
     @Nullable
     private ClientType currentClientType;
-
-    private final SharedPreferences.OnSharedPreferenceChangeListener listener = (sharedPreferences, str) -> {
-        // Because this listener may run before the Morphe settings fragment updates Settings,
-        // this could show the prior config and not the current.
-        //
-        // Push this call to the end of the main run queue,
-        // so all other listeners are done and Settings is up to date.
-        Utils.runOnMainThread(this::updateUI);
-    };
-
-    public SpoofVideoStreamsSideEffectsPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-    }
-
-    public SpoofVideoStreamsSideEffectsPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-    }
 
     public SpoofVideoStreamsSideEffectsPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
     }
 
-    public SpoofVideoStreamsSideEffectsPreference(Context context) {
-        super(context);
-    }
-
     @Override
-    protected void onAttachedToHierarchy(PreferenceManager preferenceManager) {
-        super.onAttachedToHierarchy(preferenceManager);
-        updateUI();
-        Setting.preferences.preferences.registerOnSharedPreferenceChangeListener(listener);
-    }
-
-    @Override
-    protected void onPrepareForRemoval() {
-        super.onPrepareForRemoval();
-        Setting.preferences.preferences.unregisterOnSharedPreferenceChangeListener(listener);
-    }
-
-    private void updateUI() {
+    protected void updateUI() {
         setEnabled(Settings.SPOOF_VIDEO_STREAMS.get());
 
         ClientType clientType = Settings.SPOOF_VIDEO_STREAMS_CLIENT_TYPE.get();
@@ -83,7 +45,6 @@ public class SpoofVideoStreamsSideEffectsPreference extends Preference {
         currentClientType = clientType;
 
         Logger.printDebug(() -> "Updating spoof stream side effects preference");
-        setEnabled(SharedYouTubeSettings.SPOOF_VIDEO_STREAMS.get());
 
         String summary = "";
 
@@ -94,7 +55,7 @@ public class SpoofVideoStreamsSideEffectsPreference extends Preference {
                             + '\n' + str("morphe_spoof_video_streams_about_no_av1")
                             + '\n' + str("morphe_spoof_video_streams_about_720p_max")
                             + '\n' + str("morphe_spoof_video_streams_about_no_force_original_audio");
-            // The Android XR and visionOS AV1 clients are not exposed in the UI and should never be reached here.
+            // The Android XR AV1 clients are not exposed in the UI and should never be reached here.
             case ANDROID_VR_DASH, ANDROID_XR_DASH ->
                     summary = str("morphe_spoof_video_streams_about_no_audio_tracks")
                             + '\n' + str("morphe_spoof_video_streams_about_no_stable_volume")
@@ -102,7 +63,7 @@ public class SpoofVideoStreamsSideEffectsPreference extends Preference {
             case ANDROID_VR_SABR, ANDROID_VR_EXPERIMENTAL, ANDROID_XR_SABR, ANDROID_XR_EXPERIMENTAL ->
                     summary = str("morphe_spoof_video_streams_about_no_stable_volume")
                             + '\n' + str("morphe_spoof_video_streams_about_sign_in_to_vr_required");
-            case VISIONOS_1_02, VISIONOS_1_03, VISIONOS_1_06, VISIONOS_1_06_AV1 ->
+            case VISIONOS_1_02 ->
                     summary = str("morphe_spoof_video_streams_about_failure")
                             + '\n' + str("morphe_spoof_video_streams_about_end_early");
             case TV_SABR, TV_SABR_WII_U, TV_DASH, TV_SIMPLY, MWEB, WEB -> {

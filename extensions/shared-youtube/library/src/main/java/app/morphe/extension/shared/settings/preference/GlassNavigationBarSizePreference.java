@@ -11,7 +11,6 @@ import static app.morphe.extension.shared.StringRef.str;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Picture;
 import android.graphics.Rect;
@@ -81,6 +80,10 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
          */
         final List<Picture> icons = new ArrayList<>();
         int selected;
+        /**
+         * The index of the button kept in the bar if the buttons do not fit, or -1.
+         */
+        int kept = -1;
         boolean showLabels;
 
         @SuppressWarnings("BooleanMethodIsAlwaysInverted")
@@ -105,9 +108,17 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
          *         as the bar shows them, such as without labels.
          */
         public static PreviewButtons fromLastBar(int[] iconIds, int labelId) {
+            return fromLastBar(iconIds, labelId, null);
+        }
+
+        /**
+         * @param selected The selected button, if the app does not select it, or null.
+         */
+        public static PreviewButtons fromLastBar(int[] iconIds, int labelId, @Nullable View selected) {
             PreviewButtons buttons = new PreviewButtons();
-            for (WeakReference<View> reference : GlassNavigationBarLayout.lastButtons) {
-                if (!(reference.get() instanceof ViewGroup button)) continue;
+            List<WeakReference<View>> lastButtons = GlassNavigationBarLayout.lastButtons;
+            for (int i = 0, count = lastButtons.size(); i < count; i++) {
+                if (!(lastButtons.get(i).get() instanceof ViewGroup button)) continue;
 
                 View icon = null;
                 for (int iconId : iconIds) {
@@ -123,7 +134,8 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
                     picture.endRecording();
                 }
                 View label = labelId == 0 ? null : button.findViewById(labelId);
-                if (button.isSelected()) buttons.selected = buttons.labels.size();
+                if (selected != null ? button == selected : button.isSelected()) buttons.selected = buttons.labels.size();
+                if (i == GlassNavigationBarLayout.lastKeptButton) buttons.kept = buttons.labels.size();
                 if (label instanceof TextView text && text.getVisibility() == View.VISIBLE) buttons.showLabels = true;
                 buttons.labels.add(label instanceof TextView text ? text.getText().toString() : "");
                 buttons.icons.add(picture);
@@ -182,10 +194,17 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
         return 0.5f;
     }
 
+    /**
+     * @return If the buttons share the most width of the capsule, also if they need less.
+     */
+    protected boolean isFullWidth() {
+        return false;
+    }
+
     @Override
     protected View createPreview(Context context, int[] values) {
         PreviewView preview = new PreviewView(context, getButtons(), values, getHorizontalMargin(),
-                getCornerRadiusFraction());
+                getCornerRadiusFraction(), isFullWidth());
         TextView shownButtons = new TextView(context);
         shownButtons.setGravity(Gravity.CENTER);
         shownButtons.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
@@ -208,12 +227,7 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
         TextView shownButtons = (TextView) layout.getChildAt(1);
         preview.setStyle(getOpacityScale(values), isLightTint(), getRimScale(values), getTintColor(), isIndicatorShown());
 
-        final int screenWidth = getContext().getResources().getDisplayMetrics().widthPixels;
-        final int buttons = preview.labels.size();
-        shownButtons.setText(str(getButtonsShownKey(),
-                GlassNavigationBarLayout.getButtonsLayout(screenWidth, buttons, preview.getContentWidth(),
-                        GlassNavigationBarLayout.lastMinButtonWidth, values[1], Dim.dp(values[2]), getHorizontalMargin())[0],
-                buttons));
+        shownButtons.setText(str(getButtonsShownKey(), preview.getButtonsLayout()[0], preview.labels.size()));
     }
 
     /**
@@ -230,6 +244,7 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
          */
         private final List<Picture> icons;
         private final int selected;
+        private final int kept;
         private final boolean showLabels;
         /**
          * Height percent, width percent and button spacing in dp, and what else the app gives.
@@ -239,26 +254,31 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final TextPaint labelPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
+        private final RectF labelRect = new RectF();
 
         /**
          * The least room between the ends of the capsule and the edges of the screen.
          */
         private final int margin;
         private final float cornerRadiusFraction;
+        private final boolean fullWidth;
 
         private final GlassCapsuleDrawable glass;
         private final Rect capsule = new Rect();
         private boolean indicatorShown = true;
 
-        PreviewView(Context context, PreviewButtons buttons, int[] values, int margin, float cornerRadiusFraction) {
+        PreviewView(Context context, PreviewButtons buttons, int[] values, int margin, float cornerRadiusFraction,
+                    boolean fullWidth) {
             super(context);
             this.labels = buttons.labels;
             this.icons = buttons.icons;
-            this.selected = buttons.selected;
+            this.selected = Math.min(buttons.selected, Math.max(0, labels.size() - 1));
+            this.kept = buttons.kept;
             this.showLabels = buttons.showLabels;
             this.values = values;
             this.margin = margin;
             this.cornerRadiusFraction = cornerRadiusFraction;
+            this.fullWidth = fullWidth;
             labelPaint.setTextAlign(Paint.Align.CENTER);
             // Also the custom font of the Custom font patch, which a paint without a typeface does not use.
             labelPaint.setTypeface(Typeface.DEFAULT);
@@ -308,6 +328,15 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
             return width;
         }
 
+        /**
+         * @return The number of buttons shown, and the width of each button, as in the navigation bar.
+         */
+        int[] getButtonsLayout() {
+            return GlassNavigationBarLayout.getButtonsLayout(getResources().getDisplayMetrics().widthPixels,
+                    Math.max(1, labels.size()), selected, kept, getContentWidth(),
+                    GlassNavigationBarLayout.lastMinButtonWidth, values[1], Dim.dp(values[2]), margin, fullWidth);
+        }
+
         @Override
         protected void onDraw(@NonNull Canvas canvas) {
             final boolean dark = Utils.isDarkModeEnabled();
@@ -319,28 +348,15 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
             // The screen, scaled to the width of the preview.
             final int screenWidth = getResources().getDisplayMetrics().widthPixels;
             final float scale = width / screenWidth;
-            rect.set(0, 0, width, height);
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(dark ? Color.rgb(24, 24, 24) : Color.rgb(236, 236, 236));
-            canvas.drawRoundRect(rect, corner, corner, paint);
-
-            // Content behind the bar, so the translucency of the glass shows.
-            paint.setColor(dark ? Color.rgb(70, 90, 130) : Color.rgb(150, 180, 230));
-            rect.set(width * 0.06f, height * 0.12f, width * 0.55f, height * 0.95f);
-            canvas.drawRoundRect(rect, corner, corner, paint);
-            paint.setColor(dark ? Color.rgb(130, 70, 70) : Color.rgb(240, 170, 160));
-            rect.set(width * 0.6f, height * 0.12f, width * 0.94f, height * 0.95f);
-            canvas.drawRoundRect(rect, corner, corner, paint);
+            drawPreviewScreen(canvas, paint, rect, width, height, 0.95f);
 
             // The layout of the navigation bar.
             final int buttons = Math.max(1, labels.size());
-            final int contentWidth = getContentWidth();
             final int contentHeight = GlassNavigationBarLayout.lastContentHeight > 0
                     ? GlassNavigationBarLayout.lastContentHeight
                     : ICON_SIZE + (showLabels ? Dim.dp4 + Math.round(labelPaint.getTextSize() * 1.25f) : 0);
             final int baseHeight = GlassNavigationBarLayout.lastBaseHeight > 0 ? GlassNavigationBarLayout.lastBaseHeight : Dim.dp48;
-            final int[] layout = GlassNavigationBarLayout.getButtonsLayout(screenWidth, buttons, contentWidth,
-                    GlassNavigationBarLayout.lastMinButtonWidth, values[1], Dim.dp(values[2]), margin);
+            int[] layout = getButtonsLayout();
             final int shownButtons = layout[0];
             final float buttonWidth = layout[1] * scale;
             final float capsuleHeight = GlassNavigationBarLayout.getCapsuleHeight(baseHeight, contentHeight, values[0]) * scale;
@@ -352,32 +368,46 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
             glass.setBounds(capsule);
             glass.draw(canvas);
 
-            // The buttons that do not fit are hidden from the end, but never the selected one.
-            final int selectedButton = Math.min(selected, buttons - 1);
-            final int selectedSlot = Math.min(selectedButton, shownButtons - 1);
+            int selectedSlot = 0;
+            for (int i = 0; i < selected; i++) {
+                if (GlassNavigationBarLayout.isButtonShown(i, shownButtons, selected, kept)) selectedSlot++;
+            }
             final float inset = Dim.dp4 * scale;
+            final float contentTop = top + (capsuleHeight - contentHeight * scale) / 2;
+            final float labelBaseline = contentTop + contentHeight * scale;
+            final float labelSize = labelPaint.getTextSize();
+            labelPaint.setTextSize(labelSize * scale);
             if (indicatorShown) {
                 final float selectedLeft = left + buttonWidth * selectedSlot;
                 paint.setColor(dark ? 0x26FFFFFF : 0x14000000);
                 rect.set(selectedLeft + inset, top + inset, selectedLeft + buttonWidth - inset, bottom - inset);
                 final float indicatorRadius = GlassCapsuleDrawable.getIndicatorRadius(
                         capsuleHeight * cornerRadiusFraction, capsuleHeight - 2 * inset);
+                if (showLabels && selected < labels.size()) {
+                    final float center = selectedLeft + buttonWidth / 2;
+                    final float labelWidth = labelPaint.measureText(TextUtils.ellipsize(labels.get(selected),
+                            labelPaint, buttonWidth - 2 * inset, TextUtils.TruncateAt.END).toString());
+                    labelRect.set(center - labelWidth / 2, labelBaseline - labelPaint.descent() + labelPaint.ascent(),
+                            center + labelWidth / 2, labelBaseline);
+                    GlassCapsuleDrawable.fitIndicatorToLabel(rect, indicatorRadius, labelRect, inset,
+                            capsule.left, capsule.right);
+                }
                 canvas.drawRoundRect(rect, indicatorRadius, indicatorRadius, paint);
             }
 
             // The icon and the label of each button, in the middle of the capsule.
             // Buttons without a recorded icon, such as before the bar was shown, get a placeholder.
             final float iconSize = ICON_SIZE * scale;
-            final float contentTop = top + (capsuleHeight - contentHeight * scale) / 2;
             labelPaint.setColor(foreground);
-            final float labelSize = labelPaint.getTextSize();
-            labelPaint.setTextSize(labelSize * scale);
             paint.setColor(foreground);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(Math.max(1, Dim.dp2 * scale));
-            for (int i = 0; i < shownButtons; i++) {
-                final int button = i == selectedSlot ? selectedButton : i;
-                final float center = left + buttonWidth * (i + 0.5f);
+            int slot = 0;
+            for (int button = 0; button < buttons; button++) {
+                if (!GlassNavigationBarLayout.isButtonShown(button, shownButtons, selected, kept)) continue;
+
+                final float center = left + buttonWidth * (slot + 0.5f);
+                slot++;
                 Picture icon = button < icons.size() ? icons.get(button) : null;
                 if (icon != null) {
                     final float iconWidth = icon.getWidth() * scale;
@@ -393,7 +423,7 @@ public abstract class GlassNavigationBarSizePreference extends SeekBarsPreviewPr
                     // The app cuts the labels that are longer than the button.
                     canvas.drawText(TextUtils.ellipsize(labels.get(button), labelPaint, buttonWidth - 2 * inset,
                                     TextUtils.TruncateAt.END).toString(),
-                            center, contentTop + contentHeight * scale - labelPaint.descent(), labelPaint);
+                            center, labelBaseline - labelPaint.descent(), labelPaint);
                 }
             }
             paint.setStyle(Paint.Style.FILL);

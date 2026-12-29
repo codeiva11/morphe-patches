@@ -118,12 +118,19 @@ message ComponentType {
 
 message Model {
     oneof data {
+        CommentThreadModel commentThreadModel = 232908012;
         BottomSheetHeaderModel bottomSheetHeaderModel = 269594834;
         VideoActionBarModel videoActionBarModel = 389155117;
         ChipBarModel chipBarModel = 400159923;
         VideoMetadataCarouselModel videoMetadataCarouselModel = 408379376;
         YoutubeModel youtubeModel = 413471385;
     }
+}
+
+message CommentThreadModel {
+    // 1 if the replies are shown below the comment, and tapping a reply shortens it to one line
+    // or shows it whole again. 0 if the replies open on their own page, and tapping a reply replies to it.
+    int32 threadStyle = 56;
 }
 
 message BottomSheetHeaderModel {
@@ -149,15 +156,39 @@ message CarouselTitleDatas {
     string title = 1;
 }
 
+// Depending on the account, the page of the comments is the view model or one of the older models,
+// which have the same fields.
 message CarouselItemDatas {
+    CommentsSimpleboxViewModel commentsSimpleboxModel = 1;
+    CommentTeaserCarouselItemViewModel commentTeaserCarouselItemModel = 2;
+    AnimatedTeaserCarouselItemModel animatedTeaserCarouselItemModel = 8;
     CarouselItemViewModel carouselItemViewModel = 11;
+    int32 teaserType = 15; // 1 for the comments.
+}
+
+// Shows one preview at a time, which is not in the element but changes with the time of the video.
+message AnimatedTeaserCarouselItemModel {
+    OpenCommentsCommand openCommentsCommand = 2;
 }
 
 message CarouselItemViewModel {
+    CommentsSimpleboxViewModel commentsSimpleboxViewModel = 1304;
     CommentTeaserCarouselItemViewModel commentTeaserCarouselItemViewModel = 33561759;
 }
 
+// The box to write a comment, with the avatar of the account, shown when the video has no preview comment.
+message CommentsSimpleboxViewModel {
+    OpenCommentsCommand openCommentsCommand = 3;
+}
+
+// The page of the comments and its title open the comments with it.
+message OpenCommentsCommand {
+}
+
 message CommentTeaserCarouselItemViewModel {
+    // Set instead of the teasers below, depending on the account.
+    repeated CommentsEntryPointTeaserViewModel teaserModels = 1;
+    OpenCommentsCommand openCommentsCommand = 2;
     repeated CommentTeasers teasers = 7;
 }
 
@@ -220,11 +251,31 @@ message YoutubeModel {
 
 message ViewModel {
     oneof data {
+        ViewRepliesButtonViewModel viewRepliesButtonViewModel = 1708;
         CompactifyVideoActionBarViewModel compactifyVideoActionBarViewModel = 2185;
         QualitySheetHeaderViewModel qualitySheetHeaderViewModel = 449024803;
         QuickQualitySheetContentViewModel quickQualitySheetContentViewModel = 449854123;
         CaptionsSheetContentViewModel captionsSheetContentViewModel = 461956826;
     }
+}
+
+message ViewRepliesButtonViewModel {
+    ViewRepliesButtonState state = 12;
+    string commentId = 14;
+    // Shown instead of the replies and the button when a comment of the replies is tapped.
+    CollapsedReplies collapsedReplies = 15;
+}
+
+message ViewRepliesButtonState {
+    int32 type = 2; // 0 if no replies are shown, 1 if more replies can be shown.
+}
+
+message CollapsedReplies {
+    CollapsedRepliesElement element = 36905;
+}
+
+message CollapsedRepliesElement {
+    NewElement newElement = 1;
 }
 
 message CompactifyVideoActionBarViewModel {

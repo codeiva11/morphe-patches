@@ -10,15 +10,20 @@ package app.morphe.extension.music.patches.lyrics.romanizers;
 import androidx.annotation.Nullable;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 
 import app.morphe.extension.music.patches.lyrics.LyricsDirectories;
+import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 
 /**
@@ -41,6 +46,40 @@ public final class RomanizationDictionary {
     @Nullable
     static File directory() {
         return LyricsDirectories.directory(LyricsDirectories.ROMAN_DICT);
+    }
+
+    static File requireDirectory() throws IOException {
+        File directory = directory();
+        if (directory == null) throw new IOException("no cache directory");
+        return directory;
+    }
+
+    /**
+     * Downloads an archive into the folder, unless an earlier attempt left it behind.
+     */
+    static File downloadArchive(String url, File directory, String name, Listener listener)
+            throws IOException {
+        File archive = new File(directory, name);
+        if (!archive.isFile()) {
+            download(url, archive, name, listener);
+        }
+        return archive;
+    }
+
+    /** Deletes an archive, and what an interrupted download of it left behind. */
+    static void deleteArchive(File directory, String name) {
+        Utils.deleteQuietly(new File(directory, name));
+        Utils.deleteQuietly(new File(directory, name + DOWNLOAD_SUFFIX));
+    }
+
+    /** The unfinished table of {@code target}, which {@link #commit} puts in place. */
+    static File buildingFile(File target) {
+        return new File(target.getPath() + ".building");
+    }
+
+    static Writer tableWriter(File built) throws IOException {
+        return new BufferedWriter(new OutputStreamWriter(
+                new FileOutputStream(built), StandardCharsets.UTF_8), 1 << 16);
     }
 
     /**
@@ -66,6 +105,9 @@ public final class RomanizationDictionary {
             connection.setConnectTimeout(CONNECT_TIMEOUT_MS);
             connection.setReadTimeout(READ_TIMEOUT_MS);
             connection.setRequestProperty("User-Agent", "MorpheMusic");
+            // Android adds gzip by default: the header then reports the compressed length while
+            // the stream yields decompressed bytes, which breaks the length check below.
+            connection.setRequestProperty("Accept-Encoding", "identity");
 
             int status = connection.getResponseCode();
             if (status != HttpURLConnection.HTTP_OK) {
@@ -73,6 +115,9 @@ public final class RomanizationDictionary {
             }
 
             long expected = connection.getContentLength();
+            String encoding = connection.getContentEncoding();
+            boolean compressed = encoding != null
+                    && encoding.toLowerCase(java.util.Locale.ROOT).contains("gzip");
             if (expected > maxBytes) {
                 throw new IOException("download of " + reportedName + " is larger than "
                         + maxBytes + " bytes");
@@ -106,7 +151,7 @@ public final class RomanizationDictionary {
                 out.flush();
             }
 
-            if (expected > 0 && written != expected) {
+            if (expected > 0 && !compressed && written != expected) {
                 throw new IOException("download of " + reportedName + " was cut short");
             }
             if (target.exists() && !target.delete()) {
@@ -121,6 +166,53 @@ public final class RomanizationDictionary {
             if (partial.exists()) {
                 Utils.deleteQuietly(partial);
             }
+        }
+    }
+
+    /**
+     * Reads a downloaded file, and gives how many entries it has.
+     */
+    interface Loader {
+        int load(File file) throws Exception;
+    }
+
+    @Nullable
+    static File wordDictionaryFile(String fileName) {
+        File directory = LyricsDirectories.directory(LyricsDirectories.WORD_DICT);
+        return directory == null ? null : new File(directory, fileName);
+    }
+
+    /**
+     * Downloads a file of the word dictionaries unless it is already there, and loads it.
+     */
+    static void ensureWordDictionary(String url, String fileName, String reportedName,
+                                     Listener listener, Loader loader) {
+        Utils.runOnBackgroundThread(() -> {
+            try {
+                File target = wordDictionaryFile(fileName);
+                if (target == null) {
+                    throw new IOException("no dictionary directory");
+                }
+                if (target.exists()) {
+                    listener.onDownload(reportedName, 100);
+                } else {
+                    listener.onDownload(reportedName, 0);
+                    download(url, target, reportedName, listener);
+                }
+                listener.onReady(loader.load(target));
+            } catch (Throwable ex) {
+                // Large files can also fail with an out of memory error.
+                Logger.printDebug(() -> "Could not load " + reportedName,
+                        ex instanceof Exception e ? e : new RuntimeException(ex));
+                listener.onFailed();
+            }
+        });
+    }
+
+    static void deleteWordDictionary(String fileName) {
+        File file = wordDictionaryFile(fileName);
+        if (file != null && file.exists()) {
+            Utils.deleteQuietly(file);
         }
     }
 

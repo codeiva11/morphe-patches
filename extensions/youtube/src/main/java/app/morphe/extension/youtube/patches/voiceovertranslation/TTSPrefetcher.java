@@ -7,6 +7,8 @@
 
 package app.morphe.extension.youtube.patches.voiceovertranslation;
 
+import static app.morphe.extension.youtube.patches.voiceovertranslation.VoiceOverTranslationPatch.TTS_ENGINE_SYSTEM;
+
 import androidx.annotation.GuardedBy;
 import androidx.annotation.Nullable;
 
@@ -66,11 +68,12 @@ final class TTSPrefetcher {
     static void updateVideo(String videoId, List<TranscriptSegment> segments) {
         synchronized (lock) {
             if (!videoId.equals(currentVideoId)) {
+                currentVideoTimeMs = 0;
                 loadingLatch = new CountDownLatch(1);
             }
             currentVideoId = videoId;
-            currentSegments = Collections.unmodifiableList(segments);
-            currentVideoTimeMs = 0;
+            // Transcript updates replace the entire list, never modify it in place.
+            currentSegments = segments;
             if (running) {
                 lock.notifyAll();
             } else {
@@ -92,8 +95,12 @@ final class TTSPrefetcher {
         }
     }
 
-    static void updateTime(long timeMs) {
+    static void updateTime(String videoId, List<TranscriptSegment> segments, long timeMs) {
         synchronized (lock) {
+            // Pick up incremental translations and replay after clear() on ENDED.
+            if (!segments.isEmpty() && (!videoId.equals(currentVideoId) || currentSegments != segments)) {
+                updateVideo(videoId, segments);
+            }
             currentVideoTimeMs = timeMs;
             if (waiting) {
                 lock.notifyAll();
@@ -144,16 +151,15 @@ final class TTSPrefetcher {
 
             if (videoId.isEmpty() || segments.isEmpty()
                     || !Settings.VOT_ENABLED.get()
-                    || !Settings.VOT_SESSION_ENABLED.get()
-                    || Settings.VOT_USE_NATIVE_TTS.get()) {
+                    || !Settings.VOT_SESSION_ENABLED.get()) {
                 if (waitOnLock(DELAY_IDLE_MS)) return;
                 continue;
             }
 
             String voiceLang = VoiceOverTranslationPatch.resolveTargetLang();
-            String voice = VoiceCatalog.resolve(voiceLang, Settings.VOT_TTS_VOICE_TYPE.get());
+            String voice = VoiceOverTranslationPatch.resolveVoice(voiceLang);
 
-            if (voice == null) {
+            if (TTS_ENGINE_SYSTEM.equals(voice)) {
                 if (waitOnLock(DELAY_IDLE_MS)) return;
                 continue;
             }
@@ -210,7 +216,7 @@ final class TTSPrefetcher {
                         loadingLatch = null;
                     }
                     if (success) {
-                        currentBackoffMs = Math.max(0, currentBackoffMs - 500);
+                        currentBackoffMs = 0;
                     } else {
                         if (currentBackoffMs == 0) currentBackoffMs = BACKOFF_MIN_MS;
                         else currentBackoffMs = (int) Math.min(BACKOFF_MAX_MS, currentBackoffMs * BACKOFF_FACTOR);
@@ -244,10 +250,11 @@ final class TTSPrefetcher {
         final int segmentsSize = segments.size();
         int firstFutureIndex = segmentsSize;
 
-        // Priority 1: Future segments, closest first.
+        // Include a partially elapsed slot when starting or seeking mid-sentence.
+        // Otherwise, a cache miss here waits behind the entire rest of the video.
         for (int i = 0; i < segmentsSize; i++) {
             TranscriptSegment seg = segments.get(i);
-            if (seg.startMs >= timeMs) {
+            if (seg.playbackEndMs > timeMs) {
                 if (firstFutureIndex == segmentsSize) {
                     firstFutureIndex = i;
                 }
@@ -282,35 +289,32 @@ final class TTSPrefetcher {
                                  TranscriptSegment seg, int index, String voice, String lang) {
         try {
             final long start = System.currentTimeMillis();
-            final byte[] data = engine.prefetch(seg.text, voice, lang);
-            if (data.length > 0) {
-                synchronized (lock) {
-                    // Drop stale results; only the current transcript may have its timings changed.
-                    if (!isCurrentSnapshot(videoId, segments)
-                            || !Settings.VOT_ENABLED.get() || !Settings.VOT_SESSION_ENABLED.get()
-                            || Settings.VOT_USE_NATIVE_TTS.get()
-                            || !lang.equals(VoiceOverTranslationPatch.resolveTargetLang())
-                            || !voice.equals(VoiceCatalog.resolve(lang, Settings.VOT_TTS_VOICE_TYPE.get()))) {
-                        return true; // Not a server failure: do not increase retry backoff.
-                    }
-                    TTSCache.put(videoId, index, voice, lang, seg.text, data);
-                    seg.durationMs = TTSEngine.mp3DurationMs(data.length);
-                    engine.adjustPlaybackTimes(segments, index,
-                            VoiceOverTranslationPatch.getLastSpokenIndex(),
-                            videoId, voice, lang);
+            byte[] data = engine.prefetch(seg.text, voice, lang);
+            synchronized (lock) {
+                // Drop stale results; only the current transcript may have its timings changed.
+                if (!isCurrentSnapshot(videoId, segments)
+                        || !Settings.VOT_ENABLED.get() || !Settings.VOT_SESSION_ENABLED.get()
+                        || !lang.equals(VoiceOverTranslationPatch.resolveTargetLang())
+                        || !voice.equals(VoiceOverTranslationPatch.resolveVoice(lang))) {
+                    return true; // Not a server failure: do not increase retry backoff.
                 }
-                final int textSubstringLength = 30;
-                Logger.printDebug(() -> "prefetched TTS: " + videoId
-                        + " segment: " + index + "/" + segments.size() + " fetchTime: "
-                        + (System.currentTimeMillis() - start) + "ms text: "
-                        + (seg.text.length() > textSubstringLength ? seg.text
-                        .substring(0, textSubstringLength).concat("...") : seg.text));
-                return true;
+                TTSCache.put(videoId, index, voice, lang, seg.text, data);
+                seg.durationMs = TTSEngine.mp3DurationMs(data.length);
+                engine.adjustPlaybackTimes(segments, index,
+                        VoiceOverTranslationPatch.getLastSpokenIndex(),
+                        videoId, voice, lang);
             }
-            return false;
+            final int textSubstringLength = 30;
+            Logger.printDebug(() -> "prefetched TTS: " + videoId
+                    + " segment: " + index + "/" + segments.size() + " fetchTime: "
+                    + (System.currentTimeMillis() - start) + "ms text: "
+                    + (seg.text.length() > textSubstringLength ? seg.text
+                    .substring(0, textSubstringLength).concat("...") : seg.text));
+            return true;
         } catch (Exception ex) {
             VoiceOverTranslationPatch.logError(() -> "Prefetch failed for segment " + index, ex);
-            return false;
+            // A replaced voice can be tried right away, it did not fail yet.
+            return !voice.equals(VoiceOverTranslationPatch.resolveVoice(lang));
         }
     }
 }

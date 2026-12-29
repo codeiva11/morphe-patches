@@ -7,19 +7,22 @@
 
 package app.morphe.extension.music.patches.lyrics.derive;
 
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 
+import app.morphe.extension.music.patches.lyrics.DownloadLyricsSync;
+import app.morphe.extension.music.patches.lyrics.LyricsManager;
 import app.morphe.extension.music.patches.lyrics.model.Lyrics;
 import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 import app.morphe.extension.music.patches.lyrics.model.TrackInfo;
+import app.morphe.extension.music.patches.lyrics.storage.DownloadedLyricsStore;
 import app.morphe.extension.music.patches.lyrics.storage.LyricsCache;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Logger;
@@ -39,6 +42,14 @@ public final class SectionDetector {
     private SectionDetector() {
     }
 
+    /**
+     * Whether sections are detected with AI. The setting keeps its value while showing sections
+     * or lyrics is turned off, so its availability is checked too.
+     */
+    public static boolean isEnabled() {
+        return Settings.LYRICS_USE_AI_SECTION.get() && Settings.LYRICS_USE_AI_SECTION.isAvailable();
+    }
+
     public static boolean needsDetection(@Nullable Lyrics lyrics) {
         if (lyrics == null || lyrics.isEmpty() || lyrics == Lyrics.NOT_FOUND) {
             return false;
@@ -54,51 +65,91 @@ public final class SectionDetector {
 
     public static void detect(TrackInfo track, Lyrics lyrics, BooleanSupplier stillWanted,
                               Callback callback) {
-        List<LyricsLine> lines = lyrics.lines();
-        final List<String> texts = new ArrayList<>(lines.size());
-        for (LyricsLine line : lines) {
-            texts.add(line.text());
-        }
-        final String source = lyrics.providerName();
+        // Sections of downloaded lyrics are saved with them, for offline playback.
+        detect(track, lyrics,
+                DownloadLyricsSync.isEnabled() ? LyricsManager.getInstance().getActiveVideoId() : null,
+                stillWanted, Utils::runOnMainThread, callback);
+    }
+
+    /**
+     * Detects the sections of lyrics that may not be of the playing song. The callback runs on a
+     * background thread, and has to save the sections itself.
+     */
+    public static void detectInBackground(TrackInfo track, Lyrics lyrics,
+                                          BooleanSupplier stillWanted, Callback callback) {
+        detect(track, lyrics, null, stillWanted, Runnable::run, callback);
+    }
+
+    /** @param videoId The download to save the sections with, or null to not save them. */
+    private static void detect(TrackInfo track, Lyrics lyrics, @Nullable String videoId,
+                               BooleanSupplier stillWanted, Executor callbackExecutor,
+                               Callback callback) {
+        List<String> texts = LyricsLine.texts(lyrics.lines());
+        String source = lyrics.providerName();
 
         executor.execute(() -> {
             try {
                 if (!stillWanted.getAsBoolean()) {
-                    Utils.runOnMainThread(() -> callback.onSections(null));
+                    callbackExecutor.execute(() -> callback.onSections(null));
                     return;
                 }
                 List<String> cached = LyricsCache.getSectionAI(track, source, texts);
                 if (hasAnySection(cached)) {
-                    final List<String> result = cached;
-                    Utils.runOnMainThread(() -> callback.onSections(result));
+                    List<String> result = cached;
+                    callbackExecutor.execute(() -> callback.onSections(result));
                     return;
                 }
 
-                String baseUrl = Settings.LYRICS_AI_BASE_URL.get();
-                String apiToken = Settings.LYRICS_AI_API_TOKEN.get();
-                String model = Settings.LYRICS_AI_MODEL.get();
-                List<String> detected = aiDetect(texts, track.title(), track.artist(),
-                        baseUrl, apiToken, model);
+                LyricsAiEndpointConfig.Endpoint endpoint = LyricsAiEndpointConfig.effective(
+                        LyricsAiEndpointConfig.Feature.SECTION);
+                if (!OpenAIClient.fitsOneRequest(texts)) {
+                    callbackExecutor.execute(() -> callback.onSections(null));
+                    return;
+                }
+                String prompt = OpenAIClient.renderPrompt(
+                        Settings.LYRICS_AI_SECTION_PROMPT.get(), "section",
+                        "", track.title(), track.artist(), texts);
+
+                // First try the configured cloud endpoint. Only a failed request (no
+                // response) falls through to on-device Gemini Nano; a non-null answer,
+                // even an all-SKIP "no sections" one, stands and is not re-asked on device.
+                String response = null;
+                try {
+                    response = OpenAIClient.request(endpoint, prompt);
+                } catch (Exception ex) {
+                    Logger.printDebug(() -> "Section AI request failed, trying on-device", ex);
+                }
+                List<String> detected = response == null
+                        ? null : OpenAIClient.mapResponse(response, texts);
+                if (response == null) {
+                    detected = onDeviceDetect(prompt, texts);
+                }
                 if (hasAnySection(detected)) {
                     LyricsCache.putSectionAI(track, source, texts, detected);
+                    if (DownloadedLyricsStore.matchesLines(videoId, texts)) {
+                        DownloadedLyricsStore.saveSections(videoId, detected);
+                    }
                 } else {
                     detected = null;
                 }
-                final List<String> result = detected;
-                Utils.runOnMainThread(() -> callback.onSections(result));
+                List<String> result = detected;
+                callbackExecutor.execute(() -> callback.onSections(result));
             } catch (Exception ex) {
                 Logger.printException(() -> "detect failure", ex);
-                Utils.runOnMainThread(() -> callback.onSections(null));
+                callbackExecutor.execute(() -> callback.onSections(null));
             }
         });
     }
 
+    /**
+     * Last-resort detection with the on-device model. Returns null when it is not installed or
+     * its answer is unusable, so the caller reports no sections rather than a broken label.
+     */
     @Nullable
-    private static List<String> aiDetect(List<String> lines, String title, String artist,
-                                         String baseUrl, String apiToken, String model) {
-        String prompt = OpenAIClient.renderPrompt(Settings.LYRICS_AI_SECTION_PROMPT.get(),
-                "section", "", title, artist, lines);
-        return OpenAIClient.mapLines(baseUrl, apiToken, model, prompt, lines);
+    private static List<String> onDeviceDetect(String prompt, List<String> lines) {
+        String response = app.morphe.extension.assistant.LyricsGenerativeAiBridge.generate(
+                app.morphe.extension.shared.Utils.getContext(), prompt);
+        return response == null ? null : OpenAIClient.mapResponse(response, lines);
     }
 
     /** Only the lines the AI named keep a label, which is how the view already reads a section. */
@@ -118,8 +169,7 @@ public final class SectionDetector {
                 continue;
             }
             changed = true;
-            out.add(new LyricsLine(line.startTimeMs(), line.endTimeMs(), line.text(),
-                    line.words(), line.agentId(), line.isDuet(), line.isBG(), label));
+            out.add(line.withSongPart(label));
         }
         if (!changed) {
             return null;
@@ -153,7 +203,7 @@ public final class SectionDetector {
     }
 
     @Nullable
-    private static String getLabel(@NonNull List<String> sections, int i) {
+    private static String getLabel(List<String> sections, int i) {
         String label = i < sections.size() ? sections.get(i) : null;
         if (label != null) {
             label = label.trim();

@@ -17,6 +17,7 @@ import app.morphe.patches.music.misc.settings.settingsPatch
 import app.morphe.patches.music.shared.Constants.COMPATIBILITY_YOUTUBE_MUSIC
 import app.morphe.patches.shared.misc.litho.filter.addLithoFilter
 import app.morphe.patches.shared.misc.litho.node.hookTreeNodeResult
+import app.morphe.patches.shared.misc.proto.ParsedMessageEncodeFingerprint
 import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPreference
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
 
@@ -44,10 +45,11 @@ val hideMusicActionButtonsPatch = patch(
         PreferenceScreen.PLAYER.addPreferences(
             PreferenceScreenPreference(
                 key = "morphe_music_action_buttons_screen",
+                titleKey = "morphe_action_buttons_screen_title",
                 preferences = setOf(
-                    SwitchPreference("morphe_music_hide_action_bar"),
-                    SwitchPreference("morphe_music_hide_like_dislike_button"),
-                    SwitchPreference("morphe_music_hide_comments_button"),
+                    SwitchPreference("morphe_music_hide_action_bar", titleKey = "morphe_hide_action_bar_title"),
+                    SwitchPreference("morphe_music_hide_like_dislike_button", titleKey = "morphe_hide_like_dislike_button_title"),
+                    SwitchPreference("morphe_music_hide_comments_button", titleKey = "morphe_hide_comments_button_title"),
                     SwitchPreference("morphe_music_hide_live_chat_replay_button"),
                     SwitchPreference("morphe_music_hide_lyrics_button"),
                     SwitchPreference("morphe_music_hide_share_button"),
@@ -66,7 +68,7 @@ val hideMusicActionButtonsPatch = patch(
         // The extension iterates the reachable object graph of each tree-node entry and
         // dispatches once it lands on an instance of this interface, so we don't need to
         // hard-code obfuscated field / method names.
-        ButtonProtoBufferGetterFingerprint.let {
+        ParsedMessageEncodeFingerprint.let {
             val getterMethod = it.method
             it.classDef.apply {
                 addPatchInterface(

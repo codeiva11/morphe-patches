@@ -8,7 +8,6 @@
 package app.morphe.extension.music.patches.album;
 
 import androidx.annotation.GuardedBy;
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import org.json.JSONArray;
@@ -17,11 +16,9 @@ import org.json.JSONObject;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.concurrent.CountDownLatch;
@@ -29,9 +26,11 @@ import java.util.concurrent.TimeUnit;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.requests.RequestErrors;
 import app.morphe.extension.shared.requests.Requester;
 import app.morphe.extension.shared.requests.Route;
 import app.morphe.extension.shared.spoof.ClientType;
+import app.morphe.extension.shared.utils.JsonUtils;
 
 /**
  * Fetches the song version of every track of an album with a single InnerTube request,
@@ -77,12 +76,7 @@ public final class PlaylistRequest {
 
     @GuardedBy("itself")
     private static final Map<String, PlaylistRequest> cache =
-            new LinkedHashMap<>(NUMBER_OF_ALBUMS_TO_CACHE, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, PlaylistRequest> eldest) {
-                    return size() > NUMBER_OF_ALBUMS_TO_CACHE;
-                }
-            };
+            Utils.createSizeRestrictedMap(NUMBER_OF_ALBUMS_TO_CACHE, true);
 
     private final String playlistId;
     private final long timeFetched = System.currentTimeMillis();
@@ -95,7 +89,7 @@ public final class PlaylistRequest {
 
     private final CountDownLatch fetchCompleted = new CountDownLatch(1);
 
-    private PlaylistRequest(@NonNull String videoId, @NonNull String playlistId) {
+    private PlaylistRequest(String videoId, String playlistId) {
         this.playlistId = playlistId;
         Utils.runOnBackgroundThread(() -> {
             try {
@@ -109,7 +103,7 @@ public final class PlaylistRequest {
     /**
      * Starts fetching the album, unless it is already cached or a fetch is in flight.
      */
-    public static void fetchRequestIfNeeded(@NonNull String videoId, @NonNull String playlistId) {
+    public static void fetchRequestIfNeeded(String videoId, String playlistId) {
         synchronized (cache) {
             long now = System.currentTimeMillis();
             Iterator<Map.Entry<String, PlaylistRequest>> it = cache.entrySet().iterator();
@@ -127,7 +121,7 @@ public final class PlaylistRequest {
     }
 
     @Nullable
-    public static PlaylistRequest getRequestForPlaylistId(@NonNull String playlistId) {
+    public static PlaylistRequest getRequestForPlaylistId(String playlistId) {
         synchronized (cache) {
             return cache.get(playlistId);
         }
@@ -163,19 +157,6 @@ public final class PlaylistRequest {
     }
 
     /**
-     * @return The album track at the given position, or null if the album could not be
-     *         fetched in time.
-     */
-    @Nullable
-    public Song awaitSong(int playlistIndex, long timeoutMilliseconds) {
-        Song[] albumSongs = awaitAlbum(timeoutMilliseconds);
-        if (albumSongs == null || playlistIndex < 0 || playlistIndex >= albumSongs.length) {
-            return null;
-        }
-        return albumSongs[playlistIndex];
-    }
-
-    /**
      * @return The album tracks, or an empty array if the album could not be fetched in time.
      */
     public Song[] awaitSongs(long timeoutMilliseconds) {
@@ -183,8 +164,7 @@ public final class PlaylistRequest {
         return albumSongs == null ? NO_SONGS : albumSongs;
     }
 
-    @NonNull
-    private static Song[] fetch(@NonNull String videoId, @NonNull String playlistId) {
+    private static Song[] fetch(String videoId, String playlistId) {
         for (int attempt = 1; ; attempt++) {
             JSONObject playlistJson = sendRequest(videoId, playlistId);
             if (playlistJson != null) {
@@ -204,15 +184,14 @@ public final class PlaylistRequest {
     }
 
     @Nullable
-    private static JSONObject sendRequest(@NonNull String videoId, @NonNull String playlistId) {
+    private static JSONObject sendRequest(String videoId, String playlistId) {
         long startTime = System.currentTimeMillis();
         Logger.printDebug(() -> "Fetching album request for: " + playlistId);
 
         try {
             HttpURLConnection connection = openInnerTubeConnection();
             byte[] body = buildRequestBody(videoId, playlistId);
-            connection.setFixedLengthStreamingMode(body.length);
-            connection.getOutputStream().write(body);
+            Requester.writeBody(connection, body);
 
             final int responseCode = connection.getResponseCode();
             if (responseCode == Requester.HTTP_STATUS_CODE_SUCCESS) {
@@ -220,14 +199,10 @@ public final class PlaylistRequest {
             }
 
             // Pulled out of the lambda because Supplier cannot propagate the checked IOException.
-            final String responseMessage = connection.getResponseMessage();
+            String responseMessage = connection.getResponseMessage();
             Logger.printInfo(() -> "InnerTube request failed: " + responseCode + " " + responseMessage);
-        } catch (SocketTimeoutException ex) {
-            Logger.printInfo(() -> "Connection timeout", ex);
-        } catch (IOException ex) {
-            Logger.printInfo(() -> "Network error", ex);
         } catch (Exception ex) {
-            Logger.printException(() -> "sendRequest failed", ex);
+            RequestErrors.log("Album request", ex);
         } finally {
             Logger.printDebug(() -> "album: " + playlistId + " took: "
                     + (System.currentTimeMillis() - startTime) + "ms");
@@ -255,7 +230,7 @@ public final class PlaylistRequest {
         return connection;
     }
 
-    private static byte[] buildRequestBody(@NonNull String videoId, @NonNull String playlistId) {
+    private static byte[] buildRequestBody(String videoId, String playlistId) {
         JSONObject innerTubeBody = new JSONObject();
         try {
             JSONObject client = new JSONObject();
@@ -285,8 +260,7 @@ public final class PlaylistRequest {
         return innerTubeBody.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    @NonNull
-    private static Song[] parseResponse(@NonNull JSONObject playlistJson) {
+    private static Song[] parseResponse(JSONObject playlistJson) {
         try {
             JSONObject singleColumnWatchNextResults = playlistJson
                     .getJSONObject("contents")
@@ -330,10 +304,7 @@ public final class PlaylistRequest {
         if (renderer == null) {
             return null;
         }
-        JSONObject navigationEndpoint = renderer.optJSONObject("navigationEndpoint");
-        JSONObject watchEndpoint = navigationEndpoint == null
-                ? null
-                : navigationEndpoint.optJSONObject("watchEndpoint");
+        JSONObject watchEndpoint = JsonUtils.findObject(renderer, "navigationEndpoint", "watchEndpoint");
         if (watchEndpoint == null) {
             return null;
         }
@@ -349,7 +320,7 @@ public final class PlaylistRequest {
     /**
      * @return Seconds of a "m:ss" or "h:mm:ss" length, or zero if it cannot be read.
      */
-    private static int parseDuration(@NonNull String lengthText) {
+    public static int parseDuration(String lengthText) {
         int seconds = 0;
         for (String part : lengthText.split(":")) {
             try {
@@ -361,11 +332,10 @@ public final class PlaylistRequest {
         return seconds;
     }
 
-    @NonNull
-    private static String parseRuns(@NonNull JSONObject renderer, @NonNull String name) {
+    private static String parseRuns(JSONObject renderer, String name) {
         JSONObject text = renderer.optJSONObject(name);
-        JSONArray runs = text == null ? null : text.optJSONArray("runs");
-        JSONObject first = runs == null ? null : runs.optJSONObject(0);
+        JSONArray runs = JsonUtils.findArray(text, "runs");
+        JSONObject first = JsonUtils.findObject(runs, 0);
         return first == null ? "" : first.optString("text", "");
     }
 }

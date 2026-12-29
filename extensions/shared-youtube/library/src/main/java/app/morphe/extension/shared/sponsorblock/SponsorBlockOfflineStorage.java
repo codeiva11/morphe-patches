@@ -9,15 +9,12 @@ package app.morphe.extension.shared.sponsorblock;
 
 import android.util.AtomicFile;
 
-import androidx.annotation.NonNull;
-
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -31,6 +28,7 @@ import app.morphe.extension.shared.sponsorblock.SponsorBlockApi.SettingsAdapter;
 import app.morphe.extension.shared.sponsorblock.objects.SegmentCategory;
 import app.morphe.extension.shared.sponsorblock.objects.SponsorSegment;
 import app.morphe.extension.shared.sponsorblock.requests.SBRequester;
+import app.morphe.extension.shared.utils.AtomicFiles;
 
 /**
  * Segments of downloaded videos, so they can be skipped while offline.
@@ -43,6 +41,7 @@ public final class SponsorBlockOfflineStorage {
     private static final String JSON_KEY_START = "start";
     private static final String JSON_KEY_END = "end";
     private static final String JSON_KEY_LOCKED = "locked";
+    private static final String JSON_KEY_VOTES = "votes";
 
     /**
      * Video IDs currently being fetched, to prevent duplicate concurrent fetches.
@@ -119,34 +118,34 @@ public final class SponsorBlockOfflineStorage {
     public static void saveSegments(String videoId, SponsorSegment[] segments) {
         Utils.verifyOffMainThread();
         AtomicFile file = segmentsFile(videoId);
-        FileOutputStream stream = null;
         try {
-            JSONArray array = new JSONArray();
-            for (SponsorSegment segment : segments) {
-                JSONObject object = new JSONObject();
-                object.put(JSON_KEY_CATEGORY, segment.category.keyValue);
-                object.put(JSON_KEY_UUID, segment.UUID);
-                object.put(JSON_KEY_START, segment.start);
-                object.put(JSON_KEY_END, segment.end);
-                object.put(JSON_KEY_LOCKED, segment.isLocked);
-                array.put(object);
-            }
+            JSONArray array = createArray(segments);
 
             File directory = file.getBaseFile().getParentFile();
             if (directory != null && !directory.exists() && !directory.mkdirs()) {
                 throw new IOException("Could not create directory: " + directory);
             }
 
-            stream = file.startWrite();
-            stream.write(array.toString().getBytes(StandardCharsets.UTF_8));
-            file.finishWrite(stream);
+            AtomicFiles.writeText(file, array.toString());
             Logger.printDebug(() -> "Saved " + segments.length + " segments for: " + videoId);
         } catch (Exception ex) {
-            if (stream != null) {
-                file.failWrite(stream);
-            }
             Logger.printException(() -> "saveSegments failure", ex);
         }
+    }
+
+    private static JSONArray createArray(SponsorSegment[] segments) throws JSONException {
+        JSONArray array = new JSONArray();
+        for (SponsorSegment segment : segments) {
+            JSONObject object = new JSONObject();
+            object.put(JSON_KEY_CATEGORY, segment.category.keyValue);
+            object.put(JSON_KEY_UUID, segment.UUID);
+            object.put(JSON_KEY_START, segment.start);
+            object.put(JSON_KEY_END, segment.end);
+            object.put(JSON_KEY_LOCKED, segment.isLocked);
+            object.put(JSON_KEY_VOTES, segment.votes);
+            array.put(object);
+        }
+        return array;
     }
 
     /**
@@ -154,7 +153,6 @@ public final class SponsorBlockOfflineStorage {
      *
      * @return The saved segments, or an empty array if none are saved.
      */
-    @NonNull
     public static SponsorSegment[] loadSegments(String videoId) {
         Utils.verifyOffMainThread();
         if (!hasSavedSegments(videoId)) {
@@ -163,7 +161,7 @@ public final class SponsorBlockOfflineStorage {
 
         AtomicFile file = segmentsFile(videoId);
         try {
-            JSONArray array = new JSONArray(new String(file.readFully(), StandardCharsets.UTF_8));
+            JSONArray array = new JSONArray(AtomicFiles.readText(file));
             List<SponsorSegment> segments = new ArrayList<>(array.length());
             for (int i = 0, length = array.length(); i < length; i++) {
                 JSONObject object = array.getJSONObject(i);
@@ -179,7 +177,9 @@ public final class SponsorBlockOfflineStorage {
                         object.isNull(JSON_KEY_UUID) ? null : object.getString(JSON_KEY_UUID),
                         object.getLong(JSON_KEY_START),
                         object.getLong(JSON_KEY_END),
-                        object.getBoolean(JSON_KEY_LOCKED)
+                        object.getBoolean(JSON_KEY_LOCKED),
+                        // Segments saved by older versions have no votes.
+                        object.optInt(JSON_KEY_VOTES)
                 ));
             }
 

@@ -10,6 +10,8 @@
 
 package app.morphe.extension.shared.spoof.requests;
 
+import androidx.annotation.Nullable;
+
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -70,7 +72,7 @@ public final class PlayerRoutes {
 
     static String createInnertubeBody(ClientType clientType,
                                       String videoId,
-                                      String visitorId) {
+                                      @Nullable String visitorId) {
         JSONObject innerTubeBody = new JSONObject();
 
         try {
@@ -84,7 +86,7 @@ public final class PlayerRoutes {
                 client.put("deviceModel", clientType.deviceModel);
             }
             client.put("clientName", clientType.clientName);
-            client.put("clientVersion", clientType.clientVersion);
+            client.put("clientVersion", clientType.getClientVersion());
             if (Utils.isNotEmpty(visitorId)) {
                 client.put("visitorData", visitorId);
             }
@@ -158,7 +160,7 @@ public final class PlayerRoutes {
             }
 
             if (clientType.requirePoToken) {
-                String poToken = PoTokenManager.getPlayerPoToken(clientType, videoId);
+                String poToken = PoTokenManager.getPlayerPoToken(videoId, visitorId);
                 if (Utils.isNotEmpty(poToken)) {
                     JSONObject serviceIntegrityDimensions = new JSONObject();
                     serviceIntegrityDimensions.put("poToken", poToken);
@@ -172,10 +174,6 @@ public final class PlayerRoutes {
         }
 
         return innerTubeBody.toString();
-    }
-
-    static HttpURLConnection getPlayerResponseConnectionFromRoute(ClientType clientType) throws IOException {
-        return getPlayerResponseConnectionFromRoute(clientType, false, false);
     }
 
     /**
@@ -201,7 +199,7 @@ public final class PlayerRoutes {
         connection.setRequestProperty("User-Agent", clientType.getUserAgent());
         // Not a typo. "Client-Name" uses the client type id.
         connection.setRequestProperty("X-YouTube-Client-Name", String.valueOf(clientType.id));
-        connection.setRequestProperty("X-YouTube-Client-Version", clientType.clientVersion);
+        connection.setRequestProperty("X-YouTube-Client-Version", clientType.getClientVersion());
 
         connection.setUseCaches(false);
         connection.setDoOutput(true);

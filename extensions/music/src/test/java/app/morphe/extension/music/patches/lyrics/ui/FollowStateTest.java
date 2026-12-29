@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Morphe.
+ * https://github.com/MorpheApp/morphe-patches/pull/5076
  *
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
  */
@@ -36,7 +37,6 @@ public class FollowStateTest {
         state.exitBrowsing();
 
         assertFalse(state.isBrowsing());
-        assertFalse(state.isDraggingScroll());
         assertFalse(state.hasUserScrollGrace(1_000L));
         assertEquals(-1, state.lastScrollTarget());
         assertFalse(state.isUserScrolling(1_000L));

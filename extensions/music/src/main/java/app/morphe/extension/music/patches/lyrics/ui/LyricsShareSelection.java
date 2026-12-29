@@ -10,16 +10,14 @@ package app.morphe.extension.music.patches.lyrics.ui;
 import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.function.IntFunction;
 
 import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 
 /**
- * Tracks 1–5 selected lyric line indices during Share Lyrics mode.
+ * Tracks 1-5 selected lyric line indices during Share Lyrics mode.
  */
 final class LyricsShareSelection {
 
@@ -134,32 +132,8 @@ final class LyricsShareSelection {
     boolean isLimitReached() {
         return limitReached || selectedIndices.size() >= LYRICS_SHARE_LINE_LIMIT;
     }
-    Set<Integer> selectedIndices() {
-        return Collections.unmodifiableSet(selectedIndices);
-    }
+
     List<Integer> selectedIndicesInOrder() {
         return new ArrayList<>(selectedIndices);
-    }
-
-    /** Extracts the formatted non-blank text of selected lines in ascending song order. */
-    List<String> selectedLinesInOrder(
-            @Nullable List<LyricsLine> lines,
-            IntFunction<String> textResolver) {
-        if (lines == null || lines.isEmpty() || selectedIndices.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<String> out = new ArrayList<>(selectedIndices.size());
-        for (int idx : selectedIndices) {
-            if (idx >= 0 && idx < lines.size()) {
-                String resolved = textResolver.apply(idx);
-                if (resolved != null) {
-                    String trimmed = resolved.trim();
-                    if (!trimmed.isEmpty() && !"♪".equals(trimmed)) {
-                        out.add(trimmed);
-                    }
-                }
-            }
-        }
-        return out;
     }
 }

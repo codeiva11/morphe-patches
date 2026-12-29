@@ -64,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 import javax.crypto.Cipher;
@@ -80,6 +81,7 @@ import app.morphe.extension.shared.innertube.SavedVideo.OfflinePlaylistData;
 import app.morphe.extension.shared.innertube.SavedVideo.OfflineVideoData;
 import app.morphe.extension.shared.innertube.SavedVideo.SavedPlayerResponse;
 import app.morphe.extension.shared.settings.SharedYouTubeSettings;
+import app.morphe.extension.shared.utils.Folders;
 
 /**
  * Exports a video or song saved by the app to a file in the shared Download folder.
@@ -117,6 +119,11 @@ public final class OfflineVideoExporter {
      * Streams saved with another encryption, such as streams of paid content, have a different key type.
      */
     private static final int ENCRYPTION_KEY_TYPE_CACHE = 0;
+    /**
+     * Media status of a video that is no longer in the downloads. The app leaves
+     * these videos out of the downloads, but their streams can stay on the device.
+     */
+    private static final int MEDIA_STATUS_DELETED = -1;
 
     private static final String CACHE_CIPHER = "AES/CTR/NoPadding";
     private static final String INDEX_CIPHER = "AES/CBC/PKCS5Padding";
@@ -201,7 +208,7 @@ public final class OfflineVideoExporter {
     /**
      * @param uri The exported video file, or null if it can't be opened by other apps.
      */
-    private record ExportResult(String location, @Nullable Uri uri, String mimeType) {
+    record ExportResult(String location, @Nullable Uri uri, String mimeType) {
     }
 
     /**
@@ -220,7 +227,7 @@ public final class OfflineVideoExporter {
     /**
      * Thrown to stop an export that is canceled with the notification.
      */
-    private static final class ExportCanceledException extends IOException {
+    static final class ExportCanceledException extends IOException {
     }
 
     /**
@@ -607,22 +614,24 @@ public final class OfflineVideoExporter {
      * Each signed in account has its own database.
      */
     private static List<File> getDatabases() {
-        List<File> databases = new ArrayList<>();
-        File folder = Utils.getContext().getDatabasePath(DATABASE_PREFIX).getParentFile();
-        File[] files = folder == null ? null : folder.listFiles();
-        if (files != null) {
-            for (File file : files) {
-                String name = file.getName();
-                if (name.startsWith(DATABASE_PREFIX) && name.endsWith(DATABASE_SUFFIX)) {
-                    databases.add(file);
-                }
-            }
-        }
-        return databases;
+        return Folders.list(Utils.getContext().getDatabasePath(DATABASE_PREFIX).getParentFile(),
+                name -> name.startsWith(DATABASE_PREFIX) && name.endsWith(DATABASE_SUFFIX));
     }
 
     @Nullable
     private static List<SavedStream> getSavedStreams(SQLiteDatabase db, String videoId) {
+        try (Cursor cursor = db.query(
+                "videosV2",
+                new String[]{"media_status"},
+                "id = ?",
+                new String[]{videoId},
+                null, null, null)) {
+            if (!cursor.moveToFirst() || cursor.getInt(0) == MEDIA_STATUS_DELETED) {
+                Logger.printDebug(() -> "Video is not in the downloads: " + videoId);
+                return null;
+            }
+        }
+
         List<SavedStream> streams = new ArrayList<>();
 
         try (Cursor cursor = db.query(
@@ -691,14 +700,15 @@ public final class OfflineVideoExporter {
                         music.getTitle().isEmpty() ? title : music.getTitle(),
                         music.getArtist(),
                         music.getAlbum(),
-                        getArtwork(database, data.getThumbnail())
+                        getArtwork(database, data.getThumbnail()),
+                        ExportLyricsTags.forVideo(videoId)
                 );
             }
         } catch (Exception ex) {
             Logger.printException(() -> "Could not read the tags of: " + videoId, ex);
         }
 
-        return new AudioTagWriter.Tags(title, null, null, null);
+        return new AudioTagWriter.Tags(title, null, null, null, ExportLyricsTags.forVideo(videoId));
     }
 
     /**
@@ -732,13 +742,20 @@ public final class OfflineVideoExporter {
             return null;
         }
 
-        byte[] data = Files.readAllBytes(image.toPath());
+        return toArtwork(Files.readAllBytes(image.toPath()), image.getPath());
+    }
+
+    /**
+     * @param source Where the image is from, for the log.
+     * @return The image as a JPEG or PNG cover, or null if it is not an image.
+     */
+    @Nullable
+    static AudioTagWriter.Artwork toArtwork(byte[] data, String source) {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, options);
         if (options.outWidth <= 0 || options.outHeight <= 0) {
-            File file = image;
-            Logger.printInfo(() -> "Thumbnail is not an image: " + file);
+            Logger.printInfo(() -> "Thumbnail is not an image: " + source);
             return null;
         }
         if (IMAGE_JPEG.equals(options.outMimeType) || IMAGE_PNG.equals(options.outMimeType)) {
@@ -748,8 +765,7 @@ public final class OfflineVideoExporter {
         // Audio files can only hold JPEG and PNG covers.
         Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
         if (bitmap == null) {
-            File file = image;
-            Logger.printInfo(() -> "Could not decode thumbnail: " + file);
+            Logger.printInfo(() -> "Could not decode thumbnail: " + source);
             return null;
         }
         ByteArrayOutputStream jpeg = new ByteArrayOutputStream();
@@ -771,8 +787,8 @@ public final class OfflineVideoExporter {
         if (file.isFile()) {
             return file;
         }
-        File[] files = folder.listFiles((dir, fileName) -> fileName.startsWith(hash + "."));
-        return files != null && files.length > 0 ? files[0] : null;
+        List<File> files = Folders.list(folder, name -> name.startsWith(hash + "."));
+        return files.isEmpty() ? null : files.get(0);
     }
 
     // endregion
@@ -805,73 +821,8 @@ public final class OfflineVideoExporter {
             }
             notification.setSources(sources);
 
-            String fileName = getFileName(video.title());
-            // A single stream, such as the audio of a song, is already a complete media file.
-            Integer muxerFormat = sources.size() > 1 ? getMuxerFormat(formats) : null;
-            if (muxerFormat != null) {
-                final boolean webm = muxerFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM;
-                String mimeType = webm ? "video/webm" : "video/mp4";
-                OutputFile output = OutputFile.create(folder, fileName, webm ? ".webm" : ".mp4", mimeType);
-                try {
-                    mux(extractors, formats, output.descriptor, muxerFormat, notification);
-                    return new ExportResult(output.finish(), output.uri, mimeType);
-                } catch (Exception ex) {
-                    output.delete();
-                    throw ex;
-                }
-            }
-
-            // The streams can't be muxed together on this device, so each stream is saved as its own file.
-            // The streams are complete media files, so they play by themselves.
-            final boolean multipleStreams = sources.size() > 1;
-            ExportResult result = null;
-            // If a stream can't be saved, the other streams are deleted too, so no partial export is left.
-            List<OutputFile> finished = new ArrayList<>();
-            for (int i = 0, size = sources.size(); i < size; i++) {
-                String codec = formats.get(i).getString(MediaFormat.KEY_MIME);
-                String mimeType = getMimeType(codec);
-                final boolean audio = mimeType.startsWith("audio/");
-                // Opus is written to an Ogg file, see AudioTagWriter.
-                final boolean opus = MediaFormat.MIMETYPE_AUDIO_OPUS.equals(codec);
-                final boolean aac = MediaFormat.MIMETYPE_AUDIO_AAC.equals(codec);
-                final boolean webm = WEBM_MIME_TYPES.contains(codec);
-                String extension = opus ? ".opus" : (webm ? ".webm" : (audio ? ".m4a" : ".mp4"));
-                OutputFile output = OutputFile.create(
-                        folder,
-                        fileName + (audio && multipleStreams ? " (audio)" : ""),
-                        extension,
-                        mimeType
-                );
-                try {
-                    // Audio files get the title, artist, album and cover of the song.
-                    if (opus || aac) {
-                        AudioTagWriter.Tags tags = getTags(video.database(), videoId, video.title());
-                        try (OutputStream stream = new FileOutputStream(output.descriptor.getFileDescriptor())) {
-                            if (opus) {
-                                AudioTagWriter.writeOggOpus(extractors.get(i), formats.get(i), videoId.hashCode(),
-                                        stream, tags, notification::showProgress);
-                            } else {
-                                AudioTagWriter.writeMp4(sources.get(i), stream, tags, notification::showProgress);
-                            }
-                        }
-                    } else {
-                        copy(sources.get(i), output.descriptor, notification);
-                    }
-                    String location = output.finish();
-                    finished.add(output);
-                    // The notification opens the video file.
-                    if (result == null || !audio) {
-                        result = new ExportResult(location, output.uri, mimeType);
-                    }
-                } catch (Exception ex) {
-                    output.delete();
-                    for (OutputFile file : finished) {
-                        file.delete();
-                    }
-                    throw ex;
-                }
-            }
-            return result;
+            return writeStreams(sources, extractors, formats, video.title(), folder,
+                    () -> getTags(video.database(), videoId, video.title()), videoId.hashCode(), notification);
         } finally {
             for (MediaExtractor extractor : extractors) {
                 extractor.release();
@@ -880,6 +831,90 @@ public final class OfflineVideoExporter {
                 source.close();
             }
         }
+    }
+
+    /**
+     * Writes streams to files in the export folder. The streams are muxed into one file if they can be,
+     * otherwise each stream is saved as its own file. The caller releases the extractors and sources.
+     *
+     * @param sources    The streams, each with the extractor of the same index, whose first track is selected.
+     * @param formats    The formats of the selected tracks.
+     * @param title      The title the file is named by.
+     * @param folder     The subfolder of the export folder to save the files in, or null if none.
+     * @param tags       The tags of a file of a single audio stream.
+     * @param serial     The serial number of the stream of an Ogg file, such as the hash of the video id.
+     */
+    static ExportResult writeStreams(List<? extends MediaDataSource> sources, List<MediaExtractor> extractors,
+                                     List<MediaFormat> formats, String title, @Nullable String folder,
+                                     Supplier<AudioTagWriter.Tags> tags, int serial,
+                                     ExportNotification notification) throws Exception {
+        String fileName = getFileName(title);
+        // A single stream, such as the audio of a song, is already a complete media file.
+        Integer muxerFormat = sources.size() > 1 ? getMuxerFormat(formats) : null;
+        if (muxerFormat != null) {
+            final boolean webm = muxerFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM;
+            String mimeType = webm ? "video/webm" : "video/mp4";
+            OutputFile output = OutputFile.create(folder, fileName, webm ? ".webm" : ".mp4", mimeType);
+            try {
+                mux(extractors, formats, output.descriptor, muxerFormat, notification::showProgress);
+                return new ExportResult(output.finish(), output.uri, mimeType);
+            } catch (Exception ex) {
+                output.delete();
+                throw ex;
+            }
+        }
+
+        // The streams can't be muxed together on this device, so each stream is saved as its own file.
+        // The streams are complete media files, so they play by themselves.
+        final boolean multipleStreams = sources.size() > 1;
+        ExportResult result = null;
+        // If a stream can't be saved, the other streams are deleted too, so no partial export is left.
+        List<OutputFile> finished = new ArrayList<>();
+        for (int i = 0, size = sources.size(); i < size; i++) {
+            String codec = formats.get(i).getString(MediaFormat.KEY_MIME);
+            String mimeType = getMimeType(codec);
+            final boolean audio = mimeType.startsWith("audio/");
+            // Opus is written to an Ogg file, see AudioTagWriter.
+            final boolean opus = MediaFormat.MIMETYPE_AUDIO_OPUS.equals(codec);
+            final boolean aac = MediaFormat.MIMETYPE_AUDIO_AAC.equals(codec);
+            final boolean webm = WEBM_MIME_TYPES.contains(codec);
+            String extension = opus ? ".opus" : (webm ? ".webm" : (audio ? ".m4a" : ".mp4"));
+            OutputFile output = OutputFile.create(
+                    folder,
+                    fileName + (audio && multipleStreams ? " (audio)" : ""),
+                    extension,
+                    mimeType
+            );
+            try {
+                // Audio files get the title, artist, album and cover of the song.
+                if (opus || aac) {
+                    AudioTagWriter.Tags fileTags = tags.get();
+                    try (OutputStream stream = new FileOutputStream(output.descriptor.getFileDescriptor())) {
+                        if (opus) {
+                            AudioTagWriter.writeOggOpus(extractors.get(i), formats.get(i), serial,
+                                    stream, fileTags, notification::showProgress);
+                        } else {
+                            AudioTagWriter.writeMp4(sources.get(i), stream, fileTags, notification::showProgress);
+                        }
+                    }
+                } else {
+                    copy(sources.get(i), output.descriptor, notification);
+                }
+                String location = output.finish();
+                finished.add(output);
+                // The notification opens the video file.
+                if (result == null || !audio) {
+                    result = new ExportResult(location, output.uri, mimeType);
+                }
+            } catch (Exception ex) {
+                output.delete();
+                for (OutputFile file : finished) {
+                    file.delete();
+                }
+                throw ex;
+            }
+        }
+        return result;
     }
 
     private static SecretKeySpec getKey() {
@@ -943,12 +978,20 @@ public final class OfflineVideoExporter {
                 : name;
     }
 
+    public interface SampleListener {
+        /**
+         * Called after each written sample. Throw to stop the mux, such as when it is canceled.
+         */
+        void onSample() throws IOException;
+    }
+
     /**
      * Writes the samples of all streams in the order of their time, so the file is interleaved.
+     * The streams are copied as they are, without decoding.
      */
-    private static void mux(List<MediaExtractor> extractors, List<MediaFormat> formats,
-                            ParcelFileDescriptor descriptor, int outputFormat,
-                            ExportNotification notification) throws IOException {
+    public static void mux(List<MediaExtractor> extractors, List<MediaFormat> formats,
+                           ParcelFileDescriptor descriptor, int outputFormat,
+                           SampleListener listener) throws IOException {
         MediaMuxer muxer = new MediaMuxer(descriptor.getFileDescriptor(), outputFormat);
         try {
             final int count = extractors.size();
@@ -983,7 +1026,7 @@ public final class OfflineVideoExporter {
                 info.set(0, size, nextTime, keyFrame ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
                 muxer.writeSampleData(tracks[next], buffer, info);
                 extractor.advance();
-                notification.showProgress();
+                listener.onSample();
             }
 
             muxer.stop();
@@ -992,7 +1035,7 @@ public final class OfflineVideoExporter {
         }
     }
 
-    private static void copy(StreamSource source, ParcelFileDescriptor descriptor,
+    private static void copy(MediaDataSource source, ParcelFileDescriptor descriptor,
                              ExportNotification notification) throws IOException {
         try (OutputStream output = new FileOutputStream(descriptor.getFileDescriptor())) {
             byte[] buffer = new byte[COPY_BUFFER_SIZE];
@@ -1161,9 +1204,13 @@ public final class OfflineVideoExporter {
     /**
      * Shows the progress of an export, which takes a while for long videos.
      */
-    private static final class ExportNotification {
+    static final class ExportNotification {
         private final int id;
         private final String title;
+        /**
+         * The text of the progress, with the percentage as its argument.
+         */
+        private final String progressKey;
         private final PendingIntent cancelIntent;
         private final BroadcastReceiver cancelReceiver = new BroadcastReceiver() {
             @Override
@@ -1172,7 +1219,10 @@ public final class OfflineVideoExporter {
             }
         };
         private volatile boolean canceled;
-        private List<StreamSource> sources = List.of();
+        /**
+         * The size of the current video that is done.
+         */
+        private LongSupplier progress = () -> 0;
         /**
          * The size of all videos of the export.
          */
@@ -1191,11 +1241,19 @@ public final class OfflineVideoExporter {
         /**
          * @param length The size of all videos of the export.
          */
-        @SuppressLint("UnspecifiedRegisterReceiverFlag") // The flags only exist with Android 13 and newer.
         ExportNotification(int id, String title, long length) {
+            this(id, title, length, "morphe_export_download_progress");
+        }
+
+        /**
+         * @param progressKey The text of the progress, with the percentage as its argument.
+         */
+        @SuppressLint("UnspecifiedRegisterReceiverFlag") // The flags only exist with Android 13 and newer.
+        ExportNotification(int id, String title, long length, String progressKey) {
             this.id = id;
             this.title = title;
             this.length = length;
+            this.progressKey = progressKey;
 
             Context context = Utils.getContext();
             String action = CANCEL_ACTION_PREFIX + id;
@@ -1213,7 +1271,20 @@ public final class OfflineVideoExporter {
         }
 
         void setSources(List<StreamSource> sources) {
-            this.sources = sources;
+            setProgress(() -> {
+                long read = 0;
+                for (StreamSource source : sources) {
+                    read += source.getReadEnd();
+                }
+                return read;
+            });
+        }
+
+        /**
+         * @param progress The size of the current video that is done.
+         */
+        void setProgress(LongSupplier progress) {
+            this.progress = progress;
         }
 
         /**
@@ -1221,7 +1292,7 @@ public final class OfflineVideoExporter {
          */
         void setVideo(String title) {
             videoTitle = title;
-            sources = List.of();
+            progress = () -> 0;
             nextUpdateTime = 0;
             postProgress();
         }
@@ -1231,7 +1302,7 @@ public final class OfflineVideoExporter {
          */
         void finishVideo(long videoLength) {
             finishedLength += videoLength;
-            sources = List.of();
+            progress = () -> 0;
         }
 
         /**
@@ -1253,17 +1324,14 @@ public final class OfflineVideoExporter {
             }
             nextUpdateTime = now + NOTIFICATION_INTERVAL_MILLISECONDS;
 
-            long read = finishedLength;
-            for (StreamSource source : sources) {
-                read += source.getReadEnd();
-            }
-            final int progress = length == 0 ? 0 : (int) (Math.min(read, length) * PROGRESS_MAX / length);
+            final long read = finishedLength + progress.getAsLong();
+            final int percent = length == 0 ? 0 : (int) (Math.min(read, length) * PROGRESS_MAX / length);
 
             Notification.Builder builder = createBuilder()
                     .setSmallIcon(android.R.drawable.stat_sys_download)
-                    .setContentText(str("morphe_export_download_progress", progress))
+                    .setContentText(str(progressKey, percent))
                     .setSubText(videoTitle)
-                    .setProgress(PROGRESS_MAX, progress, length == 0)
+                    .setProgress(PROGRESS_MAX, percent, length == 0)
                     .setOngoing(true)
                     .addAction(new Notification.Action.Builder(
                             Icon.createWithResource(Utils.getContext(), android.R.drawable.ic_menu_close_clear_cancel),
@@ -1331,7 +1399,7 @@ public final class OfflineVideoExporter {
         // Cache keys are the video id, the itag and the last modified time of the stream,
         // such as "videoId.140.1758733303850123". If the video has several audio tracks,
         // the audio track is after the itag: "videoId.140:audioTrack.1758733303850123".
-        final String keyPrefix = videoId + "." + stream.itag();
+        String keyPrefix = videoId + "." + stream.itag();
 
         for (File streamsFolder : getStreamsFolders()) {
             Map<Integer, String> index = readCacheIndex(new File(streamsFolder, CACHE_INDEX_FILE), key);
@@ -1393,11 +1461,7 @@ public final class OfflineVideoExporter {
     private static List<File> getStreamsFolders() {
         List<File> folders = new ArrayList<>();
         for (File offlineFolder : getOfflineFolders()) {
-            File[] accounts = offlineFolder.listFiles();
-            if (accounts == null) {
-                continue;
-            }
-            for (File account : accounts) {
+            for (File account : Folders.list(offlineFolder)) {
                 File streams = new File(account, STREAMS_FOLDER);
                 if (new File(streams, CACHE_INDEX_FILE).isFile()) {
                     folders.add(streams);
@@ -1448,21 +1512,11 @@ public final class OfflineVideoExporter {
     private static TreeMap<Long, File> getSpans(File streamsFolder, int id) {
         TreeMap<Long, File> spans = new TreeMap<>();
         String prefix = id + ".";
-        File[] folders = streamsFolder.listFiles(File::isDirectory);
-        if (folders == null) {
-            return spans;
-        }
-        for (File folder : folders) {
-            File[] files = folder.listFiles();
-            if (files == null) {
-                continue;
-            }
-            for (File file : files) {
+        for (File folder : Folders.list(streamsFolder)) {
+            for (File file : Folders.list(folder, name -> name.startsWith(prefix) && name.endsWith(SPAN_FILE_SUFFIX))) {
                 String name = file.getName();
-                if (name.startsWith(prefix) && name.endsWith(SPAN_FILE_SUFFIX)) {
-                    String position = name.substring(prefix.length(), name.indexOf('.', prefix.length()));
-                    spans.put(Long.parseLong(position), file);
-                }
+                String position = name.substring(prefix.length(), name.indexOf('.', prefix.length()));
+                spans.put(Long.parseLong(position), file);
             }
         }
         return spans;

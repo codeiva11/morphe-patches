@@ -132,30 +132,34 @@ public abstract class BufferPhraseFilter extends Filter {
     protected abstract void reparseIfNeeded();
 
     /**
-     * @param contextInterface Context of the Litho element that is filtered.
+     * @param contextInterface Context of the Litho element that is filtered,
+     *                         or {@code null} when the element is filtered from an element hook.
      * @return whether filtering is active for the current feed / search context.
      * Only consulted when the matched group is {@link #isFeedGroup(StringFilterGroup)}.
      * Other path callbacks are assumed to be self-gated by their own {@link app.morphe.extension.shared.settings.BooleanSetting}.
      */
-    protected abstract boolean isActiveForFeedContext(ContextInterface contextInterface);
+    protected abstract boolean isActiveForFeedContext(@Nullable ContextInterface contextInterface);
 
     /**
+     * @param contextInterface Context of the Litho element that is filtered.
      * @return whether the buffer of the path is searched. Paths that are not searched do not change the
      * statistics used to detect excessively broad phrases.
      */
-    protected boolean isSearchedPath(CharSequence path, StringFilterGroup matchedGroup) {
+    protected boolean isSearchedPath(ContextInterface contextInterface, CharSequence path,
+                                     StringFilterGroup matchedGroup) {
         return true;
     }
 
     /**
      * @param path             Path of the Litho element that is filtered.
-     * @param contextInterface Context of the Litho element that is filtered.
+     * @param contextInterface Context of the Litho element that is filtered,
+     *                         or {@code null} when the element is filtered from an element hook.
      * @return the matched phrase if the buffer contains a match, or {@code null} otherwise.
      * Called after the path-exception check has passed.
      */
     @Nullable
     protected abstract String matchBuffer(byte[] buffer, CharSequence path, StringFilterGroup matchedGroup,
-                                          ContextInterface contextInterface);
+                                          @Nullable ContextInterface contextInterface);
 
     /**
      * Optional hook invoked when a hide is confirmed. Subclasses can override to record stats.
@@ -179,7 +183,7 @@ public abstract class BufferPhraseFilter extends Filter {
             return false;
         }
 
-        if (!isSearchedPath(path, matchedGroup)) {
+        if (!isSearchedPath(contextInterface, path, matchedGroup)) {
             return false;
         }
 
@@ -193,6 +197,22 @@ public abstract class BufferPhraseFilter extends Filter {
             return false; // Do not update statistics.
         }
 
+        return filterBuffer(buffer, path, matchedGroup, contextInterface);
+    }
+
+    /**
+     * Filters an element from an element hook, before Litho draws it. The element has no context,
+     * so the caller checks the feed context.
+     *
+     * @return whether the element is hidden.
+     */
+    protected final boolean isElementFiltered(byte[] buffer, CharSequence path, StringFilterGroup matchedGroup) {
+        reparseIfNeeded();
+        return !isFilteringPaused() && filterBuffer(buffer, path, matchedGroup, null);
+    }
+
+    private boolean filterBuffer(byte[] buffer, CharSequence path, StringFilterGroup matchedGroup,
+                                 @Nullable ContextInterface contextInterface) {
         String matched = matchBuffer(buffer, path, matchedGroup, contextInterface);
         if (matched != null) {
             updateStats(true, matched);
@@ -217,15 +237,23 @@ public abstract class BufferPhraseFilter extends Filter {
      * broad-filter detection.
      */
     private boolean isActiveForFeedContextGuarded(ContextInterface contextInterface) {
+        return !isFilteringPaused() && isActiveForFeedContext(contextInterface);
+    }
+
+    /**
+     * @return whether filtering is paused because an excessively broad phrase hid almost every video.
+     * Resumes filtering when the pause is over.
+     */
+    private boolean isFilteringPaused() {
         if (timeToResumeFiltering != 0) {
             if (System.currentTimeMillis() < timeToResumeFiltering) {
-                return false;
+                return true;
             }
             timeToResumeFiltering = 0;
             filteredVideosPercentage = 0;
             Logger.printDebug(() -> "Resuming filtering: " + getClass().getSimpleName());
         }
-        return isActiveForFeedContext(contextInterface);
+        return false;
     }
 
     private void updateStats(boolean videoWasHidden, @Nullable String matched) {
@@ -353,14 +381,19 @@ public abstract class BufferPhraseFilter extends Filter {
      * then pass it to their own tracker.
      */
     public enum Source {
-        HOME, SUBSCRIPTIONS, SEARCH, COMMENTS;
-
-        public static final Source[] VALUES = values();
+        HOME, SUBSCRIPTIONS, SEARCH, COMMENTS
     }
 
-    /** Byte sequence that precedes the video ID inside the buffer's thumbnail URL. */
+    /** Byte sequence of the buffer's thumbnail URL before the end of the path, which is followed by the video ID. */
     private static final byte[] THUMBNAIL_URL_PREFIX =
-            "https://i.ytimg.com/vi/".getBytes(StandardCharsets.US_ASCII);
+            "https://i.ytimg.com/vi".getBytes(StandardCharsets.US_ASCII);
+
+    /** Ends of the path of the thumbnail URLs: jpg, webp and localized thumbnails. */
+    private static final byte[][] THUMBNAIL_URL_PATH_ENDS = {
+            "/".getBytes(StandardCharsets.US_ASCII),
+            "_webp/".getBytes(StandardCharsets.US_ASCII),
+            "_lc/".getBytes(StandardCharsets.US_ASCII)
+    };
 
     /**
      * @return the first video ID found in the buffer via the thumbnail URL prefix,
@@ -370,18 +403,27 @@ public abstract class BufferPhraseFilter extends Filter {
      */
     @Nullable
     public static String extractVideoIdFromBuffer(byte[] buffer) {
-        final byte[] prefix = THUMBNAIL_URL_PREFIX;
-        final int prefixLen = prefix.length;
-        outer:
-        for (int i = 0, max = buffer.length - prefixLen - BaseVideoInformation.VIDEO_ID_LENGTH; i <= max; i++) {
-            for (int j = 0; j < prefixLen; j++) {
-                if (buffer[i + j] != prefix[j]) continue outer;
+        final int prefixLength = THUMBNAIL_URL_PREFIX.length;
+        for (int i = 0, max = buffer.length - prefixLength - BaseVideoInformation.VIDEO_ID_LENGTH; i <= max; i++) {
+            if (!hasBytesAt(buffer, i, THUMBNAIL_URL_PREFIX)) continue;
+
+            for (byte[] pathEnd : THUMBNAIL_URL_PATH_ENDS) {
+                final int start = i + prefixLength + pathEnd.length;
+                if (hasBytesAt(buffer, i + prefixLength, pathEnd) && BaseVideoInformation.isVideoId(buffer, start)) {
+                    return new String(buffer, start, BaseVideoInformation.VIDEO_ID_LENGTH, StandardCharsets.US_ASCII);
+                }
             }
-            int start = i + prefixLen;
-            if (!BaseVideoInformation.isVideoId(buffer, start)) continue;
-            return new String(buffer, start, BaseVideoInformation.VIDEO_ID_LENGTH, StandardCharsets.US_ASCII);
         }
         return null;
+    }
+
+    private static boolean hasBytesAt(byte[] buffer, int index, byte[] bytes) {
+        if (index + bytes.length > buffer.length) return false;
+
+        for (int i = 0; i < bytes.length; i++) {
+            if (buffer[index + i] != bytes[i]) return false;
+        }
+        return true;
     }
 
     /**

@@ -16,6 +16,7 @@ import app.morphe.extension.shared.Utils;
 import app.morphe.extension.youtube.patches.VideoInformation.PlaybackController;
 import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.shared.PlayerType;
+import app.morphe.extension.youtube.shared.ShortsPlayerState;
 
 @SuppressWarnings("unused")
 public class OpenVideosFullscreenHookPatch {
@@ -80,6 +81,17 @@ public class OpenVideosFullscreenHookPatch {
         screenInterface.patch_exitFullscreen();
     }
 
+    public static void enterFullscreenMode() {
+        FullscreenInterface screenInterface = fullscreenInterfaceRef.get();
+        if (screenInterface == null) {
+            Logger.printException(() -> "Cannot enter fullscreen mode (interface is null)");
+            return;
+        }
+
+        Logger.printDebug(() -> "Entering fullscreen mode");
+        screenInterface.patch_enterFullscreen();
+    }
+
     /**
      * Changed during patching since this class is also
      * used by {@link OpenVideosFullscreenHookPatch}.
@@ -131,12 +143,16 @@ public class OpenVideosFullscreenHookPatch {
             }
             videoToKeepMinimized = null;
             if (!shouldEnterFullscreen) return;
+            shouldEnterFullscreen = false;
 
-            if (PlayerType.getCurrent() == PlayerType.WATCH_WHILE_FULLSCREEN) {
-                shouldEnterFullscreen = false;
+            // Videos that play in the feed and Shorts also start with this status. A video of the feed
+            // that is opened starts again, after the player type has changed.
+            final PlayerType playerType = PlayerType.getCurrent();
+            if (playerType == PlayerType.WATCH_WHILE_FULLSCREEN || playerType == PlayerType.INLINE_MINIMAL
+                    || ShortsPlayerState.isOpen()) {
+                Logger.printDebug(() -> "Not opening video fullscreen, player type: " + playerType);
                 return;
             }
-            shouldEnterFullscreen = false;
 
             FullscreenInterface screenInterface = fullscreenInterfaceRef.get();
             if (screenInterface == null) {

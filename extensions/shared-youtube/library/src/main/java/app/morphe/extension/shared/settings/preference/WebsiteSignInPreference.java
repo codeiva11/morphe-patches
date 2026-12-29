@@ -10,15 +10,12 @@ package app.morphe.extension.shared.settings.preference;
 
 import static app.morphe.extension.shared.StringRef.str;
 
-import android.annotation.SuppressLint;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.preference.Preference;
-import android.preference.PreferenceManager;
 import android.util.AttributeSet;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -35,18 +32,18 @@ import java.util.regex.Pattern;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
-import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.spoof.ClientType;
 import app.morphe.extension.shared.spoof.WebViewProfiles;
 import app.morphe.extension.shared.spoof.WebsiteSignIn;
 import app.morphe.extension.shared.ui.CustomDialog;
+import app.morphe.extension.shared.ui.SignInWebView;
 
 /**
  * Sign in of a web client (Mobile Web or Web), in a WebView. Each web client has its own sign in,
  * and the preference shows the sign in of the web client of the settings.
  */
 @SuppressWarnings({"unused", "deprecation"})
-public abstract class WebsiteSignInPreference extends Preference implements Preference.OnPreferenceClickListener {
+public abstract class WebsiteSignInPreference extends SelfUpdatingPreference implements Preference.OnPreferenceClickListener {
 
     /**
      * Hosts the sign in can navigate to. Any other link is opened in the browser.
@@ -70,31 +67,11 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
         setOnPreferenceClickListener(this);
     }
 
-    private final SharedPreferences.OnSharedPreferenceChangeListener listener = (sharedPreferences, str) -> {
-        // Settings may not be updated yet, so the UI is updated after the other listeners.
-        Utils.runOnMainThread(this::updateUI);
-    };
-
     @Nullable
     private Dialog signInDialog;
 
-    public WebsiteSignInPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        updateUI();
-    }
-
-    public WebsiteSignInPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        updateUI();
-    }
-
     public WebsiteSignInPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-        updateUI();
-    }
-
-    public WebsiteSignInPreference(Context context) {
-        super(context);
         updateUI();
     }
 
@@ -109,19 +86,12 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
     protected abstract ClientType getWebClient();
 
     @Override
-    protected void onAttachedToHierarchy(PreferenceManager preferenceManager) {
-        super.onAttachedToHierarchy(preferenceManager);
-        updateUI();
-        Setting.preferences.preferences.registerOnSharedPreferenceChangeListener(listener);
-    }
-
-    @Override
     protected void onPrepareForRemoval() {
         super.onPrepareForRemoval();
-        Setting.preferences.preferences.unregisterOnSharedPreferenceChangeListener(listener);
         dismissSignInDialog();
     }
 
+    @Override
     protected void updateUI() {
         final boolean isSettingEnabled = isSettingEnabled();
         setEnabled(isSettingEnabled);
@@ -142,40 +112,25 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
         WebsiteSignIn signIn = WebsiteSignIn.of(getWebClient());
         final boolean signedIn = signIn.isSignedIn();
 
-        CustomDialog.create(
-                getContext(),
-                // Title.
-                str(signedIn
+        new CustomDialog.Builder(getContext())
+                .setTitle(str(signedIn
                         ? "morphe_spoof_video_streams_sign_in_mweb_about_summary_signed_in"
-                        : "morphe_spoof_video_streams_sign_in_mweb_dialog_title"),
-                // Message.
-                BulletPointPreference.formatIntoBulletPoints(str(signedIn
+                        : "morphe_spoof_video_streams_sign_in_mweb_dialog_title"))
+                .setMessage(BulletPointPreference.formatIntoBulletPoints(str(signedIn
                         ? "morphe_spoof_video_streams_sign_in_mweb_success_dialog_message"
-                        : "morphe_spoof_video_streams_sign_in_mweb_dialog_not_signed_in_message")),
-                // No EditText.
-                null,
-                // OK button text.
-                str(signedIn
+                        : "morphe_spoof_video_streams_sign_in_mweb_dialog_not_signed_in_message")))
+                .setOkButton(str(signedIn
                         ? "morphe_spoof_video_streams_sign_in_android_vr_dialog_reset"
-                        : "gms_core_dialog_continue_text"),
-                // OK button action.
-                signedIn
+                        : "morphe_settings_continue"), signedIn
                         ? () -> {
                             signIn.signOut();
                             // After the cookie store has handled the removed cookies.
                             Utils.runOnMainThread(this::updateUI);
                         }
-                        : () -> showSignInDialog(getWebClient()),
-                // Cancel button action.
-                () -> {
-                },
-                // Neutral button text.
-                null,
-                // Neutral button action.
-                null,
-                // Dismiss dialog when onNeutralClick.
-                true
-        ).first.show();
+                        : () -> showSignInDialog(getWebClient()))
+                .setCancelButton(() -> {
+                })
+                .show();
 
         return true;
     }
@@ -188,20 +143,6 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
         }
     }
 
-    private static boolean isAllowedHost(@Nullable String host) {
-        if (host == null) {
-            return false;
-        }
-        for (String suffix : ALLOWED_HOST_SUFFIXES) {
-            if (host.equals(suffix) || host.endsWith("." + suffix)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // JavaScript is required by the Google sign in page.
-    @SuppressLint("SetJavaScriptEnabled")
     private void showSignInDialog(ClientType client) {
         Context context = getContext();
         WebView webView;
@@ -221,12 +162,7 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
         }
 
         WebSettings settings = webView.getSettings();
-        settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true);
-        settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(false);
-        settings.setSaveFormData(false);
-        settings.setSupportMultipleWindows(false);
+        SignInWebView.applySettings(settings);
         // Google refuses to sign in to a page in an app, which it knows by "wv" in the user agent.
         settings.setUserAgentString(settings.getUserAgentString().replace("; wv", ""));
 
@@ -249,7 +185,7 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
-                if ("https".equals(uri.getScheme()) && isAllowedHost(uri.getHost())) {
+                if (SignInWebView.isAllowed(uri, ALLOWED_HOST_SUFFIXES)) {
                     return false;
                 }
                 if ("https".equals(uri.getScheme()) && uri.getHost() != null
@@ -259,7 +195,7 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
                     // so the sign in goes on to YouTube without it.
                     String next = uri.getQueryParameter("continue");
                     Uri nextUri = next == null ? null : Uri.parse(next);
-                    if (nextUri != null && "https".equals(nextUri.getScheme()) && isAllowedHost(nextUri.getHost())) {
+                    if (SignInWebView.isAllowed(nextUri, ALLOWED_HOST_SUFFIXES)) {
                         view.loadUrl(next);
                         return true;
                     }
@@ -270,7 +206,7 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
                 if ("intent".equals(uri.getScheme())) {
                     try {
                         Uri data = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME).getData();
-                        if (data != null && "https".equals(data.getScheme()) && isAllowedHost(data.getHost())) {
+                        if (data != null && SignInWebView.isAllowed(data, ALLOWED_HOST_SUFFIXES)) {
                             if (!checkSignInFinished(dialog, client, data.toString())) {
                                 view.loadUrl(data.toString());
                             }
@@ -280,7 +216,7 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
                         Logger.printInfo(() -> "Could not read intent link", ex);
                     }
                 }
-                // Help, privacy and other links of the sign in page.
+                // Help, privacy and other links of the sign-in page.
                 try {
                     context.startActivity(new Intent(Intent.ACTION_VIEW, uri));
                 } catch (Exception ex) {
@@ -342,30 +278,14 @@ public abstract class WebsiteSignInPreference extends Preference implements Pref
         dismissSignInDialog();
         updateUI();
 
-        CustomDialog.create(
-                getContext(),
-                // Title.
-                str("morphe_spoof_video_streams_sign_in_android_vr_success_dialog_title"),
-                // Message.
-                BulletPointPreference.formatIntoBulletPoints(
+        new CustomDialog.Builder(getContext())
+                .setTitle(str("morphe_spoof_video_streams_sign_in_android_vr_success_dialog_title"))
+                .setMessage(BulletPointPreference.formatIntoBulletPoints(
                         str("morphe_spoof_video_streams_sign_in_mweb_success_dialog_message")
-                ),
-                // No EditText.
-                null,
-                // OK button text.
-                null,
-                // OK button action.
-                () -> {
-                },
-                // Cancel button action.
-                null,
-                // Neutral button text.
-                null,
-                // Neutral button action.
-                null,
-                // Dismiss dialog when onNeutralClick.
-                true
-        ).first.show();
+                ))
+                .setOkButton(() -> {
+                })
+                .show();
         return true;
     }
 }

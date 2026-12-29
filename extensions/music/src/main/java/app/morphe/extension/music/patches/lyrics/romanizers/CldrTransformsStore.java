@@ -11,34 +11,26 @@ import androidx.annotation.Nullable;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.GZIPInputStream;
 
-import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.utils.StreamUtils;
 
 /**
- * The CLDR {@code -Latin} transliteration rules, fetched as one archive. Only literal rules are
- * kept: contextual rules and filters need ICU machinery the lyric reader lacks, and combining
- * marks are dropped (not sung; a marks-only reading loses the letter, like the Hebrew alef).
- * Indic, Thai and Myanmar are excluded, as they reshape letters in context. Downloaded, since
- * the patch merges only XML resources and the rules move with the standard.
+ * The CLDR {@code -Latin} transliteration rules, fetched as one archive. Each transform is kept
+ * twice: its raw text for the contextual engine, and a literal letter-to-letter table as a
+ * fallback. BGN/PCGN variants and the Indic {@code InterIndic} chain are included as well.
+ * Downloaded, since the patch merges only XML resources and the rules move with the standard.
  */
 public final class CldrTransformsStore {
 
@@ -69,7 +61,39 @@ public final class CldrTransformsStore {
             {"Arabic-Latin", "arabic"},
             {"Amharic-Latin-BGN", "amharic"},
             {"Syriac-Latin", "syriac"},
+            // Indic scripts romanized through the InterIndic chain.
+            {"Devanagari-Latin", "devanagari"},
+            {"Bengali-Latin", "bengali"},
+            {"Gujarati-Latin", "gujarati"},
+            {"Gurmukhi-Latin", "gurmukhi"},
+            {"Kannada-Latin", "kannada"},
+            {"Malayalam-Latin", "malayalam"},
+            {"Oriya-Latin", "oriya"},
+            {"Tamil-Latin", "tamil"},
+            {"Telugu-Latin", "telugu"},
     };
+
+    /**
+     * BGN/PCGN alternatives for the scripts whose plain CLDR table spells academic symbols that
+     * a lyric reader does not sound. Both are downloaded; the user's setting picks which is tried
+     * first (the other stays as the fallback). Keyed by the script name used in {@link CldrTransforms#transliterate}.
+     */
+    private static final String[][] BGN_VARIANTS = {
+            {"greek", "Greek-Latin-BGN"},
+            {"georgian", "Georgian-Latin-BGN"},
+            {"hebrew", "Hebrew-Latin-BGN"},
+            {"arabic", "Arabic-Latin-BGN"},
+    };
+
+    /** The transform file name for the BGN variant of {@code script}, or null if it has none. */
+    @Nullable
+    static String bgnTransform(String script) {
+        for (String[] variant : BGN_VARIANTS) {
+            if (variant[0].equals(script)) return variant[1];
+        }
+        return null;
+    }
+
     private static final String TABLE_SUFFIX = "_transforms.txt";
 
     /**
@@ -95,15 +119,8 @@ public final class CldrTransformsStore {
                     "ւ", "v", "և", "ev"},
     };
 
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "lyrics-cldr-transforms");
-        thread.setDaemon(true);
-        return thread;
-    });
-
-    private static final AtomicBoolean RUNNING = new AtomicBoolean();
-
-    private static final RomanizationDictionary.Channel CHANNEL = new RomanizationDictionary.Channel();
+    private static final DictionaryBuild BUILD = new DictionaryBuild("lyrics-cldr-transforms", "CLDR transforms build failed");
+    private static final RomanizationDictionary.Channel CHANNEL = BUILD.channel;
 
     private CldrTransformsStore() {
     }
@@ -112,6 +129,8 @@ public final class CldrTransformsStore {
     public static boolean isReady() {
         for (String[] transliteration : TRANSLITERATIONS) {
             if (CldrTransforms.reader(transliteration[1]) == null) return false;
+            // The literal table alone is not enough: the rich engine reads the raw rules.
+            if (!CldrTransforms.hasRawRules(transliteration[1])) return false;
         }
         return true;
     }
@@ -125,9 +144,16 @@ public final class CldrTransformsStore {
         if (directory == null) return;
         for (String[] transliteration : TRANSLITERATIONS) {
             Utils.deleteQuietly(new File(directory, tableName(transliteration[1])));
+            Utils.deleteQuietly(new File(directory, transliteration[0] + "_rules.txt"));
+            Utils.deleteQuietly(new File(directory, transliteration[1] + "_rules.txt"));
         }
-        Utils.deleteQuietly(new File(directory, ARCHIVE));
-        Utils.deleteQuietly(new File(directory, ARCHIVE + ".part"));
+        for (String[] variant : BGN_VARIANTS) {
+            Utils.deleteQuietly(new File(directory, variant[1] + "_rules.txt"));
+        }
+        for (String chained : CHAINED_TRANSFORMS) {
+            Utils.deleteQuietly(new File(directory, chained + "_rules.txt"));
+        }
+        RomanizationDictionary.deleteArchive(directory, ARCHIVE);
     }
 
     /** Starts a fetch if the tables are not loaded. Safe to call whenever the setting is on. */
@@ -136,20 +162,7 @@ public final class CldrTransformsStore {
             listener.onReady(entries());
             return;
         }
-        CHANNEL.attach(listener, RUNNING.get());
-        if (!RUNNING.compareAndSet(false, true)) return;
-
-        WORKER.execute(() -> {
-            try {
-                build();
-            } catch (Exception ex) {
-                Logger.printDebug(() -> "CLDR transforms build failed", ex);
-                CHANNEL.onFailed();
-            } finally {
-                RUNNING.set(false);
-                CHANNEL.detach();
-            }
-        });
+        BUILD.start(listener, CldrTransformsStore::build);
     }
 
     private static int entries() {
@@ -162,38 +175,24 @@ public final class CldrTransformsStore {
     }
 
     private static void build() throws IOException {
-        File directory = RomanizationDictionary.directory();
-        if (directory == null) throw new IOException("no cache directory");
+        File directory = RomanizationDictionary.requireDirectory();
 
-        File archive = new File(directory, ARCHIVE);
-        if (!archive.isFile()) {
-            RomanizationDictionary.download(URL, archive, ARCHIVE, CldrTransformsStore.CHANNEL);
-        }
-        extract(archive);
+        File archive = RomanizationDictionary.downloadArchive(URL, directory, ARCHIVE, CHANNEL);
+        extract(archive, directory);
         Utils.deleteQuietly(archive);
 
-        CldrTransformsStore.CHANNEL.onReady(entries());
+        CHANNEL.onReady(entries());
     }
 
     /**
      * Reads the literal rules out of the archive and writes one table per script, each a line of
      * {@code "source\ttarget"} per rule.
      */
-    private static void extract(File archive)
-            throws IOException {
-        File directory = RomanizationDictionary.directory();
-        if (directory == null) throw new IOException("no cache directory");
-
+    private static void extract(File archive, File directory) throws IOException {
         int done = 0;
         try (GZIPInputStream gzip = new GZIPInputStream(
-                new BufferedInputStream(new FileInputStream(archive), 1 << 16));
-             ByteArrayOutputStream tar = new ByteArrayOutputStream()) {
-            byte[] buffer = new byte[1 << 16];
-            int read;
-            while ((read = gzip.read(buffer)) != -1) {
-                tar.write(buffer, 0, read);
-            }
-            byte[] tarBytes = tar.toByteArray();
+                new BufferedInputStream(new FileInputStream(archive), 1 << 16))) {
+            byte[] tarBytes = StreamUtils.readBytes(gzip);
 
             for (String[] transliteration : TRANSLITERATIONS) {
                 String entry = "package/transforms/" + transliteration[0] + ".txt";
@@ -202,19 +201,51 @@ public final class CldrTransformsStore {
                     throw new IOException("no " + entry + " in the CLDR archive");
                 }
                 writeTable(directory, transliteration[1], content);
+                // Raw CLDR for the contextual engine; the literal table stays the fallback.
+                writeRawRules(directory, transliteration[0], content);
+                writeRawRules(directory, transliteration[1], content);
                 CHANNEL.onBuilding(50 + done++ * 50 / TRANSLITERATIONS.length);
+            }
+            // BGN/PCGN alternatives: both readings are kept so the user's priority choice can
+            // pick one without a second download.
+            for (String[] variant : BGN_VARIANTS) {
+                byte[] c = TarReader.entry(tarBytes, "package/transforms/" + variant[1] + ".txt");
+                if (c != null) writeRawRules(directory, variant[1], c);
+            }
+            // Chained sub-transforms referenced by `::Name;` inside the Indic `X-Latin` transforms.
+            for (String chained : CHAINED_TRANSFORMS) {
+                byte[] c = TarReader.entry(tarBytes, "package/transforms/" + chained + ".txt");
+                if (c != null) writeRawRules(directory, chained, c);
             }
         }
         CHANNEL.onBuilding(100);
+    }
+
+    /** Sub-transforms an Indic {@code X-Latin} chains with {@code ::Name;}, kept raw for the engine. */
+    private static final String[] CHAINED_TRANSFORMS = {
+            "InterIndic-Latin",
+            "Devanagari-InterIndic", "Bengali-InterIndic", "Gujarati-InterIndic",
+            "Gurmukhi-InterIndic", "Kannada-InterIndic", "Malayalam-InterIndic",
+            "Oriya-InterIndic", "Tamil-InterIndic", "Telugu-InterIndic",
+    };
+
+    /** Writes a transform's raw CLDR text unchanged for {@link CldrTransliterator}. */
+    private static void writeRawRules(File directory, String name, byte[] content) throws IOException {
+        File target = new File(directory, name + "_rules.txt");
+        File built = RomanizationDictionary.buildingFile(target);
+        try (Writer out = RomanizationDictionary.tableWriter(built)) {
+            out.write(new String(content, StandardCharsets.UTF_8));
+        }
+        RomanizationDictionary.commit(built, target);
     }
 
     /** Writes one script's literal rules, with the overrides folded in. */
     private static void writeTable(File directory, String script, byte[] content) throws IOException {
         Map<String, String> rules = parseRules(content, script);
 
-        File built = new File(directory, tableName(script) + ".building");
-        try (Writer out = new BufferedWriter(new OutputStreamWriter(
-                new FileOutputStream(built), StandardCharsets.UTF_8), 1 << 16)) {
+        File target = new File(directory, tableName(script));
+        File built = RomanizationDictionary.buildingFile(target);
+        try (Writer out = RomanizationDictionary.tableWriter(built)) {
             for (Map.Entry<String, String> rule : rules.entrySet()) {
                 out.write(rule.getKey());
                 out.write('\t');
@@ -222,7 +253,7 @@ public final class CldrTransformsStore {
                 out.write('\n');
             }
         }
-        RomanizationDictionary.commit(built, new File(directory, tableName(script)));
+        RomanizationDictionary.commit(built, target);
     }
 
     /**
@@ -230,7 +261,7 @@ public final class CldrTransformsStore {
      * one or two letters and a right side with no set, context or pipe is all the
      * {@link AlphabetRomanizer} can use.
      */
-    private static Map<String, String> parseRules(byte[] content, String script)
+    static Map<String, String> parseRules(byte[] content, String script)
             throws IOException {
         Map<String, String> rules = new HashMap<>();
         Map<String, String> variables = new HashMap<>();
@@ -245,7 +276,7 @@ public final class CldrTransformsStore {
                     continue;
                 }
 
-                int variable = variableName(trimmed);
+                int variable = CldrTransliterator.variableName(trimmed);
                 if (variable > 0) {
                     int end = trimmed.indexOf(';', variable);
                     if (end > 0) {
@@ -274,24 +305,12 @@ public final class CldrTransformsStore {
         return rules;
     }
 
-    /** The index of the {@code =} in a {@code $variable = value} line, or -1. */
-    private static int variableName(String line) {
-        if (line.charAt(0) != '$') return -1;
-        for (int i = 1; i < line.length(); i++) {
-            char c = line.charAt(i);
-            if (c == '=') return i;
-            if (c == ' ') continue;
-            if (!Character.isLetterOrDigit(c) && c != '_') return -1;
-        }
-        return -1;
-    }
-
     /**
      * The index of the arrow in a rule read left to right, or -1. Only the arrows that spell
      * the source script on the left are wanted: a reverse rule (Latin on the left, {@code ←})
      * would otherwise put a reading on a letter the engine never looks up.
      */
-    private static int arrow(String line) {
+    static int arrow(String line) {
         for (int i = 0; i < line.length() - 1; i++) {
             char c = line.charAt(i);
             if ((c == '↔' || c == '→') && i > 0
@@ -308,7 +327,7 @@ public final class CldrTransformsStore {
      * letters, not the punctuation the standard transliterates as a courtesy.
      */
     @Nullable
-    private static String left(String line, int arrow) {
+    static String left(String line, int arrow) {
         String side = line.substring(0, arrow).trim();
         if (side.startsWith("'")) {
             int close = side.indexOf('\'', 1);
@@ -331,7 +350,7 @@ public final class CldrTransformsStore {
      * context or a pipe.
      */
     @Nullable
-    private static String expand(String side, Map<String, String> variables) {
+    static String expand(String side, Map<String, String> variables) {
         int end = side.indexOf(';');
         if (end >= 0) side = side.substring(0, end);
         StringBuilder out = new StringBuilder(side.length());
@@ -377,7 +396,7 @@ public final class CldrTransformsStore {
     }
 
     /** A variable value with its {@code \\uXXXX} escapes decoded, or the value whole. */
-    private static String unescape(String value) {
+    static String unescape(String value) {
         if (!value.contains("\\u")) return value;
         StringBuilder out = new StringBuilder(value.length());
         for (int i = 0; i < value.length(); i++) {
@@ -397,7 +416,7 @@ public final class CldrTransformsStore {
      * writes to keep the reading reversible are not sounds a lyric sings, and a space is
      * not kept either: the engine spaces the syllables itself.
      */
-    private static String stripMarks(String value) {
+    static String stripMarks(String value) {
         StringBuilder out = new StringBuilder(value.length());
         for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);

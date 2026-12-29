@@ -14,14 +14,18 @@ import android.content.Context;
 import android.content.res.Resources;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 
 import androidx.annotation.Nullable;
+
+import org.lsposed.hiddenapibypass.HiddenApiBypass;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
@@ -32,6 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.SharedYouTubeSettings;
+import app.morphe.extension.shared.utils.StreamUtils;
 
 @SuppressWarnings({"unused", "JavaReflectionMemberAccess"})
 public final class CustomFontPatch {
@@ -133,11 +138,12 @@ public final class CustomFontPatch {
 
     /**
      * Copies a picked font file to the app files, so it can be used after the
-     * document permission is gone.
+     * document permission is gone. Called off the main thread, one file at a time,
+     * because every file is copied to the same temporary file.
      *
      * @return If the file is a font that can be used.
      */
-    public static boolean importFontFile(Context context, Uri uri) {
+    public static synchronized boolean importFontFile(Context context, Uri uri) {
         File tempFile = new File(context.getFilesDir(), TEMP_FONT_FILE_NAME);
         try {
             try (InputStream in = context.getContentResolver().openInputStream(uri);
@@ -145,11 +151,7 @@ public final class CustomFontPatch {
                 if (in == null) {
                     return false;
                 }
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, read);
-                }
+                StreamUtils.copy(in, out);
             }
 
             if (loadTypeface(tempFile) == null) {
@@ -210,6 +212,7 @@ public final class CustomFontPatch {
             replaceStaticField("DEFAULT", regular);
             replaceStaticField("DEFAULT_BOLD", bold);
             replaceStaticField("SANS_SERIF", regular);
+            replaceDefaultTypeface(regular);
         } catch (Exception ex) {
             Logger.printException(() -> "applyCustomFont failure", ex);
         }
@@ -292,6 +295,25 @@ public final class CustomFontPatch {
         }
     }
 
+    /**
+     * Text without any typeface, such as text drawn with a new paint, uses the default typeface
+     * of the system, which is not one of the fields above.
+     */
+    @SuppressLint({"DiscouragedPrivateApi", "SoonBlockedPrivateApi"})
+    private static void replaceDefaultTypeface(Typeface typeface) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                HiddenApiBypass.addHiddenApiExemptions("Landroid/graphics/Typeface;->setDefault");
+            }
+            Method method = Typeface.class.getDeclaredMethod("setDefault", Typeface.class);
+            method.setAccessible(true);
+            method.invoke(null, typeface);
+            Logger.printDebug(() -> "Replaced default typeface");
+        } catch (Exception ex) {
+            Logger.printInfo(() -> "Could not replace default typeface", ex);
+        }
+    }
+
     private static boolean isSystemFont() {
         return SharedYouTubeSettings.CUSTOM_FONT_TYPE.get() == FontType.SYSTEM;
     }
@@ -353,7 +375,7 @@ public final class CustomFontPatch {
         }
 
         // Before Android 9, a weight can only be selected using the font family name.
-        final String family;
+        String family;
         int style = italic ? Typeface.ITALIC : Typeface.NORMAL;
         if (weight >= BLACK_WEIGHT) {
             family = "sans-serif-black";
@@ -426,18 +448,19 @@ public final class CustomFontPatch {
      * Injection point.
      *
      * @param original Typeface from the font provider.
+     * @param fontName Name of the font of the provider, such as youtube_sans or press-start-2p.
      * @return The custom font or the system font, or the original typeface if it should not be replaced.
      */
     @Nullable
-    public static Typeface getCustomTypeface(@Nullable Typeface original, int weight, int style,
-                                             @Nullable String fontSettings) {
+    public static Typeface getCustomTypeface(@Nullable Typeface original, @Nullable String fontName,
+                                             int weight, int style) {
         try {
-            if (!isFontReplaced()) {
+            if (!isFontReplaced() || fontName == null) {
                 return original;
             }
 
-            // Other fonts are chosen by the user, such as the Shorts text styles.
-            if (fontSettings != null && !fontSettings.isEmpty() && !fontSettings.contains("YouTube Sans")) {
+            // Display fonts keep their look, such as the Shorts text styles.
+            if (!"sans-serif".equals(fontName) && !isReplacedFontName(fontName.replace("-", ""))) {
                 return original;
             }
 

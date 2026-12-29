@@ -68,7 +68,7 @@ public final class LyricsMerge {
         if (track == null || index < 0 || index >= track.size()) {
             return "";
         }
-        final String text = track.get(index).text();
+        String text = track.get(index).text();
         return text == null ? "" : text.trim();
     }
 
@@ -168,8 +168,46 @@ public final class LyricsMerge {
         credits.add(entry);
         return new Lyrics(lyrics.lines(), lyrics.providerName(), lyrics.synced(),
                 lyrics.romanization(), lyrics.translations(), lyrics.romanizations(),
-                lyrics.songwriters(), credits, lyrics.rawFormat(), lyrics.formatType(),
+                lyrics.songwriters(), dedupeCredits(credits), lyrics.rawFormat(), lyrics.formatType(),
                 lyrics.sourceUrl(), lyrics.about(), lyrics.agentNames());
+    }
+
+    public static List<String> dedupeCredits(@Nullable List<String> credits) {
+        if (credits == null || credits.size() < 2) {
+            return credits;
+        }
+        Map<String, Integer> bestByField = new HashMap<>();
+        List<String> out = new ArrayList<>(credits.size());
+        for (String credit : credits) {
+            if (credit == null) {
+                continue;
+            }
+            final int colon = credit.indexOf(':');
+            if (colon <= 0) {
+                // Unkeyed line: keep it, but strip any exact duplicates of itself.
+                if (!out.contains(credit)) {
+                    out.add(credit);
+                }
+                continue;
+            }
+            String field = credit.substring(0, colon).trim().toLowerCase(java.util.Locale.ROOT);
+            // Sources differ on singular/plural for the same field ("Artist" vs "artists").
+            if (field.endsWith("s")) {
+                field = field.substring(0, field.length() - 1);
+            }
+            Integer at = bestByField.get(field);
+            if (at == null) {
+                bestByField.put(field, out.size());
+                out.add(credit);
+            } else {
+                String kept = out.get(at);
+                if (credit.substring(colon + 1).trim().length()
+                        > kept.substring(kept.indexOf(':') + 1).trim().length()) {
+                    out.set(at, credit);
+                }
+            }
+        }
+        return out;
     }
 
     public static List<LyricsLine> mergeRomanization(List<LyricsLine> original,

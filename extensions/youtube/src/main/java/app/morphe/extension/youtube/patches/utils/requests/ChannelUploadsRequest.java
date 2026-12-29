@@ -26,6 +26,7 @@ import java.util.function.Consumer;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.requests.Requester;
+import app.morphe.extension.shared.utils.JsonUtils;
 import app.morphe.extension.youtube.patches.utils.requests.ChannelSearchRequest.ChannelSearchResult;
 
 /**
@@ -83,6 +84,12 @@ public final class ChannelUploadsRequest {
      */
     private static final int MAX_PAGES = 200;
 
+    /**
+     * Shortest time between two calls back with the uploads listed so far, as each one
+     * shows the results again on the main thread. The uploads of the last call back are always sent.
+     */
+    private static final long PROGRESS_CALLBACK_INTERVAL_MILLISECONDS = 750;
+
     private static final Map<String, Uploads> cache = Collections.synchronizedMap(
             Utils.createSizeRestrictedMap(10));
 
@@ -90,7 +97,8 @@ public final class ChannelUploadsRequest {
     }
 
     /**
-     * Calls back after each page that has more matching uploads, and once more when done.
+     * Calls back with the matching uploads as more are listed, at most every
+     * {@link #PROGRESS_CALLBACK_INTERVAL_MILLISECONDS}, and once more when done.
      */
     public static void fetch(String channelId, String query, BooleanSupplier isCancelled, Callback callback) {
         Locale locale = Requester.getAppLocale();
@@ -132,6 +140,9 @@ public final class ChannelUploadsRequest {
         Map<String, String> englishTitles = new ConcurrentHashMap<>();
         Map<String, Long> roundedViewCounts = new ConcurrentHashMap<>();
         final boolean isEnglish = "en".equals(locale.getLanguage());
+        // Only used on this thread, which lists the uploads in the language of the app.
+        long[] lastProgressTime = {0};
+        boolean[] hasUnsentMatches = {false};
         Future<Boolean> englishFuture = isEnglish ? null
                 : Utils.submitOnBackgroundThread(() -> listUploads(channelId, Locale.US, roundedViewCounts,
                         isCancelled, page -> {
@@ -143,7 +154,6 @@ public final class ChannelUploadsRequest {
         try {
             final boolean isListed = listUploads(channelId, locale, isEnglish ? roundedViewCounts : null,
                     isCancelled, page -> {
-                boolean foundMatches = false;
                 for (ChannelSearchResult upload : page) {
                     if (positions.containsKey(upload.videoId)) continue;
 
@@ -151,10 +161,14 @@ public final class ChannelUploadsRequest {
                     uploads.add(upload);
                     if (matches(upload, queryWords, englishTitles)) {
                         matches.add(upload);
-                        foundMatches = true;
+                        hasUnsentMatches[0] = true;
                     }
                 }
-                if (foundMatches) {
+                // Matches found too soon after the last call back are sent with a later page.
+                final long now = System.currentTimeMillis();
+                if (hasUnsentMatches[0] && now - lastProgressTime[0] >= PROGRESS_CALLBACK_INTERVAL_MILLISECONDS) {
+                    hasUnsentMatches[0] = false;
+                    lastProgressTime[0] = now;
                     callback.onUploads(new Uploads(new ArrayList<>(matches), new HashMap<>(positions),
                             new HashMap<>(roundedViewCounts)), false);
                 }
@@ -220,10 +234,7 @@ public final class ChannelUploadsRequest {
 
             String token = null;
             List<ChannelSearchResult> page = new ArrayList<>(items.length());
-            for (int i = 0, length = items.length(); i < length; i++) {
-                JSONObject item = items.optJSONObject(i);
-                if (item == null) continue;
-
+            for (JSONObject item : JsonUtils.objects(items)) {
                 JSONObject continuation = item.optJSONObject("continuationItemViewModel");
                 if (continuation != null) {
                     token = continuationToken(continuation);
@@ -252,23 +263,15 @@ public final class ChannelUploadsRequest {
 
     @Nullable
     private static JSONArray playlistItems(JSONObject json) {
-        JSONObject contents = json.optJSONObject("contents");
-        JSONObject twoColumn = contents == null ? null
-                : contents.optJSONObject("twoColumnBrowseResultsRenderer");
-        JSONArray tabs = twoColumn == null ? null : twoColumn.optJSONArray("tabs");
-        JSONObject tab = tabs == null ? null : tabs.optJSONObject(0);
-        JSONObject tabRenderer = tab == null ? null : tab.optJSONObject("tabRenderer");
-        JSONObject content = tabRenderer == null ? null : tabRenderer.optJSONObject("content");
-        JSONObject sectionList = content == null ? null : content.optJSONObject("sectionListRenderer");
-        JSONArray sections = sectionList == null ? null : sectionList.optJSONArray("contents");
+        JSONArray tabs = JsonUtils.findArray(json, "contents", "twoColumnBrowseResultsRenderer", "tabs");
+        JSONObject tab = JsonUtils.findObject(tabs, 0);
+        JSONArray sections = JsonUtils.findArray(tab, "tabRenderer", "content", "sectionListRenderer", "contents");
         if (sections == null) {
             return null;
         }
 
-        for (int i = 0, length = sections.length(); i < length; i++) {
-            JSONObject section = sections.optJSONObject(i);
-            JSONObject itemSection = section == null ? null : section.optJSONObject("itemSectionRenderer");
-            JSONArray items = itemSection == null ? null : itemSection.optJSONArray("contents");
+        for (JSONObject section : JsonUtils.objects(sections)) {
+            JSONArray items = JsonUtils.findArray(section, "itemSectionRenderer", "contents");
             if (items != null) {
                 return items;
             }
@@ -283,9 +286,8 @@ public final class ChannelUploadsRequest {
             return null;
         }
 
-        for (int i = 0, length = actions.length(); i < length; i++) {
-            JSONObject action = actions.optJSONObject(i);
-            JSONObject append = action == null ? null : action.optJSONObject("appendContinuationItemsAction");
+        for (JSONObject action : JsonUtils.objects(actions)) {
+            JSONObject append = JsonUtils.findObject(action, "appendContinuationItemsAction");
             if (append != null) {
                 return append.optJSONArray("continuationItems");
             }
@@ -295,10 +297,8 @@ public final class ChannelUploadsRequest {
 
     @Nullable
     private static String continuationToken(JSONObject continuationItemViewModel) {
-        JSONObject continuationCommand = continuationItemViewModel.optJSONObject("continuationCommand");
-        JSONObject command = continuationCommand == null ? null
-                : continuationCommand.optJSONObject("innertubeCommand");
-        JSONObject continuation = command == null ? null : command.optJSONObject("continuationCommand");
+        JSONObject continuation = JsonUtils.findObject(
+                continuationItemViewModel, "continuationCommand", "innertubeCommand", "continuationCommand");
         String token = continuation == null ? "" : continuation.optString("token");
         return token.isEmpty() ? null : token;
     }
@@ -311,15 +311,13 @@ public final class ChannelUploadsRequest {
         }
 
         String videoId = lockup.optString("contentId");
-        JSONObject metadata = lockup.optJSONObject("metadata");
-        JSONObject lockupMetadata = metadata == null ? null : metadata.optJSONObject("lockupMetadataViewModel");
+        JSONObject lockupMetadata = JsonUtils.findObject(lockup, "metadata", "lockupMetadataViewModel");
         String title = lockupMetadata == null ? "" : textContent(lockupMetadata.optJSONObject("title"));
         if (videoId.isEmpty() || title.isEmpty()) {
             return null;
         }
 
-        JSONObject contentImage = lockup.optJSONObject("contentImage");
-        JSONObject thumbnail = contentImage == null ? null : contentImage.optJSONObject("thumbnailViewModel");
+        JSONObject thumbnail = JsonUtils.findObject(lockup, "contentImage", "thumbnailViewModel");
         List<String> details = parseDetails(lockupMetadata);
         if (roundedViewCounts != null && !details.isEmpty() && details.get(0).contains("view")) {
             roundedViewCounts.put(videoId, ChannelSearchRequest.parseViewCount("", details.get(0)));
@@ -330,7 +328,7 @@ public final class ChannelUploadsRequest {
     }
 
     private static String parseThumbnail(@Nullable JSONObject thumbnail) {
-        JSONObject image = thumbnail == null ? null : thumbnail.optJSONObject("image");
+        JSONObject image = JsonUtils.findObject(thumbnail, "image");
         return image == null ? "" : ChannelSearchRequest.widestThumbnail(image.optJSONArray("sources"));
     }
 
@@ -338,18 +336,15 @@ public final class ChannelUploadsRequest {
      * @return The length badge on the thumbnail, such as "17:31".
      */
     private static String parseLength(@Nullable JSONObject thumbnail) {
-        JSONArray overlays = thumbnail == null ? null : thumbnail.optJSONArray("overlays");
+        JSONArray overlays = JsonUtils.findArray(thumbnail, "overlays");
         if (overlays == null) {
             return "";
         }
 
-        for (int i = 0, length = overlays.length(); i < length; i++) {
-            JSONObject overlay = overlays.optJSONObject(i);
-            JSONObject bottomOverlay = overlay == null ? null
-                    : overlay.optJSONObject("thumbnailBottomOverlayViewModel");
-            JSONArray badges = bottomOverlay == null ? null : bottomOverlay.optJSONArray("badges");
-            JSONObject badge = badges == null ? null : badges.optJSONObject(0);
-            JSONObject badgeViewModel = badge == null ? null : badge.optJSONObject("thumbnailBadgeViewModel");
+        for (JSONObject overlay : JsonUtils.objects(overlays)) {
+            JSONArray badges = JsonUtils.findArray(overlay, "thumbnailBottomOverlayViewModel", "badges");
+            JSONObject badge = JsonUtils.findObject(badges, 0);
+            JSONObject badgeViewModel = JsonUtils.findObject(badge, "thumbnailBadgeViewModel");
             if (badgeViewModel != null) {
                 return badgeViewModel.optString("text");
             }
@@ -363,20 +358,17 @@ public final class ChannelUploadsRequest {
      */
     private static List<String> parseDetails(JSONObject lockupMetadata) {
         List<String> details = new ArrayList<>();
-        JSONObject metadata = lockupMetadata.optJSONObject("metadata");
-        JSONObject contentMetadata = metadata == null ? null : metadata.optJSONObject("contentMetadataViewModel");
-        JSONArray rows = contentMetadata == null ? null : contentMetadata.optJSONArray("metadataRows");
+        JSONArray rows = JsonUtils.findArray(lockupMetadata, "metadata", "contentMetadataViewModel", "metadataRows");
         if (rows == null) {
             return details;
         }
 
         for (int i = 1, length = rows.length(); i < length; i++) {
             JSONObject row = rows.optJSONObject(i);
-            JSONArray parts = row == null ? null : row.optJSONArray("metadataParts");
+            JSONArray parts = JsonUtils.findArray(row, "metadataParts");
             if (parts == null) continue;
 
-            for (int j = 0, partsLength = parts.length(); j < partsLength; j++) {
-                JSONObject part = parts.optJSONObject(j);
+            for (JSONObject part : JsonUtils.objects(parts)) {
                 String text = part == null ? "" : textContent(part.optJSONObject("text"));
                 if (!text.isEmpty()) {
                     details.add(text);

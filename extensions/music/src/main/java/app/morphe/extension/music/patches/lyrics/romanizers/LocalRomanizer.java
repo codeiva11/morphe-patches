@@ -36,6 +36,8 @@ public final class LocalRomanizer {
     private static final String PINYIN = "UniDict, pinyin-pro";
     private static final String RULE = "Built-in Romanization";
     private static final String JAPANESE = "SudachiDict";
+    private static final String THAI_DICT = "PyThaiNLP words_th + RTGS";
+    private static final String THAI_RULE = "Built-in Thai RTGS";
     /** No syllables at all, and a word said with none of them. */
     private static final int[][] NO_TOKENS = new int[0][];
     private static final int[] NO_SYLLABLES = {0, 0};
@@ -50,7 +52,13 @@ public final class LocalRomanizer {
     /** Null when nothing here applies, which tells the caller to leave the lyrics alone. */
     @Nullable
     public static Result romanize(List<String> lines) {
-        return romanize(lines, false);
+        return romanizeTrack(lines, false, null);
+    }
+
+    /** The same reading, with background lines classified on their own in a mixed-language song. */
+    @Nullable
+    public static Result romanize(List<String> lines, @Nullable boolean[] background) {
+        return romanizeTrack(lines, false, background);
     }
 
     /**
@@ -60,7 +68,7 @@ public final class LocalRomanizer {
      */
     @Nullable
     public static Result romanizeRime(List<String> lines) {
-        return romanize(lines, true);
+        return romanizeTrack(lines, true, null);
     }
 
     /**
@@ -121,7 +129,7 @@ public final class LocalRomanizer {
             }
         }
         if (script == null || script == Script.OTHER) return null;
-        final String reading = readAs(syllable, script, RimeDictionaryStore.isActive(), line).text().trim();
+        String reading = readAs(syllable, script, RimeDictionaryStore.isActive(), line).text().trim();
         if (!reading.isEmpty() && !reading.equals(syllable) && !ScriptDetector.contains(reading, Character.UnicodeScript.HAN)) {
             return reading;
         }
@@ -138,21 +146,26 @@ public final class LocalRomanizer {
     }
 
     @Nullable
-    private static Result romanize(List<String> lines, boolean rime) {
+    private static Result romanizeTrack(List<String> lines, boolean rime,
+                                        @Nullable boolean[] background) {
         if (lines == null || lines.isEmpty()) return null;
-        final Script songScript = ScriptDetector.detect(lines);
+        Script songScript = ScriptDetector.detect(lines);
         if (songScript == Script.OTHER) return null;
 
         boolean changed = false;
         String dictionary = null;
         List<String> result = new ArrayList<>(lines.size());
 
-        for (String line : lines) {
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
             Script lineScript = ScriptDetector.detect(line);
-            if (!rime && songScript == Script.JAPANESE && lineScript == Script.HAN) {
+            final boolean backgroundLine = background != null
+                    && i < background.length && background[i];
+            if (!rime && !backgroundLine
+                    && songScript == Script.JAPANESE && lineScript == Script.HAN) {
                 lineScript = Script.JAPANESE;
             }
-            final Read read = readAs(line, lineScript, rime);
+            Read read = readAs(line, lineScript, rime);
             if (read.dictionary() != null) dictionary = read.dictionary();
             if (!read.text().equals(line)) changed = true;
             result.add(read.text());
@@ -176,17 +189,20 @@ public final class LocalRomanizer {
         for (LyricsLine l : lines) {
             rawTexts.add(l.text() != null ? l.text() : "");
         }
-        final Script songScript = ScriptDetector.detect(rawTexts);
+        Script songScript = ScriptDetector.detect(rawTexts);
         final boolean rime = RimeDictionaryStore.isActive();
 
         List<LyricsLine> result = new ArrayList<>(lines.size());
         boolean aligned = false;
 
         for (int i = 0; i < lines.size(); i++) {
-            final LyricsLine line = lines.get(i);
-            // Kana marks a line Japanese; a pure-kanji line inside a Japanese song is Japanese too.
+            LyricsLine line = lines.get(i);
+            // Kana marks a line Japanese; a pure-kanji sung line inside a Japanese song is Japanese too.
+            // Background lines in another language keep their own script; a Chinese BG vocal in a
+            // Japanese song must not inherit Japanese readings merely because the song is Japanese.
             Script script = ScriptDetector.detect(line.text());
-            if (!rime && songScript == Script.JAPANESE && script == Script.HAN) {
+            if (!rime && !line.isBG()
+                    && songScript == Script.JAPANESE && script == Script.HAN) {
                 script = Script.JAPANESE;
             }
             List<Word> read = null;
@@ -217,8 +233,7 @@ public final class LocalRomanizer {
                 continue;
             }
             attachPunctuation(read);
-            result.add(new LyricsLine(line.startTimeMs(), line.endTimeMs(), line.text(), read,
-                    line.agentId(), line.isDuet(), line.isBG(), line.songPart()));
+            result.add(line.withWords(read));
             aligned = true;
         }
 
@@ -257,7 +272,7 @@ public final class LocalRomanizer {
             if (fallback != null && !fallback.trim().isEmpty()) {
                 if (updated == null) updated = new ArrayList<>(words);
                 String outRom = w.endsWithSpace() ? (fallback.trim() + " ") : fallback.trim();
-                updated.set(i, new Word(w.startMs(), w.endMs(), w.text(), outRom, w.endsWithSpace(), w.ruby()));
+                updated.set(i, w.withRomaji(outRom));
             }
         }
         return updated != null ? updated : words;
@@ -272,7 +287,7 @@ public final class LocalRomanizer {
     private static List<Word> exactReadings(List<Word> words, @Nullable Script script,
                                             boolean rime, @Nullable String line) {
         if (words.isEmpty() || script == null) return null;
-        final List<Word> read = new ArrayList<>(words.size());
+        List<Word> read = new ArrayList<>(words.size());
         boolean any = false;
         int lineCursor = 0;
 
@@ -296,9 +311,7 @@ public final class LocalRomanizer {
                     read.add(word);
                     continue;
                 }
-                read.add(new Word(word.startMs(), word.endMs(), word.text(),
-                        word.endsWithSpace() ? reading + " " : reading,
-                        word.endsWithSpace(), word.ruby()));
+                read.add(word.withRomaji(word.endsWithSpace() ? reading + " " : reading));
                 any = true;
                 continue;
             }
@@ -314,8 +327,7 @@ public final class LocalRomanizer {
                 read.add(word);
                 continue;
             }
-            read.add(new Word(word.startMs(), word.endMs(), word.text(), reading,
-                    word.endsWithSpace(), word.ruby()));
+            read.add(word.withRomaji(reading));
             any = true;
         }
 
@@ -329,35 +341,34 @@ public final class LocalRomanizer {
      */
     @Nullable
     private static List<Word> splitReading(LyricsLine line, @Nullable String wholeLine) {
-        final List<Word> words = line.words();
+        List<Word> words = line.words();
         if (wholeLine == null || words.isEmpty()) return null;
-        final String original = line.text();
-        final String reading = wholeLine.trim();
+        String original = line.text();
+        String reading = wholeLine.trim();
         if (reading.isEmpty() || original == null || reading.equalsIgnoreCase(original.trim())) {
             return null;
         }
 
         // A packed CJK reading is split into syllables when that makes it fit the words.
-        final String effective = readingForWords(words, wholeLine);
-        final int[][] tokens = readingTokens(effective);
-        final int[][] spread = spreadReading(words, effective);
+        String effective = readingForWords(words, wholeLine);
+        int[][] tokens = readingTokens(effective);
+        int[][] spread = spreadReading(words, effective);
         if (tokens.length == 0 || spread == null) return null;
 
-        final List<Word> read = new ArrayList<>(words.size());
+        List<Word> read = new ArrayList<>(words.size());
         for (int i = 0; i < words.size(); i++) {
-            final Word word = words.get(i);
-            final int[] range = spread[i];
+            Word word = words.get(i);
+            int[] range = spread[i];
             if (range[1] <= range[0]) {
                 read.add(word);
                 continue;
             }
-            final StringBuilder syllables = new StringBuilder();
+            StringBuilder syllables = new StringBuilder();
             for (int at = range[0]; at < range[1]; at++) {
                 if (Utils.isNotEmpty(syllables)) syllables.append(' ');
                 syllables.append(effective, tokens[at][0], tokens[at][1]);
             }
-            read.add(new Word(word.startMs(), word.endMs(), word.text(), syllables.toString(),
-                    word.endsWithSpace(), word.ruby()));
+            read.add(word.withRomaji(syllables.toString()));
         }
         return read;
     }
@@ -370,7 +381,7 @@ public final class LocalRomanizer {
         if (reading == null) {
             return NO_TOKENS;
         }
-        final List<int[]> tokens = new ArrayList<>();
+        List<int[]> tokens = new ArrayList<>();
         int at = 0;
         while (at < reading.length()) {
             while (at < reading.length() && Character.isWhitespace(reading.charAt(at))) at++;
@@ -427,7 +438,7 @@ public final class LocalRomanizer {
             at++;
         }
         if (at >= finalEnd) return false;
-        final StringBuilder finalPart = new StringBuilder(finalEnd - at);
+        StringBuilder finalPart = new StringBuilder(finalEnd - at);
         for (int i = at; i < finalEnd; i++) {
             finalPart.append(basePinyinChar(token.charAt(i)));
         }
@@ -437,7 +448,7 @@ public final class LocalRomanizer {
     static List<String> splitPinyin(String token) {
         if (token == null || token.isEmpty()) return Collections.emptyList();
         final int length = token.length();
-        final List<List<String>> dp = new ArrayList<>(length + 1);
+        List<List<String>> dp = new ArrayList<>(length + 1);
         for (int i = 0; i <= length; i++) dp.add(null);
         dp.set(length, new ArrayList<>());
         for (int i = length - 1; i >= 0; i--) {
@@ -445,10 +456,10 @@ public final class LocalRomanizer {
             final int maxEnd = Math.min(length, i + MAX_PINYIN_SYLLABLE);
             for (int end = maxEnd; end > i; end--) {
                 if (!isValidPinyinSyllable(token, i, end)) continue;
-                final List<String> rest = dp.get(end);
+                List<String> rest = dp.get(end);
                 if (rest == null) continue;
                 if (best == null || rest.size() + 1 < best.size()) {
-                    final List<String> candidate = new ArrayList<>(rest.size() + 1);
+                    List<String> candidate = new ArrayList<>(rest.size() + 1);
                     candidate.add(token.substring(i, end));
                     candidate.addAll(rest);
                     best = candidate;
@@ -456,14 +467,14 @@ public final class LocalRomanizer {
             }
             dp.set(i, best);
         }
-        final List<String> split = dp.get(0);
+        List<String> split = dp.get(0);
         return split != null ? split : Collections.emptyList();
     }
 
     @Nullable
     public static String expandPinyinReading(@Nullable String reading) {
         if (reading == null || reading.isEmpty()) return reading;
-        final StringBuilder out = new StringBuilder(reading.length() + 8);
+        StringBuilder out = new StringBuilder(reading.length() + 8);
         int at = 0;
         while (at < reading.length()) {
             final int spaceStart = at;
@@ -472,8 +483,8 @@ public final class LocalRomanizer {
             if (at >= reading.length()) break;
             final int tokenStart = at;
             while (at < reading.length() && !Character.isWhitespace(reading.charAt(at))) at++;
-            final String token = reading.substring(tokenStart, at);
-            final List<String> syllables = splitPinyin(token);
+            String token = reading.substring(tokenStart, at);
+            List<String> syllables = splitPinyin(token);
             if (syllables.size() > 1) {
                 for (int i = 0; i < syllables.size(); i++) {
                     if (i > 0) out.append(' ');
@@ -488,7 +499,7 @@ public final class LocalRomanizer {
 
     public static boolean hasCjkWord(List<Word> words) {
         for (Word word : words) {
-            final String text = word.text();
+            String text = word.text();
             if (ScriptDetector.containsCjk(text)) return true;
         }
         return false;
@@ -502,25 +513,37 @@ public final class LocalRomanizer {
         return false;
     }
 
+    private static boolean hasKanaOrHangul(List<Word> words) {
+        for (Word word : words) {
+            String text = word.text();
+            if (ScriptDetector.containsKana(text)
+                    || ScriptDetector.contains(text, Character.UnicodeScript.HANGUL)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** A packed CJK reading is split apart when that makes it fit the words exactly. */
     public static String readingForWords(List<Word> words, @Nullable String reading) {
         if (reading == null || reading.trim().isEmpty() || words.isEmpty()) {
             return reading;
         }
-        final int[][] tokens = readingTokens(reading);
+        int[][] tokens = readingTokens(reading);
         if (tokens.length == 0) return reading;
         int syllables = 0;
         int carried = 0;
         for (Word word : words) {
-            final String text = word.text() != null ? word.text() : "";
+            String text = word.text() != null ? word.text() : "";
             final int count = units(text);
             if (count > 0) carried++;
             syllables += count;
         }
         if (tokens.length == syllables || tokens.length == carried) return reading;
-        if (!hasCjkWord(words)) return reading;
-        final String expanded = expandPinyinReading(reading);
-        final int[][] expandedTokens = readingTokens(expanded);
+        // Mandarin pinyin expansion applies only to Han-only lines, never Japanese or Korean.
+        if (!hasCjkWord(words) || hasKanaOrHangul(words)) return reading;
+        String expanded = expandPinyinReading(reading);
+        int[][] expandedTokens = readingTokens(expanded);
         if (expandedTokens.length == syllables || expandedTokens.length == carried) {
             return expanded;
         }
@@ -529,10 +552,10 @@ public final class LocalRomanizer {
 
     @Nullable
     public static int[][] spreadReading(List<Word> words, @Nullable String reading) {
-        final int[][] tokens = readingTokens(reading);
+        int[][] tokens = readingTokens(reading);
         if (tokens.length == 0 || words.isEmpty()) return null;
 
-        final int[] spoken = new int[words.size()];
+        int[] spoken = new int[words.size()];
         int syllables = 0;
         int carried = 0;
         for (int i = 0; i < words.size(); i++) {
@@ -544,7 +567,7 @@ public final class LocalRomanizer {
         final int length = tokens.length;
         if (length != syllables && length != carried) return null;
 
-        final int[][] spread = new int[words.size()][];
+        int[][] spread = new int[words.size()][];
         int token = 0;
         int placed = 0;
         for (int i = 0; i < words.size(); i++) {
@@ -579,8 +602,8 @@ public final class LocalRomanizer {
             return out;
         }
         if (splitCjk && tokens.length < out.length) {
-            final String expanded = expandPinyinReading(reading);
-            final int[][] expandedTokens = readingTokens(expanded);
+            String expanded = expandPinyinReading(reading);
+            int[][] expandedTokens = readingTokens(expanded);
             // With spare slots, split only when the guides place each syllable; otherwise the boundary is a guess.
             final boolean exactFit = expandedTokens.length == out.length;
             final boolean guidedSpread = expandedTokens.length > tokens.length
@@ -593,14 +616,14 @@ public final class LocalRomanizer {
         final int T = tokens.length;
         final int M = out.length;
 
-        final String[] normTokens = new String[T];
+        String[] normTokens = new String[T];
         for (int t = 0; t < T; t++) {
             normTokens[t] = normalizeMatchToken(reading, tokens[t][0], tokens[t][1]);
         }
-        final String[] normGuides = new String[M];
-        final boolean[] emptyGuides = new boolean[M];
+        String[] normGuides = new String[M];
+        boolean[] emptyGuides = new boolean[M];
         for (int i = 0; i < M; i++) {
-            final String guide = guides != null && i < guides.size() ? guides.get(i) : null;
+            String guide = guides != null && i < guides.size() ? guides.get(i) : null;
             if (guide == null || guide.trim().isEmpty()) {
                 emptyGuides[i] = true;
                 normGuides[i] = "";
@@ -609,8 +632,8 @@ public final class LocalRomanizer {
                 normGuides[i] = normalizeMatchToken(guide, 0, guide.length());
             }
         }
-        final StringBuilder matchBuf = new StringBuilder(32);
-        final int[][] levScratch = new int[2][64];
+        StringBuilder matchBuf = new StringBuilder(32);
+        int[][] levScratch = new int[2][64];
 
         // An empty slot costs more than doubling up tokens, so a short reading spreads before it
         // piles up: "bān-sū jû-ì" over four syllables keeps both words rather than joining them.
@@ -624,7 +647,7 @@ public final class LocalRomanizer {
         dp[0][0] = 0.0;
         for (int i = 1; i <= M; i++) {
             final boolean emptyGuide = emptyGuides[i - 1];
-            final String normGuide = normGuides[i - 1];
+            String normGuide = normGuides[i - 1];
             final double emptyCost = emptyGuide ? 0.0 : tokenMatchCostNormalized("", normGuide, levScratch);
             for (int t = 0; t <= T; t++) {
                 if (dp[i - 1][t] < Double.MAX_VALUE * 0.5) {
@@ -799,15 +822,14 @@ public final class LocalRomanizer {
     private static void attachPunctuation(List<Word> read) {
         for (int i = 0; i < read.size(); i++) {
             if (read.get(i).romaji() != null) continue;
-            final String text = read.get(i).text().trim();
+            String text = read.get(i).text().trim();
             if (text.isEmpty() || speaks(text)) continue;
             for (int at = i - 1; at >= 0; at--) {
-                final Word previous = read.get(at);
+                Word previous = read.get(at);
                 // One that already gave its marks away has nothing left to carry more.
                 if (previous.romaji() == null || previous.romaji().isEmpty()) continue;
                 if (!previous.romaji().endsWith(text)) {
-                    read.set(at, new Word(previous.startMs(), previous.endMs(), previous.text(),
-                            previous.romaji() + text, previous.endsWithSpace(), previous.ruby()));
+                    read.set(at, previous.withRomaji(previous.romaji() + text));
                 }
                 read.set(i, new Word(read.get(i).startMs(), read.get(i).endMs(),
                         read.get(i).text(), "", read.get(i).endsWithSpace(), read.get(i).ruby()));
@@ -838,10 +860,13 @@ public final class LocalRomanizer {
                             "UniDict, " + RimeDictionaryStore.dictionaryName())
                             : new Read(text, null);
                 }
-                yield PinyinDictionaryStore.isReady()
-                        ? new Read(PinyinRomanizer.romanize(text),
-                                JiebaSegmentStore.isReady() ? PINYIN + ", jieba" : PINYIN)
-                        : new Read(text, null);
+                if (!PinyinDictionaryStore.isReady()) yield new Read(text, null);
+                // Read polyphones from the covering compound, whose reading can differ from the
+                // reading of the character on its own.
+                String contextual = line == null
+                        ? null : contextualPinyinSyllableReading(text, line);
+                yield new Read(contextual != null ? contextual : PinyinRomanizer.romanize(text),
+                        WordListStore.JIEBA.isReady() ? PINYIN + ", jieba" : PINYIN);
             }
             case JAPANESE -> {
                 if (RubyGenerator.useKuromojiEngine()) {
@@ -886,6 +911,14 @@ public final class LocalRomanizer {
             case ARABIC -> new Read(transliterate(text, "arabic"), RULE);
             case ETHIOPIC -> new Read(transliterate(text, "amharic"), RULE);
             case SYRIAC -> new Read(transliterate(text, "syriac"), RULE);
+            case INDIC -> new Read(transliterate(text, indicScript(text)), RULE);
+            case THAI -> {
+                // Local dictionary segmentation + RTGS, emitted per syllable so one short
+                // reading lands on each syllable display slot (no horizontal overlap).
+                String reading = ThaiRomanizer.romanize(text);
+                yield new Read(reading.isEmpty() ? text : reading,
+                        WordListStore.THAI_WORDS.isReady() ? THAI_DICT : THAI_RULE);
+            }
             default -> new Read(text, null);
         };
     }
@@ -895,8 +928,33 @@ public final class LocalRomanizer {
      * it needs are still being fetched.
      */
     private static String transliterate(String text, String script) {
+        // Prefer the full contextual + `::`-chained CLDR engine; fall back to literal + passthrough.
+        String rich = CldrTransforms.transliterate(script, text);
+        if (rich != null) return rich;
         AlphabetRomanizer reader = CldrTransforms.reader(script);
         return reader != null ? reader.romanize(text) : text;
+    }
+
+    /** The CLDR script key for the Indic script a line is written in. */
+    private static String indicScript(String text) {
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            String key = switch (Character.UnicodeScript.of(cp)) {
+                case DEVANAGARI -> "devanagari";
+                case BENGALI -> "bengali";
+                case GUJARATI -> "gujarati";
+                case GURMUKHI -> "gurmukhi";
+                case KANNADA -> "kannada";
+                case MALAYALAM -> "malayalam";
+                case ORIYA -> "oriya";
+                case TAMIL -> "tamil";
+                case TELUGU -> "telugu";
+                default -> null;
+            };
+            if (key != null) return key;
+            i += Character.charCount(cp);
+        }
+        return "devanagari";
     }
 
     /**
@@ -904,8 +962,8 @@ public final class LocalRomanizer {
      * language, and the general table reads whatever remains.
      */
     private static String cyrillicScript() {
-        final String language = Settings.LYRICS_ROMANIZE_LANGUAGE.get();
-        final String subtag = language.toLowerCase(Locale.ROOT).split("-", 2)[0];
+        String language = Settings.LYRICS_ROMANIZE_LANGUAGE.get();
+        String subtag = language.toLowerCase(Locale.ROOT).split("-", 2)[0];
         return switch (subtag) {
             case "ru" -> "russian";
             case "uk" -> "ukrainian";
@@ -1004,37 +1062,85 @@ public final class LocalRomanizer {
         if (pos < 0) {
             return null;
         }
-        try (WordReadingTable table = JapaneseDictionaryStore.table()) {
-            if (table == null) {
-                return null;
+        WordReadingTable table = JapaneseDictionaryStore.table();
+        if (table == null) {
+            return null;
+        }
+        int sylEnd = pos + cleanSyl.length();
+        int minStart = Math.max(0, pos - WordReadingTable.MAX_WORD_LENGTH + 1);
+        for (int start = minStart; start <= pos; start++) {
+            if (!ScriptDetector.isHan(line.charAt(start)) && !ScriptDetector.isKana(line.charAt(start))) {
+                continue;
             }
-            int sylEnd = pos + cleanSyl.length();
-            int minStart = Math.max(0, pos - WordReadingTable.MAX_WORD_LENGTH + 1);
-            for (int start = minStart; start <= pos; start++) {
-                if (!ScriptDetector.isHan(line.charAt(start)) && !ScriptDetector.isKana(line.charAt(start))) {
+            int maxEnd = Math.min(line.length(), start + WordReadingTable.MAX_WORD_LENGTH);
+            for (int end = maxEnd; end >= sylEnd; end--) {
+                if (end - start <= cleanSyl.length()) {
                     continue;
                 }
-                int maxEnd = Math.min(line.length(), start + WordReadingTable.MAX_WORD_LENGTH);
-                for (int end = maxEnd; end >= sylEnd; end--) {
-                    if (end - start <= cleanSyl.length()) {
-                        continue;
+                String compound = line.substring(start, end);
+                String reading = table.reading(compound);
+                if (reading != null && !reading.isEmpty()) {
+                    String[] hira = KuromojiRomanizer.splitTokenReadingToHiragana(
+                            compound, KanaRomanizer.toHiragana(reading));
+                    String[] rom = KuromojiRomanizer.convertCharHiraganaToRomaji(hira);
+                    StringBuilder sb = new StringBuilder();
+                    for (int k = pos - start; k < sylEnd - start && k < rom.length; k++) {
+                        if (rom[k] != null) sb.append(rom[k]);
                     }
-                    String compound = line.substring(start, end);
-                    String reading = table.reading(compound);
-                    if (reading != null && !reading.isEmpty()) {
-                        String[] hira = KuromojiRomanizer.splitTokenReadingToHiragana(
-                                compound, KanaRomanizer.toHiragana(reading));
-                        String[] rom = KuromojiRomanizer.convertCharHiraganaToRomaji(hira);
-                        StringBuilder sb = new StringBuilder();
-                        for (int k = pos - start; k < sylEnd - start && k < rom.length; k++) {
-                            if (rom[k] != null) sb.append(rom[k]);
-                        }
-                        String sliced = sb.toString().trim();
-                        if (!sliced.isEmpty()) {
-                            return sliced;
-                        }
+                    String sliced = sb.toString().trim();
+                    if (!sliced.isEmpty()) {
+                        return sliced;
                     }
                 }
+            }
+        }
+        return null;
+    }
+
+    /**
+     /**
+      * Reads a polyphone from the word table's reading of the compound in {@code line}, sliced
+      * down to {@code word} (Chinese counterpart of {@link #contextualSudachiSyllableReading}).
+      */
+    @Nullable
+    static String contextualPinyinSyllableReading(String word, String line) {
+        WordReadingTable table = PinyinDictionaryStore.word();
+        return contextualPinyinSyllableReading(word, line, table);
+    }
+
+    /** Same lookup with an injected table, kept for tests without a downloaded dictionary. */
+    @Nullable
+    static String contextualPinyinSyllableReading(String word, String line,
+                                                  @Nullable WordReadingTable table) {
+        if (word == null || line == null || table == null || RimeDictionaryStore.isActive()) {
+            return null;
+        }
+        String clean = word.trim();
+        if (clean.isEmpty() || !ScriptDetector.contains(clean, Character.UnicodeScript.HAN)) {
+            return null;
+        }
+        final int pos = line.indexOf(clean);
+        if (pos < 0) return null;
+        final int wordEnd = pos + clean.length();
+        final int minStart = Math.max(0, pos - WordReadingTable.MAX_WORD_LENGTH + 1);
+        for (int start = minStart; start <= pos; start++) {
+            if (!ScriptDetector.isHan(line.charAt(start))) continue;
+            final int maxEnd = Math.min(line.length(), start + WordReadingTable.MAX_WORD_LENGTH);
+            for (int end = maxEnd; end >= wordEnd; end--) {
+                // A compound no longer than the word itself gives it no extra context.
+                if (end - start <= clean.length()) continue;
+                String compound = line.substring(start, end);
+                String reading = table.reading(compound);
+                if (reading == null) continue;
+                String[] syllables = reading.trim().split("\\s+");
+                // One syllable per character is the only safe alignment; erhua is left to the word table.
+                if (syllables.length != end - start) continue;
+                StringBuilder slice = new StringBuilder();
+                for (int k = pos - start; k < wordEnd - start && k < syllables.length; k++) {
+                    if (slice.length() > 0) slice.append(' ');
+                    slice.append(syllables[k]);
+                }
+                if (slice.length() > 0) return slice.toString();
             }
         }
         return null;

@@ -18,15 +18,17 @@ package app.morphe.extension.shared.spoof;
 import static app.morphe.extension.shared.patches.AppCheckPatch.IS_YOUTUBE_MUSIC;
 
 import android.net.Uri;
+import android.os.SystemClock;
 
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.google.protobuf.MessageLite;
 
+import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -37,11 +39,13 @@ import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.innertube.SavedVideo.OfflineStateAction;
 import app.morphe.extension.shared.innertube.SavedVideo.SavedPlayerResponse;
 import app.morphe.extension.shared.patches.DownloadMode;
+import app.morphe.extension.shared.patches.MediaHttpHeader;
 import app.morphe.extension.shared.patches.MediaHttpRequest;
 import app.morphe.extension.shared.settings.AppLanguage;
 import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.settings.SharedYouTubeSettings;
 import app.morphe.extension.shared.spoof.requests.StreamingDataRequest;
+import app.morphe.extension.shared.utils.StreamUtils;
 
 @SuppressWarnings("unused")
 public class SpoofVideoStreamsPatch {
@@ -73,10 +77,21 @@ public class SpoofVideoStreamsPatch {
         }
     }
 
+    public static final class WebsiteClientAvailability implements Setting.Availability {
+        @Override
+        public boolean isAvailable() {
+            return SharedYouTubeSettings.SPOOF_VIDEO_STREAMS.get() && preferredClient.isWebClient();
+        }
+
+        @Override
+        public List<Setting<?>> getParentSettings() {
+            return List.of(SharedYouTubeSettings.SPOOF_VIDEO_STREAMS);
+        }
+    }
+
     private static final boolean SPOOF_VIDEO_STREAMS = isPatchIncluded()
             && SharedYouTubeSettings.SPOOF_VIDEO_STREAMS.get();
 
-    @NonNull
     private static volatile Locale localeOverride = AppLanguage.DEFAULT.getLocale();
 
     private static volatile ClientType preferredClient = ClientType.VISIONOS_1_02;
@@ -148,6 +163,88 @@ public class SpoofVideoStreamsPatch {
          * If the response failed as a SABR error, and the next request built on the thread is sent without UMP.
          */
         boolean retryWithoutUmp;
+
+        /**
+         * The plain stream request whose transfer is logged when its response ends, or null if none is.
+         */
+        @Nullable
+        String transfer;
+        long transferStartTime;
+        long transferFirstReadTime;
+        long transferBytes;
+        /**
+         * Bytes of the requested range, or -1 if it has no end.
+         */
+        long transferRangeBytes;
+        /**
+         * Bytes per second of media of the stream, or 0 if it is not known.
+         */
+        double streamBytesPerSecond;
+
+        /**
+         * Starts logging the transfer of a plain stream request, to show why playback buffers.
+         */
+        void startTransfer(Uri uri) {
+            transfer = "client: " + uri.getQueryParameter("c") + ", itag: " + uri.getQueryParameter("itag")
+                    + ", range: " + uri.getQueryParameter("range");
+            transferStartTime = SystemClock.elapsedRealtime();
+            transferFirstReadTime = 0;
+            transferBytes = 0;
+            transferRangeBytes = -1;
+            streamBytesPerSecond = 0;
+            try {
+                String range = uri.getQueryParameter("range");
+                final int separatorIndex = range == null ? -1 : range.indexOf('-');
+                if (separatorIndex > 0 && separatorIndex < range.length() - 1) {
+                    transferRangeBytes = Long.parseLong(range.substring(separatorIndex + 1))
+                            - Long.parseLong(range.substring(0, separatorIndex)) + 1;
+                }
+                String contentLength = uri.getQueryParameter("clen");
+                String duration = uri.getQueryParameter("dur");
+                if (contentLength != null && duration != null) {
+                    streamBytesPerSecond = Long.parseLong(contentLength) / Double.parseDouble(duration);
+                }
+            } catch (NumberFormatException ex) {
+                // The url is not logged, as it has the IP address of the device.
+                Logger.printDebug(() -> "Could not read the stream range: " + uri.getQueryParameter("range")
+                        + ", length: " + uri.getQueryParameter("clen") + ", duration: " + uri.getQueryParameter("dur"));
+            }
+        }
+
+        void onTransferRead(int bytes) {
+            if (transferFirstReadTime == 0) {
+                transferFirstReadTime = SystemClock.elapsedRealtime();
+            }
+            transferBytes += bytes;
+        }
+
+        /**
+         * Logs the transfer. The media is received faster than it plays if the speed is above the
+         * playback rate, and the player buffers if it is below.
+         */
+        void endTransfer() {
+            String request = transfer;
+            transfer = null;
+            final long transferMs = Math.max(1, SystemClock.elapsedRealtime() - transferStartTime);
+            StringBuilder builder = new StringBuilder("Plain stream response: ").append(request);
+            if (transferFirstReadTime == 0) {
+                builder.append(", nothing received in ").append(transferMs).append(" ms");
+            } else {
+                builder.append(", first byte after ").append(transferFirstReadTime - transferStartTime)
+                        .append(" ms, ").append(transferBytes / 1024);
+                if (transferRangeBytes >= 0 && transferBytes < transferRangeBytes) {
+                    builder.append(" of ").append(transferRangeBytes / 1024);
+                }
+                builder.append(" kB in ").append(transferMs).append(" ms");
+                if (streamBytesPerSecond > 0) {
+                    final double mediaSeconds = transferBytes / streamBytesPerSecond;
+                    builder.append(String.format(Locale.US, ", %.1f s of media, speed %.1fx",
+                            mediaSeconds, mediaSeconds * 1000 / transferMs));
+                }
+            }
+            String message = builder.toString();
+            Logger.printDebug(() -> message);
+        }
     }
 
     private static final ThreadLocal<StreamResponse> streamResponseOnThread = ThreadLocal.withInitial(StreamResponse::new);
@@ -166,7 +263,6 @@ public class SpoofVideoStreamsPatch {
         return false;  // Modified during patching.
     }
 
-    @NonNull
     public static Locale getLocaleOverride() {
         return localeOverride;
     }
@@ -218,48 +314,6 @@ public class SpoofVideoStreamsPatch {
         return !SPOOF_VIDEO_STREAMS || preferredClient.requireSABR;
     }
 
-    /**
-     * Supplies the length of the video the streams are really of, when it is not the video the
-     * app thinks it is playing.
-     */
-    public interface VideoLengthResolver {
-        /**
-         * @return Length in seconds, or zero to keep the length of the app.
-         */
-        long getVideoLengthSeconds(@NonNull String videoId);
-    }
-
-    @Nullable
-    private static volatile VideoLengthResolver videoLengthResolver;
-
-    public static void setVideoLengthResolver(@Nullable VideoLengthResolver resolver) {
-        videoLengthResolver = resolver;
-    }
-
-    /**
-     * Injection point.
-     * The app takes the length of the track from the response of the video it asked for, which is
-     * not the video the streams are of when another one is served in its place.
-     *
-     * @return Length in seconds, or zero to keep the length of the app.
-     */
-    public static long getVideoLengthSeconds(String videoId) {
-        try {
-            VideoLengthResolver resolver = videoLengthResolver;
-            if (resolver == null || videoId == null) return 0;
-
-            final long lengthSeconds = resolver.getVideoLengthSeconds(videoId);
-            if (lengthSeconds > 0) {
-                Logger.printDebug(() -> "Overriding video length of: " + videoId
-                        + " with: " + lengthSeconds + " seconds");
-            }
-            return lengthSeconds;
-        } catch (Exception ex) {
-            Logger.printException(() -> "getVideoLengthSeconds failure", ex);
-            return 0;
-        }
-    }
-
     private record OfflineCheck(WeakReference<Object> playerProto, boolean offline) {}
 
     /**
@@ -281,7 +335,7 @@ public class SpoofVideoStreamsPatch {
      * @return If the player response is of a video that is saved and can be played,
      *         such as a video the app is saving. Its streams are the streams the app saves.
      */
-    private static boolean isOfflinePlayerResponse(@NonNull String videoId, @Nullable Object playerProto) {
+    private static boolean isOfflinePlayerResponse(String videoId, @Nullable Object playerProto) {
         try {
             if (!(playerProto instanceof MessageLite message)) {
                 return false;
@@ -454,7 +508,7 @@ public class SpoofVideoStreamsPatch {
 
                 String urlId = uri.getQueryParameter("id");
                 // The url of a watch request has no video id.
-                final String id = urlId == null && body != null
+                String id = urlId == null && body != null
                         ? InnerTubeRequestBody.readVideoId(body, isWatchRequest)
                         : urlId;
                 if (id == null) {
@@ -663,15 +717,31 @@ public class SpoofVideoStreamsPatch {
             String urlClient = uri.getQueryParameter("c");
             MediaHttpRequest requestToStart = request;
             byte[] body = request.patch_getBody();
-            if (body != null) {
-                // The other TV clients that use SABR are the same client on another device.
-                if (ClientType.TV_SABR.clientName.equals(urlClient)) {
-                    byte[] clientInfo = SabrRequestBody.buildClientInfo(ClientType.TV_SABR, getLocaleOverride());
-                    requestToStart = request.patch_withBodyAndHeaders(
-                            SabrRequestBody.replaceClientInfo(body, clientInfo), request.patch_getHeaders());
-                } else if (ClientType.MWEB.clientName.equals(urlClient)
-                        || ClientType.WEB.clientName.equals(urlClient)) {
-                    requestToStart = WebsiteStream.onMediaRequest(request, uri, body, callbacks, getLocaleOverride());
+            // Only the bodies of these clients are rewritten, so only they are read.
+            final boolean clientIsReplaced = ClientType.TV_SABR.clientName.equals(urlClient)
+                    || ClientType.MWEB.clientName.equals(urlClient)
+                    || ClientType.WEB.clientName.equals(urlClient);
+            if (body != null && clientIsReplaced) {
+                byte[] message = null;
+                try {
+                    // The app can compress the body, and then sends it with a gzip content encoding header.
+                    // The new body is compressed again, so it still matches the header.
+                    final boolean compressed = StreamUtils.isGzip(body);
+                    message = StreamUtils.decompressIfGzip(body);
+                    // The other TV clients that use SABR are the same client on another device.
+                    if (ClientType.TV_SABR.clientName.equals(urlClient)) {
+                        byte[] clientInfo = SabrRequestBody.buildClientInfo(ClientType.TV_SABR, getLocaleOverride());
+                        byte[] newMessage = SabrRequestBody.replaceClientInfo(message, clientInfo);
+                        requestToStart = request.patch_withBodyAndHeaders(
+                                compressed ? StreamUtils.compressGzip(newMessage) : newMessage,
+                                request.patch_getHeaders());
+                    } else {
+                        requestToStart = WebsiteStream.onMediaRequest(request, uri, message, compressed,
+                                callbacks, getLocaleOverride());
+                    }
+                } catch (IOException ex) {
+                    // The request is started as the app made it.
+                    logUnreadableBody(urlClient, request, body, message, ex);
                 }
             }
 
@@ -682,6 +752,48 @@ public class SpoofVideoStreamsPatch {
         } catch (Exception ex) {
             Logger.printException(() -> "onMediaRequest failure", ex);
             return request;
+        }
+    }
+
+    /**
+     * If a media request body that could not be read was logged as an error.
+     * Later ones are only debug logged, since each request of the video would show a toast.
+     */
+    private static volatile boolean unreadableBodyLogged;
+
+    /**
+     * @param bodyMessage The body, decompressed if it is compressed and could be decompressed,
+     *                    or null if the body could not be decompressed.
+     */
+    private static void logUnreadableBody(@Nullable String urlClient, MediaHttpRequest request,
+                                          byte[] body, @Nullable byte[] bodyMessage, IOException ex) {
+        StringBuilder builder = new StringBuilder("Could not read SABR request body, url client: ")
+                .append(urlClient).append(", headers:");
+        ArrayList<?> headers = request.patch_getHeaders();
+        if (headers != null) {
+            for (Object header : headers) {
+                MediaHttpHeader httpHeader = (MediaHttpHeader) header;
+                String name = httpHeader.patch_getName();
+                builder.append(' ').append(name);
+                // Only these values are logged, since other headers can have account data.
+                if ("content-type".equalsIgnoreCase(name) || "content-encoding".equalsIgnoreCase(name)) {
+                    builder.append('=').append(httpHeader.patch_getValue());
+                }
+            }
+        }
+        if (StreamUtils.isGzip(body)) {
+            builder.append(", gzip bytes: ").append(body.length);
+        }
+        if (bodyMessage != null) {
+            builder.append(", ").append(SabrRequestBody.describeFields(bodyMessage));
+        }
+        String message = builder.toString();
+
+        if (unreadableBodyLogged) {
+            Logger.printDebug(() -> message);
+        } else {
+            unreadableBodyLogged = true;
+            Logger.printException(() -> message, ex);
         }
     }
 
@@ -777,6 +889,10 @@ public class SpoofVideoStreamsPatch {
             priorityDataSourceOpenOnThread.set(false);
             streamRangeLimitedOnThread.set(false);
             StreamResponse response = Objects.requireNonNull(streamResponseOnThread.get());
+            if (response.transfer != null) {
+                // The previous response of the thread ended before its range did, or its range has no end.
+                response.endTransfer();
+            }
             final boolean retryWithoutUmp = response.retryWithoutUmp;
             response.retryWithoutUmp = false;
             response.checkFirstPart = false;
@@ -792,6 +908,9 @@ public class SpoofVideoStreamsPatch {
             }
             Uri uri = Uri.parse(url);
             response.checkFirstPart = "1".equals(uri.getQueryParameter("ump"));
+            if (Logger.isDebugEnabled()) {
+                response.startTransfer(uri);
+            }
             if (!priorityDataSource) {
                 return url;
             }
@@ -842,6 +961,12 @@ public class SpoofVideoStreamsPatch {
      * @return If the response of a shortened range has ended, and the rest of the range must be requested.
      */
     public static boolean isLimitedStreamRangeFinished(long remainingBytes) {
+        if (remainingBytes == 0) {
+            StreamResponse response = Objects.requireNonNull(streamResponseOnThread.get());
+            if (response.transfer != null) {
+                response.endTransfer();
+            }
+        }
         if (remainingBytes != 0 || !Boolean.TRUE.equals(streamRangeLimitedOnThread.get())) {
             return false;
         }
@@ -857,7 +982,7 @@ public class SpoofVideoStreamsPatch {
      */
     public static void onStreamResponseReadStart(ByteBuffer buffer) {
         StreamResponse response = Objects.requireNonNull(streamResponseOnThread.get());
-        if (response.checkFirstPart) {
+        if (response.checkFirstPart || response.transfer != null) {
             response.readStart = buffer.position();
         }
     }
@@ -871,6 +996,9 @@ public class SpoofVideoStreamsPatch {
      */
     public static void onStreamResponseRead(ByteBuffer buffer) {
         StreamResponse response = Objects.requireNonNull(streamResponseOnThread.get());
+        if (response.transfer != null && buffer.position() > response.readStart) {
+            response.onTransferRead(buffer.position() - response.readStart);
+        }
         if (!response.checkFirstPart || buffer.position() <= response.readStart) {
             return;
         }
@@ -907,11 +1035,15 @@ public class SpoofVideoStreamsPatch {
      */
     public static String appendSpoofedClient(String videoFormat) {
         try {
-            if (SPOOF_VIDEO_STREAMS && SharedYouTubeSettings.SPOOF_VIDEO_STREAMS_STATS_FOR_NERDS.get()
-                    && Utils.isNotEmpty(videoFormat)) {
-                // Force LTR layout, to match the same LTR video time/length layout YouTube uses for all languages.
-                return "\u202D" + videoFormat + "\u2009(" // u202D = left to right override
-                        + StreamingDataRequest.getPlayerClientName() + ")";
+            if (SharedYouTubeSettings.SPOOF_VIDEO_STREAMS_STATS_FOR_NERDS.get() && Utils.isNotEmpty(videoFormat)) {
+                String spoofing = SPOOF_VIDEO_STREAMS
+                        ? StreamingDataRequest.getPlayerClientName()
+                        : MicroGStreamSpoofingPatch.getStatsForNerds();
+                if (spoofing != null) {
+                    // Force LTR layout, to match the same LTR video time/length layout YouTube uses for all languages.
+                    return "\u202D" + videoFormat + "\u2009(" // u202D = left to right override
+                            + spoofing + ")";
+                }
             }
         } catch (Exception ex) {
             Logger.printException(() -> "appendSpoofedClient failure", ex);

@@ -14,18 +14,14 @@ package app.morphe.extension.youtube.patches.playback.speed;
 import static app.morphe.extension.shared.StringRef.str;
 
 import android.annotation.SuppressLint;
+import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.ColorFilter;
 import android.graphics.Paint;
-import android.graphics.PixelFormat;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffColorFilter;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.ShapeDrawable;
-import android.graphics.drawable.shapes.RoundRectShape;
 import android.support.v7.widget.RecyclerView;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -36,11 +32,16 @@ import android.widget.FrameLayout;
 import android.widget.GridLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
+import androidx.annotation.Nullable;
+
+import java.lang.ref.WeakReference;
+import java.text.DecimalFormat;
 import java.util.Arrays;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -51,17 +52,27 @@ import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.components.ContextInterface;
 import app.morphe.extension.shared.theme.ThemeUtils;
+import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
 import app.morphe.extension.shared.ui.SheetBottomDialog;
+import app.morphe.extension.shared.ui.SinglePaintDrawable;
+import app.morphe.extension.shared.ui.SliderMoved;
 import app.morphe.extension.shared.ui.ViewAnimations;
 import app.morphe.extension.youtube.patches.VideoInformation;
 import app.morphe.extension.youtube.patches.components.PlaybackSpeedMenuFilter;
+import app.morphe.extension.youtube.patches.utils.FlyoutUtils;
 import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.shared.PipDismissHelper;
-import app.morphe.extension.youtube.videoplayer.LegacyPlayerControlButton;
 
 @SuppressWarnings("unused")
 public class CustomPlaybackSpeedPatch {
+
+    /**
+     * Implemented by the old playback speed menu during patching.
+     */
+    public interface OldPlaybackSpeedMenu {
+        void patch_showOldPlaybackSpeedMenu();
+    }
 
     /**
      * How much +/- speed adjustment buttons change the current speed.
@@ -93,6 +104,11 @@ public class CustomPlaybackSpeedPatch {
             "morphe_ic_music_note"
     );
 
+    private static final int TOUCH_OUTSIDE_ID = ResourceUtils.getIdentifier(
+            ResourceType.ID,
+            "touch_outside"
+    );
+
     /**
      * One musical semitone ratio: 2^(1/12).
      */
@@ -119,6 +135,11 @@ public class CustomPlaybackSpeedPatch {
     private static final String tapAndHoldEduText = str("speedmaster_edu_text");
 
     /**
+     * Key of the player overlay that shows the playback speed while the player is held.
+     */
+    private static final String HOLD_SPEED_OVERLAY_KEY = "player_overlay_player_seek_edu";
+
+    /**
      * Custom playback speeds.
      */
     public static final float[] customPlaybackSpeeds;
@@ -132,6 +153,17 @@ public class CustomPlaybackSpeedPatch {
      * The last time the playback menu was forcefully called.
      */
     private static volatile long lastTimePlaybackMenuInvoked;
+
+    /**
+     * The old playback speed menu that was last initialized.
+     */
+    private static volatile WeakReference<OldPlaybackSpeedMenu> oldPlaybackSpeedMenuRef = new WeakReference<>(null);
+
+    /**
+     * The speed the playback speed item of the player settings menu is updated with,
+     * or NaN if the item is not updated with a speed.
+     */
+    private static float playbackSpeedItemSpeed = Float.NaN;
 
     static {
         final float holdSpeed = Settings.SPEED_TAP_AND_HOLD.get();
@@ -177,6 +209,22 @@ public class CustomPlaybackSpeedPatch {
 
     /**
      * Injection point.
+     * The view of the old playback speed menu was created. The menu is a dialog at the bottom of the screen
+     * that cannot be dragged, unlike the other menus, so it can be dragged downward to dismiss it.
+     */
+    public static View onOldPlaybackSpeedMenuViewCreated(@Nullable Dialog dialog, @Nullable View view) {
+        if (dialog == null || view == null) return view;
+
+        try {
+            return SheetBottomDialog.addDragToDismiss(dialog, view);
+        } catch (Exception ex) {
+            Logger.printException(() -> "onOldPlaybackSpeedMenuViewCreated failure", ex);
+            return view;
+        }
+    }
+
+    /**
+     * Injection point.
      * With audio offload the device hardware decodes the audio, and usually does not support changing the pitch.
      */
     public static boolean disableAudioOffload(boolean original) {
@@ -210,7 +258,7 @@ public class CustomPlaybackSpeedPatch {
             if (!DISABLE_TAP_AND_HOLD_SPEED && TextUtils.equals(tapAndHoldEduText, original)) {
                 String identifier = context.patch_getIdentifier();
                 if (identifier != null && identifier.startsWith("seek_edu_overlay_v2.e")) {
-                    // 2.00x → 2x, 1.50x → 1.5x.
+                    // 2.00x -> 2x, 1.50x -> 1.5x.
                     return VideoInformation.formatSpeedStringX(TAP_AND_HOLD_SPEED)
                             .replace(".00x", "x")
                             .replace("0x", "x") + ' ';
@@ -221,6 +269,39 @@ public class CustomPlaybackSpeedPatch {
         }
 
         return original;
+    }
+
+    /**
+     * Injection point.
+     * <p>
+     * Called for each overlay the player adds to one of its two overlay layers, which skips the overlays
+     * whose key the layer already has. Online videos add the overlay that shows the speed while the player
+     * is held to the layer the app keeps across videos, and saved videos played without a connection add
+     * their own to the other layer. A saved video played after an online video then shows the speed twice,
+     * so the speed overlay is skipped if either layer has it.
+     *
+     * @param layerKeys           Keys of the overlays of the layer the overlay is added to.
+     * @param key                 Key of the overlay.
+     * @param firstLayerOverlays  Overlays of one layer, by key.
+     * @param secondLayerOverlays Overlays of the other layer, by key.
+     * @return If the overlay is not added.
+     */
+    public static boolean containsOverlay(Set<?> layerKeys, Object key,
+                                          Map<?, ?> firstLayerOverlays, Map<?, ?> secondLayerOverlays) {
+        try {
+            if (layerKeys.contains(key)) {
+                return true;
+            }
+
+            if (HOLD_SPEED_OVERLAY_KEY.equals(key)
+                    && (firstLayerOverlays.containsKey(key) || secondLayerOverlays.containsKey(key))) {
+                Logger.printDebug(() -> "Skipping duplicate hold speed overlay");
+                return true;
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "containsOverlay failure", ex);
+        }
+        return false;
     }
 
     private static void showInvalidCustomSpeedToast() {
@@ -276,7 +357,7 @@ public class CustomPlaybackSpeedPatch {
      * Injection point.
      */
     public static void onFlyoutMenuCreate(RecyclerView recyclerView) {
-        recyclerView.getViewTreeObserver().addOnDrawListener(() -> {
+        FlyoutUtils.addListDrawListener(recyclerView, () -> {
             try {
                 if (PlaybackSpeedMenuFilter.isPlaybackRateSelectorMenuVisible) {
                     if (hideLithoMenuAndShowSpeedMenu(recyclerView, 5)) {
@@ -330,9 +411,12 @@ public class CustomPlaybackSpeedPatch {
         lastTimePlaybackMenuInvoked = now;
 
         // Dismiss View [R.id.touch_outside] is the 1st ChildView of the 4th ParentView.
-        // This only shows in phone layout of YouTube 21.11 or lower.
-        View touchInsidedView = parentView4th.getChildAt(0);
-        touchInsidedView.callOnClick();
+        // It is only there when the menu is a bottom sheet. Other layouts, such as the menu that
+        // a resizable window shows in place, have another view there, whose click is not a dismissal.
+        View touchOutsideView = parentView4th.getChildAt(0);
+        if (touchOutsideView.getId() == TOUCH_OUTSIDE_ID) {
+            touchOutsideView.callOnClick();
+        }
 
         // In tablet layout and phone layout of YouTube 21.12 or higher,
         // there no Dismiss View. Just hide two parent views.
@@ -351,9 +435,46 @@ public class CustomPlaybackSpeedPatch {
         return true;
     }
 
+    /**
+     * Injection point. Called each time the old playback speed menu initializes its speeds.
+     */
+    public static void setOldPlaybackSpeedMenu(OldPlaybackSpeedMenu menu) {
+        oldPlaybackSpeedMenuRef = new WeakReference<>(menu);
+    }
+
     public static void showOldPlaybackSpeedMenu() {
-        // Rest of the implementation added by patch.
         Logger.printDebug(() -> "showOldPlaybackSpeedMenu");
+        OldPlaybackSpeedMenu menu = oldPlaybackSpeedMenuRef.get();
+        if (menu != null) {
+            menu.patch_showOldPlaybackSpeedMenu();
+        }
+    }
+
+    /**
+     * Injection point. Called before the playback speed item of the player settings menu is updated.
+     *
+     * @param speed The speed the item looks up in the speeds of the old playback speed menu.
+     */
+    public static void setPlaybackSpeedItemSpeed(float speed) {
+        playbackSpeedItemSpeed = speed;
+    }
+
+    /**
+     * Injection point.
+     *
+     * @param text The text of the playback speed item of the player settings menu:
+     *             the label of the speed, or null if the speeds do not include it.
+     */
+    @Nullable
+    public static String getPlaybackSpeedItemText(@Nullable String text) {
+        final float speed = playbackSpeedItemSpeed;
+        playbackSpeedItemSpeed = Float.NaN;
+        if (text != null || Float.isNaN(speed)) {
+            return text;
+        }
+
+        // Same format as the labels of the speeds.
+        return new DecimalFormat("0.0#").format(speed);
     }
 
     /**
@@ -370,11 +491,7 @@ public class CustomPlaybackSpeedPatch {
     public static void showModernCustomPlaybackSpeedDialog(Context context) {
         try {
             // # Create main layout.
-            SheetBottomDialog.DraggableLinearLayout mainLayout =
-                    SheetBottomDialog.createMainLayout(context, LegacyPlayerControlButton.getDialogBackgroundColor());
-
-            // Capped so the dialog remains fully usable in landscape, where height is limited.
-            ScrollView scrollView = SheetBottomDialog.createCappedScrollView(context);
+            LinearLayout mainLayout = SheetBottomDialog.createMainLayout(context);
 
             LinearLayout contentLayout = new LinearLayout(context);
             contentLayout.setOrientation(LinearLayout.VERTICAL);
@@ -438,7 +555,7 @@ public class CustomPlaybackSpeedPatch {
             contentLayout.addView(speedPresetGrid);
 
             // ## Audio pitch UI: link toggle and pitch controls, hidden entirely when disabled.
-            final Consumer<Float> onPitchChanged;
+            Consumer<Float> onPitchChanged;
             if (Settings.ENABLE_PLAYBACK_AUDIO_PITCH.get()) {
                 // ## Link Button
                 LinearLayout linkLayout = new LinearLayout(context);
@@ -489,8 +606,8 @@ public class CustomPlaybackSpeedPatch {
                 VideoInformation.onPlaybackAudioPitchChange.addObserver(onPitchChanged);
 
                 GridLayout pitchPresetGrid = createPresetGrid(context, 1);
-                // Buttons: /2 (half) | −1st (down one semitone) | 1x (reset)
-                // | +1st (up one semitone) | ×2 (double)
+                // Buttons: /2 (half) | -1st (down one semitone) | 1x (reset)
+                // | +1st (up one semitone) | x2 (double)
                 String[] pitchButtonLabels = {"/2", "−1st", "1x", "+1st", "×2"};
                 for (String pitchLabel : pitchButtonLabels) {
                     pitchPresetGrid.addView(createPresetButton(context, pitchLabel, v -> {
@@ -512,25 +629,21 @@ public class CustomPlaybackSpeedPatch {
                 onPitchChanged = null;
             }
 
-            // Add content layout to main scroll view.
-            scrollView.addView(contentLayout);
-            mainLayout.addView(scrollView);
+            // Scrolls so the dialog remains fully usable in landscape, where height is limited.
+            SheetBottomDialog.addScrollableContent(mainLayout, contentLayout);
 
             // Create dialog.
-            SheetBottomDialog.SlideDialog dialog = SheetBottomDialog.createSlideDialog(
-                    context, mainLayout, LegacyPlayerControlButton.fadeInDuration);
+            SheetBottomDialog.SlideDialog dialog = SheetBottomDialog.createSlideDialog(context, mainLayout);
 
             // Unsubscribe from the speed and pitch events when the dialog is dismissed.
-            dialog.setOnDismissListener(d -> {
+            PipDismissHelper.dismissOnPip(dialog, () -> {
                 VideoInformation.onPlaybackSpeedChange.removeObserver(onSpeedChanged);
                 if (onPitchChanged != null) {
                     VideoInformation.onPlaybackAudioPitchChange.removeObserver(onPitchChanged);
                 }
             });
 
-            PipDismissHelper.dismissOnPip(dialog);
             dialog.show();
-
         } catch (Exception ex) {
             Logger.printException(() -> "showModernCustomPlaybackSpeedDialog failure", ex);
         }
@@ -563,13 +676,7 @@ public class CustomPlaybackSpeedPatch {
     }
 
     private static ShapeDrawable createButtonBackground() {
-        ShapeDrawable background = new ShapeDrawable(new RoundRectShape(
-                Dim.roundedCorners(20), null, null));
-        // The background color adjusted to the current theme for visual contrast:
-        // lightened for dark themes (1.115f), or darkened by 5% for light themes (0.95f).
-        background.getPaint().setColor(Utils.adjustColorBrightness(
-                LegacyPlayerControlButton.getDialogBackgroundColor(), 0.95f, 1.115f));
-        return background;
+        return CustomDialog.createRoundedBackground(20, ThemeUtils.getCancelOrNeutralButtonBackgroundColor());
     }
 
     /**
@@ -592,33 +699,18 @@ public class CustomPlaybackSpeedPatch {
      */
     private static SeekBar createSlider(Context context, float value, UnaryOperator<Float> round,
                                        Consumer<Float> onUserValue) {
-        SeekBar slider = new SeekBar(context);
+        SeekBar slider = SheetBottomDialog.createSlider(context);
         slider.setFocusable(true);
         slider.setFocusableInTouchMode(true);
         slider.setMax(valueToProgress(customPlaybackSpeedsMax));
         slider.setProgress(valueToProgress(value));
-        slider.getProgressDrawable().setColorFilter(
-                new PorterDuffColorFilter(ThemeUtils.getAppForegroundColor(), PorterDuff.Mode.SRC_IN)); // Theme progress bar.
-        slider.getThumb().setColorFilter(
-                new PorterDuffColorFilter(ThemeUtils.getAppForegroundColor(), PorterDuff.Mode.SRC_IN)); // Theme slider thumb.
-        slider.setLayoutParams(new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                if (fromUser) {
-                    // Convert from progress value to speed or pitch.
-                    onUserValue.accept(round.apply(
-                            customPlaybackSpeedsMin + (progress / PROGRESS_BAR_VALUE_SCALE)));
-                }
+        slider.setOnSeekBarChangeListener((SliderMoved) (seekBar, progress, fromUser) -> {
+            if (fromUser) {
+                // Convert from progress value to speed or pitch.
+                onUserValue.accept(round.apply(
+                        customPlaybackSpeedsMin + (progress / PROGRESS_BAR_VALUE_SCALE)));
             }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {}
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {}
         });
 
         return slider;
@@ -776,13 +868,11 @@ public class CustomPlaybackSpeedPatch {
 /**
  * Custom Drawable for rendering outlined plus and minus symbols on buttons.
  */
-class OutlineSymbolDrawable extends Drawable {
+class OutlineSymbolDrawable extends SinglePaintDrawable {
     private final boolean isPlus; // Determines if the symbol is a plus or minus.
-    private final Paint paint;
 
     OutlineSymbolDrawable(boolean isPlus) {
         this.isPlus = isPlus;
-        paint = new Paint(Paint.ANTI_ALIAS_FLAG); // Enable antialiasing for smooth rendering.
         paint.setColor(ThemeUtils.getAppForegroundColor());
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeCap(Paint.Cap.ROUND);
@@ -804,21 +894,5 @@ class OutlineSymbolDrawable extends Drawable {
             // Draw vertical line for plus symbol.
             canvas.drawLine(centerX, centerY - size, centerX, centerY + size, paint);
         }
-    }
-
-    @Override
-    public void setAlpha(int alpha) {
-        paint.setAlpha(alpha);
-    }
-
-    @Override
-    public void setColorFilter(ColorFilter colorFilter) {
-        paint.setColorFilter(colorFilter);
-    }
-
-    @Deprecated
-    @Override
-    public int getOpacity() {
-        return PixelFormat.TRANSLUCENT;
     }
 }

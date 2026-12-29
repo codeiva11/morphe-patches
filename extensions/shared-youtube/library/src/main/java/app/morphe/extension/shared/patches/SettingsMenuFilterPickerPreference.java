@@ -13,12 +13,10 @@ import static app.morphe.extension.shared.settings.preference.CustomDialogListPr
 import static app.morphe.extension.shared.settings.preference.CustomDialogListPreference.ID_MORPHE_ITEM_TEXT;
 import static app.morphe.extension.shared.settings.preference.CustomDialogListPreference.createCheckedListItem;
 
-import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.preference.Preference;
 import android.util.AttributeSet;
-import android.util.Pair;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
@@ -42,6 +40,7 @@ import java.util.Set;
 import app.morphe.extension.shared.settings.preference.AbstractPreferenceFragment;
 import app.morphe.extension.shared.theme.ThemeUtils;
 import app.morphe.extension.shared.ui.CustomDialog;
+import app.morphe.extension.shared.ui.Dim;
 
 /**
  * Selecting a category grays and locks its children because the filter hides descendants
@@ -50,23 +49,8 @@ import app.morphe.extension.shared.ui.CustomDialog;
 @SuppressWarnings({"unused", "deprecation"})
 public class SettingsMenuFilterPickerPreference extends Preference {
 
-    public SettingsMenuFilterPickerPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        init();
-    }
-
-    public SettingsMenuFilterPickerPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        init();
-    }
-
     public SettingsMenuFilterPickerPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-        init();
-    }
-
-    public SettingsMenuFilterPickerPreference(Context context) {
-        super(context);
         init();
     }
 
@@ -96,7 +80,7 @@ public class SettingsMenuFilterPickerPreference extends Preference {
             hint.setText(str("morphe_settings_menu_filter_picker_empty"));
             hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
             hint.setTextColor(ThemeUtils.getAppForegroundColor());
-            hint.setPadding(0, 24, 0, 24);
+            hint.setPadding(0, Dim.dp24, 0, Dim.dp24);
             content.addView(hint, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -126,34 +110,24 @@ public class SettingsMenuFilterPickerPreference extends Preference {
             content.addView(listView, listViewParams);
         }
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                getTitle() != null ? getTitle().toString() : "",
-                null,
-                null,
-                null,
-                () -> {
+        new CustomDialog.Builder(context)
+                .setTitle(getTitle() != null ? getTitle().toString() : "")
+                .addContent(content,
+                        new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        1.0f))
+                .setOkButton(() -> {
                     if (changesMade[0]) AbstractPreferenceFragment.setRestartNeeded();
-                },
-                null,
-                str("morphe_settings_reset"),
-                () -> {
+                })
+                .setNeutralButton(str("morphe_settings_reset"), () -> {
                     if (!selectedLower.isEmpty()) changesMade[0] = true;
                     BaseSettingsMenuFilter.clearFilter();
                     selectedLower.clear();
                     if (adapterRef[0] != null) adapterRef[0].notifyDataSetChanged();
-                },
-                false
-        );
-
-        LinearLayout mainLayout = dialogPair.second;
-        mainLayout.addView(content, mainLayout.getChildCount() - 1,
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        1.0f));
-
-        dialogPair.first.show();
+                })
+                .keepOpenOnNeutralClick()
+                .show();
     }
 
     private static List<Row> buildRows(List<BaseSettingsMenuFilter.DiscoveredNode> tree) {
@@ -200,20 +174,17 @@ public class SettingsMenuFilterPickerPreference extends Preference {
     private record Row(RowType type, String title, @Nullable String parentTitle) {}
 
     private static final class HierarchyAdapter extends BaseAdapter {
-        private static final int CHILD_INDENT_DP = 24;
         private static final float DISABLED_ALPHA = 0.5f;
 
         private final Context context;
         private final List<Row> rows;
         private final Set<String> selectedLower;
-        private final int childIndentPx;
         private final int foregroundColor;
 
         HierarchyAdapter(Context context, List<Row> rows, Set<String> selectedLower) {
             this.context = context;
             this.rows = rows;
             this.selectedLower = selectedLower;
-            this.childIndentPx = (int) (CHILD_INDENT_DP * context.getResources().getDisplayMetrics().density);
             this.foregroundColor = ThemeUtils.getAppForegroundColor();
         }
 
@@ -248,7 +219,7 @@ public class SettingsMenuFilterPickerPreference extends Preference {
             holder.itemText.setTextColor(foregroundColor);
             holder.itemText.setTypeface(null, row.type() == RowType.CATEGORY ? Typeface.BOLD : Typeface.NORMAL);
             holder.itemText.setPadding(
-                    row.type() == RowType.CHILD ? holder.defaultPaddingLeft + childIndentPx : holder.defaultPaddingLeft,
+                    row.type() == RowType.CHILD ? holder.defaultPaddingLeft + Dim.dp24 : holder.defaultPaddingLeft,
                     holder.itemText.getPaddingTop(),
                     holder.itemText.getPaddingRight(),
                     holder.itemText.getPaddingBottom());

@@ -1,6 +1,7 @@
 /*
  * Copyright 2026 Morphe.
- * https://github.com/MorpheApp/morphe-patches
+ * https://github.com/MorpheApp/morphe-patches/pull/6374
+ * https://github.com/MorpheApp/morphe-patches/pull/6377
  *
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to Morphe contributions.
  */
@@ -12,9 +13,9 @@ import static app.morphe.extension.shared.StringRef.str;
 import android.app.Activity;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.drawable.ShapeDrawable;
-import android.graphics.drawable.shapes.RoundRectShape;
 import android.os.Build;
 import android.util.Range;
 import android.view.Gravity;
@@ -26,7 +27,6 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
@@ -50,9 +50,11 @@ import app.morphe.extension.shared.sponsorblock.SponsorBlockApi.UiBridge;
 import app.morphe.extension.shared.sponsorblock.SponsorBlockApi.VideoInformationAdapter;
 import app.morphe.extension.shared.sponsorblock.objects.CategoryBehaviour;
 import app.morphe.extension.shared.sponsorblock.objects.SegmentCategory;
+import app.morphe.extension.shared.sponsorblock.objects.SponsorChapter;
 import app.morphe.extension.shared.sponsorblock.objects.SponsorSegment;
 import app.morphe.extension.shared.sponsorblock.requests.SBRequester;
 import app.morphe.extension.shared.theme.ThemeUtils;
+import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
 
 /**
@@ -98,6 +100,11 @@ public class SegmentPlaybackController {
     private static String currentVideoId;
     @Nullable
     private static SponsorSegment[] segments;
+    /**
+     * Chapters of the current video, sorted by start time. Null if the video has no chapters.
+     */
+    @Nullable
+    private static SponsorChapter[] chapters;
 
     /**
      * Highlight segment, if one exists and the skip behavior is not set to {@link CategoryBehaviour#SHOW_IN_SEEKBAR}.
@@ -169,6 +176,7 @@ public class SegmentPlaybackController {
     private static int seekbarAbsoluteTop;
     private static int seekbarAbsoluteBottom;
     private static int seekbarThickness;
+    private static final Path seekbarPath = new Path();
 
     @Nullable
     private static SponsorSegment lastSegmentSkipped;
@@ -306,8 +314,50 @@ public class SegmentPlaybackController {
         }
     }
 
-    public static boolean videoHasSegments() {
-        return segments != null && segments.length > 0;
+    @Nullable
+    public static SponsorChapter[] getChapters() {
+        return chapters;
+    }
+
+    private static void setVideoChapters(List<SponsorChapter> videoChapters) {
+        if (videoChapters.isEmpty()) {
+            chapters = null;
+            return;
+        }
+
+        SponsorChapter[] sorted = videoChapters.toArray(new SponsorChapter[0]);
+        // Longer chapters first if chapters start at the same time, so outer chapters are listed first.
+        Arrays.sort(sorted, (a, b) -> a.start == b.start
+                ? Long.compare(b.length(), a.length())
+                : Long.compare(a.start, b.start));
+        chapters = sorted;
+        ui().setChapters(videoChapters);
+    }
+
+    /**
+     * Removes a chapter of the current video, such as after it was downvoted.
+     */
+    public static void removeChapter(SponsorChapter chapter) {
+        Utils.verifyOnMainThread();
+        SponsorChapter[] currentChapters = chapters;
+        if (currentChapters == null) {
+            return;
+        }
+
+        List<SponsorChapter> remaining = new ArrayList<>(currentChapters.length);
+        for (SponsorChapter currentChapter : currentChapters) {
+            if (currentChapter != chapter) {
+                remaining.add(currentChapter);
+            }
+        }
+        if (remaining.size() == currentChapters.length) {
+            // The video changed since the vote.
+            return;
+        }
+
+        Logger.printDebug(() -> "Removing chapter: " + chapter);
+        chapters = remaining.isEmpty() ? null : remaining.toArray(new SponsorChapter[0]);
+        ui().setChapters(remaining);
     }
 
     /**
@@ -316,6 +366,7 @@ public class SegmentPlaybackController {
     private static void clearData() {
         currentVideoId = null;
         segments = null;
+        chapters = null;
         highlightSegment = null;
         highlightSegmentInitialShowEndTime = 0;
         timeWithoutSegments = null;
@@ -426,8 +477,9 @@ public class SegmentPlaybackController {
         Utils.verifyOffMainThread();
 
         SponsorSegment[] segments;
+        List<SponsorChapter> chapters = settings().fetchChapters() ? new ArrayList<>() : null;
         if (Utils.isNetworkConnected()) {
-            segments = SBRequester.getSegments(videoId);
+            segments = SBRequester.getSegments(videoId, chapters);
             // Keep the saved segments of downloaded videos up to date.
             if (segments.length > 0 && SponsorBlockOfflineStorage.hasSavedSegments(videoId)) {
                 SponsorBlockOfflineStorage.saveSegments(videoId, segments);
@@ -446,6 +498,9 @@ public class SegmentPlaybackController {
                 return;
             }
             setSegments(segments);
+            if (chapters != null) {
+                setVideoChapters(chapters);
+            }
 
             final long videoTime = video().getVideoTime();
             if (highlightSegment != null) {
@@ -532,7 +587,7 @@ public class SegmentPlaybackController {
             SponsorSegment foundSegmentCurrentlyPlaying = null;
             SponsorSegment foundUpcomingSegment = null;
 
-            for (final SponsorSegment segment : segments) {
+            for (SponsorSegment segment : segments) {
                 if (segment.category.behaviour == CategoryBehaviour.SHOW_IN_SEEKBAR
                         || segment.category.behaviour == CategoryBehaviour.IGNORE
                         || segment.category == SegmentCategory.HIGHLIGHT) {
@@ -626,7 +681,7 @@ public class SegmentPlaybackController {
             }
 
             // Schedule a hide, but only if the segment end is near.
-            final SponsorSegment segmentToHide = (foundSegmentCurrentlyPlaying != null &&
+            SponsorSegment segmentToHide = (foundSegmentCurrentlyPlaying != null &&
                     foundSegmentCurrentlyPlaying.endIsNear(millis, speedAdjustedTimeThreshold))
                     ? foundSegmentCurrentlyPlaying
                     : null;
@@ -674,7 +729,7 @@ public class SegmentPlaybackController {
                     scheduledUpcomingSegment = null;
                 } else {
                     scheduledUpcomingSegment = foundUpcomingSegment;
-                    final SponsorSegment segmentToSkip = foundUpcomingSegment;
+                    SponsorSegment segmentToSkip = foundUpcomingSegment;
 
                     Logger.printDebug(() -> "Scheduling segment: " + segmentToSkip + " playbackSpeed: " + playbackSpeed);
                     final long delayUntilSkip = (long) ((segmentToSkip.start - millis) / playbackSpeed);
@@ -868,9 +923,11 @@ public class SegmentPlaybackController {
 
     /**
      * Checks if the segment should be auto-skipped _and_ if undo autoskip is not active.
+     * The preview of a new segment is skipped regardless of undo, since its Skip button is not shown.
      */
     private static boolean shouldAutoSkipAndUndoSkipNotActive(SponsorSegment segment, long currentVideoTime) {
-        return segment.shouldAutoSkip() && (undoAutoSkipRange == null
+        return segment.shouldAutoSkip() && (segment.category == SegmentCategory.UNSUBMITTED
+                || undoAutoSkipRange == null
                 || !undoAutoSkipRange.contains(currentVideoTime));
     }
 
@@ -961,9 +1018,7 @@ public class SegmentPlaybackController {
         mainLayout.setGravity(Gravity.CENTER);
         mainLayout.setMinimumHeight(Dim.dp48);
 
-        ShapeDrawable background = new ShapeDrawable(new RoundRectShape(
-                Dim.roundedCorners(20), null, null));
-        background.getPaint().setColor(ThemeUtils.getDialogBackgroundColor());
+        ShapeDrawable background = CustomDialog.createRoundedBackground(20, ThemeUtils.getDialogBackgroundColor());
         mainLayout.setBackground(background);
 
         TextView textView = new TextView(activity);
@@ -1154,21 +1209,10 @@ public class SegmentPlaybackController {
             final long videoLength = video().getVideoLength();
             if (videoLength <= 0) return;
 
-            final int thicknessDiv2 = seekbarThickness / 2; // Rounds down.
-            final float top = posY - (seekbarThickness - thicknessDiv2);
-            final float bottom = posY + thicknessDiv2;
-            final float videoMillisecondsToPixels = (1f / videoLength) * (seekbarAbsoluteRight - seekbarAbsoluteLeft);
-            final float leftPadding = seekbarAbsoluteLeft;
-
             for (SponsorSegment segment : segments) {
-                final float left = leftPadding + segment.start * videoMillisecondsToPixels;
-                final float right;
-                if (segment.category == SegmentCategory.HIGHLIGHT) {
-                    right = left + HIGHLIGHT_SEGMENT_DRAW_BAR_WIDTH;
-                } else {
-                    right = leftPadding + segment.end * videoMillisecondsToPixels;
-                }
-                canvas.drawRect(left, top, right, bottom, segment.category.paint);
+                final boolean isHighlight = segment.category == SegmentCategory.HIGHLIGHT;
+                drawTimeBar(canvas, posY, videoLength, segment.start, isHighlight ? segment.start : segment.end,
+                        segment.category.paint);
             }
         } catch (Exception ex) {
             Logger.printException(() -> "drawSponsorTimeBars failure", ex);
@@ -1176,10 +1220,27 @@ public class SegmentPlaybackController {
     }
 
     /**
-     * Injection point. Overload without posY - draws centered on the rect captured by
-     * {@link #setSeekbarRectangle(Rect)} as a single line.
+     * Draws a part of the video in the seekbar.
+     *
+     * @param end The same as the start for a single point in time.
      */
-    public static void drawSegmentTimeBars(@NonNull Canvas canvas) {
+    public static void drawTimeBar(Canvas canvas, float posY, long videoLength, long start, long end, Paint paint) {
+        final int thicknessDiv2 = seekbarThickness / 2; // Rounds down.
+        final float top = posY - (seekbarThickness - thicknessDiv2);
+        final float bottom = posY + thicknessDiv2;
+        final float videoMillisecondsToPixels = (1f / videoLength) * (seekbarAbsoluteRight - seekbarAbsoluteLeft);
+
+        final float left = seekbarAbsoluteLeft + start * videoMillisecondsToPixels;
+        final float right = start == end
+                ? left + HIGHLIGHT_SEGMENT_DRAW_BAR_WIDTH
+                : seekbarAbsoluteLeft + end * videoMillisecondsToPixels;
+        canvas.drawRect(left, top, right, bottom, paint);
+    }
+
+    /**
+     * Injection point. Overload without posY - draws in the rect captured by {@link #setSeekbarRectangle(Rect)}.
+     */
+    public static void drawSegmentTimeBars(Canvas canvas) {
         try {
             SponsorSegment[] segs = segments;
             if (segs == null || segs.length == 0) return;
@@ -1187,26 +1248,28 @@ public class SegmentPlaybackController {
             final long videoLength = video().getVideoLength();
             if (videoLength <= 0) return;
 
-            final float barWidth = seekbarAbsoluteRight - seekbarAbsoluteLeft;
+            final int barWidth = seekbarAbsoluteRight - seekbarAbsoluteLeft;
             if (barWidth <= 0) return;
 
-            final int rectHeight = seekbarAbsoluteBottom - seekbarAbsoluteTop;
-            final int thickness = Math.max(1, seekbarThickness > 0 ? seekbarThickness : rectHeight);
-            final float centerY = (seekbarAbsoluteTop + seekbarAbsoluteBottom) / 2f;
+            // Only the ends of the seekbar are round, so the segments start and end exactly at their times.
+            final float radius = (seekbarAbsoluteBottom - seekbarAbsoluteTop) / 2f;
+            seekbarPath.rewind();
+            seekbarPath.addRoundRect(seekbarAbsoluteLeft, seekbarAbsoluteTop, seekbarAbsoluteRight,
+                    seekbarAbsoluteBottom, radius, radius, Path.Direction.CW);
+            canvas.save();
+            canvas.clipPath(seekbarPath);
 
             for (SponsorSegment seg : segs) {
                 if (seg.category.behaviour == CategoryBehaviour.IGNORE) continue;
 
-                float left  = seekbarAbsoluteLeft + (float) seg.start / videoLength * barWidth;
-                float right = seekbarAbsoluteLeft + (float) seg.end   / videoLength * barWidth;
-                right = Math.max(left + 2, right);
-
-                seg.category.paint.setStrokeCap(Paint.Cap.ROUND);
-                seg.category.paint.setStrokeWidth(thickness);
-                canvas.drawLine(left, centerY, right, centerY, seg.category.paint);
+                final float left = seekbarAbsoluteLeft + (float) seg.start / videoLength * barWidth;
+                final float right = seekbarAbsoluteLeft + (float) seg.end / videoLength * barWidth;
+                Paint paint = seg.category.paint;
+                canvas.drawRect(left, seekbarAbsoluteTop, Math.max(left + 2, right), seekbarAbsoluteBottom, paint);
             }
+            canvas.restore();
         } catch (Exception ex) {
-            Logger.printException(() -> "drawSegmentTimeBars (centered) failure", ex);
+            Logger.printException(() -> "drawSegmentTimeBars (rect) failure", ex);
         }
     }
 }

@@ -14,15 +14,6 @@ import static app.morphe.extension.shared.StringRef.str;
 
 import android.app.Dialog;
 import android.content.Context;
-import android.graphics.Color;
-import android.graphics.drawable.ShapeDrawable;
-import android.graphics.drawable.shapes.RoundRectShape;
-import android.text.Editable;
-import android.text.InputType;
-import android.text.Selection;
-import android.text.TextWatcher;
-import android.text.method.DigitsKeyListener;
-import android.util.Pair;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
@@ -30,15 +21,15 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import androidx.annotation.Nullable;
-
-import java.util.Locale;
+import java.lang.ref.WeakReference;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.misc.MediaTime;
 import app.morphe.extension.shared.theme.ThemeUtils;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.TimestampInput;
 import app.morphe.extension.youtube.patches.LoopVideoPatch;
 import app.morphe.extension.youtube.patches.VideoInformation;
 import app.morphe.extension.youtube.settings.Settings;
@@ -46,14 +37,7 @@ import app.morphe.extension.youtube.settings.Settings;
 @SuppressWarnings("unused")
 public class LoopVideoButton {
 
-    static {
-        if (Settings.LOOP_VIDEO_BUTTON.get()) {
-            LegacyPlayerControlButton.incrementUpperButtonCount();
-        }
-    }
-
-    @Nullable
-    private static LegacyPlayerControlButton legacy;
+    private static WeakReference<ImageView> buttonRef = new WeakReference<>(null);
 
     private static final int LOOP_VIDEO_ON = PlayerIcons.id("morphe_loop_video_button_on");
     private static final int LOOP_VIDEO_OFF = PlayerIcons.id("morphe_loop_video_button_off");
@@ -64,23 +48,21 @@ public class LoopVideoButton {
     /**
      * Injection point.
      */
-    public static void initializeLegacyButton(View controlsView) {
+    public static void initializeTopButton(View controlsView) {
         try {
-            legacy = new LegacyPlayerControlButton(
+            buttonRef = new WeakReference<>(PlayerTopButtons.add(
                     controlsView,
-                    "morphe_loop_video_button",
-                    null,
-                    null,
-                    Settings.LOOP_VIDEO_BUTTON,
+                    PlayerButton.LOOP_VIDEO,
+                    Settings.LOOP_VIDEO_BUTTON::get,
                     LoopVideoButton::handleShortClick,
                     v -> {
                         showRangeDialog(v.getContext());
                         return true;
                     }
-            );
+            ));
             updateButtonIcon();
         } catch (Exception ex) {
-            Logger.printException(() -> "initializeButton failure", ex);
+            Logger.printException(() -> "initializeTopButton failure", ex);
         }
     }
 
@@ -108,11 +90,10 @@ public class LoopVideoButton {
      * Short click: toggle loop on/off. Turning off also clears any active range.
      */
     private static void handleShortClick(View buttonView) {
-        if (legacy == null) return;
         Utils.verifyOnMainThread();
 
         toggleLoopState();
-        animateButtonTransition(buttonView, getTargetIcon());
+        animateButtonTransition(buttonView);
     }
 
     /**
@@ -141,44 +122,35 @@ public class LoopVideoButton {
             final long videoLength = VideoInformation.getVideoLength();
 
             final boolean rangeActive = LoopVideoPatch.isRangeActive();
-            final String startPrefill = rangeActive
-                    ? formatTime(LoopVideoPatch.rangeStartMs)
-                    : (currentTime > 0 ? formatTime(currentTime) : "");
-            final String endPrefill = rangeActive
-                    ? formatTime(LoopVideoPatch.rangeEndMs)
+            String startPrefill = rangeActive
+                    ? MediaTime.format(LoopVideoPatch.rangeStartMs)
+                    : (currentTime > 0 ? MediaTime.format(currentTime) : "");
+            String endPrefill = rangeActive
+                    ? MediaTime.format(LoopVideoPatch.rangeEndMs)
                     : "";
 
-            final EditText startField = buildTimeEditText(context,
+            EditText startField = TimestampInput.create(context,
                     str("morphe_loop_video_range_hint_start"),
                     startPrefill);
 
-            final EditText endField = buildTimeEditText(context,
+            EditText endField = TimestampInput.create(context,
                     str("morphe_loop_video_range_hint_end"),
                     endPrefill);
 
-            Pair<Dialog, LinearLayout> result = CustomDialog.create(
-                    context,
-                    str("morphe_loop_video_range_dialog_title"),
-                    null,
-                    null,
-                    str("morphe_loop_video_range_set"),
-                    () -> applyRange(startField.getText().toString(),
-                            endField.getText().toString(), videoLength),
-                    () -> { /* dismiss only */ },
-                    str("morphe_loop_video_range_clear"),
-                    () -> {
+            CustomDialog customDialog = new CustomDialog.Builder(context)
+                    .setTitle(str("morphe_loop_video_range_dialog_title"))
+                    .setOkButton(str("morphe_set"), () -> applyRange(startField.getText().toString(),
+                            endField.getText().toString(), videoLength))
+                    .setCancelButton(() -> { /* dismiss only */ })
+                    .setNeutralButton(str("morphe_settings_clear"), () -> {
                         LoopVideoPatch.clearRange();
                         Settings.LOOP_VIDEO.save(false);
                         onRangeCleared();
-                    },
-                    true
-            );
+                    })
+                    .build();
 
-            Dialog dialog = result.first;
-            LinearLayout mainLayout = result.second;
-
-            // Insert the two time fields between title (index 0) and buttons (index 1).
-            mainLayout.addView(buildFieldsLayout(context, startField, endField), 1);
+            Dialog dialog = customDialog.getDialog();
+            customDialog.addContent(buildFieldsLayout(context, startField, endField));
 
             dialog.show();
         } catch (Exception ex) {
@@ -187,14 +159,16 @@ public class LoopVideoButton {
     }
 
     private static void applyRange(String startInput, String endInput, long videoLengthMs) {
-        final long startMs = parseTime(startInput);
-        if (startMs < 0) {
+        final boolean startIsVideoStart = startInput.trim().isEmpty();
+        boolean endIsVideoEnd = endInput.trim().isEmpty();
+        final long startMs = startIsVideoStart ? 0 : MediaTime.parse(startInput);
+        // Without both times there is no range to loop.
+        if (startMs < 0 || (startIsVideoStart && endIsVideoEnd)) {
             Utils.showSnackbarShort(str(videoRangeInvalidTimeStringName));
             return;
         }
 
         final long endMs;
-        boolean endIsVideoEnd = endInput.trim().isEmpty();
         if (endIsVideoEnd) {
             if (videoLengthMs <= 0) {
                 Utils.showSnackbarShort(str(videoRangeInvalidTimeStringName));
@@ -202,7 +176,7 @@ public class LoopVideoButton {
             }
             endMs = videoLengthMs;
         } else {
-            final long parsed = parseTime(endInput);
+            final long parsed = MediaTime.parse(endInput);
             if (parsed < 0) {
                 Utils.showSnackbarShort(str(videoRangeInvalidTimeStringName));
                 return;
@@ -228,7 +202,7 @@ public class LoopVideoButton {
         LoopVideoPatch.setRange(startMs, endMs, endIsVideoEnd);
         Settings.LOOP_VIDEO.save(true);
         Utils.showSnackbarShort(str("morphe_loop_video_range_toast_on",
-                formatTime(startMs), formatTime(endMs)));
+                MediaTime.format(startMs), MediaTime.format(endMs)));
         updateButtonIcon();
     }
 
@@ -239,9 +213,15 @@ public class LoopVideoButton {
     }
 
     private static void updateButtonIcon() {
-        LegacyPlayerControlButton localInstance = legacy;
-        if (localInstance == null) return;
-        localInstance.setIcon(getTargetIcon());
+        ImageView button = buttonRef.get();
+        if (button != null) {
+            applyIcon(button);
+        }
+    }
+
+    private static void applyIcon(ImageView button) {
+        button.setImageResource(getTargetIcon());
+        PlayerOverlayButton.setToggleState(button, Settings.LOOP_VIDEO.get());
     }
 
     /**
@@ -251,23 +231,15 @@ public class LoopVideoButton {
         Utils.runOnMainThread(LoopVideoButton::updateButtonIcon);
     }
 
-    private static void animateButtonTransition(View buttonView, int newIcon) {
-        LegacyPlayerControlButton localInstance = legacy;
-        if (localInstance == null) return;
-
-        if (!(buttonView instanceof ImageView imageView)) {
-            localInstance.setIcon(newIcon);
-            return;
-        }
-
-        imageView.animate()
+    private static void animateButtonTransition(View buttonView) {
+        buttonView.animate()
                 .alpha(0.3f)
                 .scaleX(1.15f)
                 .scaleY(1.15f)
                 .setDuration(100)
                 .withEndAction(() -> {
-                    localInstance.setIcon(newIcon);
-                    imageView.animate()
+                    applyIcon((ImageView) buttonView);
+                    buttonView.animate()
                             .alpha(1.0f)
                             .scaleX(1.0f)
                             .scaleY(1.0f)
@@ -275,96 +247,6 @@ public class LoopVideoButton {
                             .start();
                 })
                 .start();
-    }
-
-    private static String formatTime(long ms) {
-        long totalSeconds = ms / 1000;
-        long hours = totalSeconds / 3600;
-        long minutes = (totalSeconds % 3600) / 60;
-        long seconds = totalSeconds % 60;
-        if (hours > 0) {
-            return String.format(Locale.ROOT, "%02d:%02d:%02d", hours, minutes, seconds);
-        }
-        return String.format(Locale.ROOT, "%02d:%02d", minutes, seconds);
-    }
-
-    /**
-     * @return milliseconds, or -1 if the input is not a valid time string.
-     */
-    private static long parseTime(String input) {
-        String trimmed = input.trim();
-        if (trimmed.isEmpty()) return -1;
-        String[] parts = trimmed.split(":");
-        try {
-            long totalSeconds;
-            if (parts.length == 1) {
-                // Bare digits without colon — treat as seconds (e.g. "30" → 30s).
-                totalSeconds = Long.parseLong(parts[0]);
-            } else if (parts.length == 2) {
-                totalSeconds = Long.parseLong(parts[0]) * 60 + Long.parseLong(parts[1]);
-            } else if (parts.length == 3) {
-                totalSeconds = Long.parseLong(parts[0]) * 3600
-                        + Long.parseLong(parts[1]) * 60
-                        + Long.parseLong(parts[2]);
-            } else {
-                return -1;
-            }
-            return totalSeconds * 1000;
-        } catch (NumberFormatException e) {
-            return -1;
-        }
-    }
-
-    private static EditText buildTimeEditText(Context context, String hint, String prefilledText) {
-        EditText editText = new EditText(context);
-        editText.setHint(hint);
-        editText.setInputType(InputType.TYPE_CLASS_NUMBER);
-        // Override the DigitsKeyListener that TYPE_CLASS_NUMBER installs — it strips ':',
-        // which breaks the TextWatcher colon auto-insertion.
-        editText.setKeyListener(DigitsKeyListener.getInstance("0123456789:"));
-        editText.setTextColor(ThemeUtils.getAppForegroundColor());
-        editText.setHintTextColor(Color.GRAY);
-        editText.setBackgroundColor(Color.TRANSPARENT);
-        editText.setPadding(0, 0, 0, 0);
-        addAutoColonWatcher(editText);
-        if (!prefilledText.isEmpty()) {
-            editText.setText(prefilledText);
-            editText.setSelection(editText.getText().length());
-        }
-        return editText;
-    }
-
-    private static void addAutoColonWatcher(EditText editText) {
-        editText.addTextChangedListener(new TextWatcher() {
-            private boolean isFormatting = false;
-
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                if (isFormatting) return;
-                isFormatting = true;
-                try {
-                    String digits = s.toString().replaceAll("[^0-9]", "");
-                    if (digits.length() > 6) digits = digits.substring(0, 6);
-                    String formatted = formatDigitsAsTime(digits);
-                    s.replace(0, s.length(), formatted);
-                    Selection.setSelection(s, formatted.length());
-                } finally {
-                    isFormatting = false;
-                }
-            }
-        });
-    }
-
-    private static String formatDigitsAsTime(String d) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < d.length(); i++) {
-            if (i == 2 || i == 4) sb.append(':');
-            sb.append(d.charAt(i));
-        }
-        return sb.toString();
     }
 
     private static LinearLayout buildFieldsLayout(Context context, EditText startField, EditText endField) {
@@ -401,25 +283,8 @@ public class LoopVideoButton {
         labelParams.setMargins(Dim.dp4, 0, 0, Dim.dp4);
         labelView.setLayoutParams(labelParams);
 
-        ShapeDrawable fieldBackground = new ShapeDrawable(new RoundRectShape(
-                Dim.roundedCorners(10), null, null));
-        fieldBackground.getPaint().setColor(ThemeUtils.getEditTextBackground());
-
-        LinearLayout fieldBox = new LinearLayout(context);
-        fieldBox.setBackground(fieldBackground);
-        fieldBox.setClipToOutline(true);
-        fieldBox.setPadding(Dim.dp12, Dim.dp8, Dim.dp12, Dim.dp8);
-        fieldBox.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        field.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        fieldBox.addView(field);
-
         column.addView(labelView);
-        column.addView(fieldBox);
+        column.addView(field);
         return column;
     }
 }

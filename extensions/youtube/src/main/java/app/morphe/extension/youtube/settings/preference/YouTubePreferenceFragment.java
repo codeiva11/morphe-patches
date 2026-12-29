@@ -17,11 +17,11 @@ import android.preference.PreferenceScreen;
 import android.widget.Toolbar;
 
 import app.morphe.extension.shared.Logger;
-import app.morphe.extension.shared.patches.GmsCoreSupportPatch;
-import app.morphe.extension.shared.settings.SharedYouTubeSettings;
-import app.morphe.extension.shared.settings.preference.NewSettingsIndicator;
 import app.morphe.extension.shared.settings.preference.ToolbarPreferenceFragment;
 import app.morphe.extension.youtube.patches.HideStatusBarPatch;
+import app.morphe.extension.youtube.patches.captions.CaptionSettingsMigration;
+import app.morphe.extension.youtube.patches.shortslikephoto.ShortsLikePhotoSettings;
+import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.settings.YouTubeActivityHook;
 
 /**
@@ -29,10 +29,11 @@ import app.morphe.extension.youtube.settings.YouTubeActivityHook;
  */
 @SuppressWarnings("deprecation")
 public class YouTubePreferenceFragment extends ToolbarPreferenceFragment {
-    /**
-     * The main PreferenceScreen used to display the current set of preferences.
-     */
-    private PreferenceScreen preferenceScreen;
+    @Override
+    protected String prepareImportedSettings(String replacementSettings) {
+        return CaptionSettingsMigration.prepareBackup(replacementSettings,
+                Settings.CAPTION_STYLE.get(), Settings.BILINGUAL_CAPTION_STYLE.get());
+    }
 
     /**
      * Initializes the preference fragment.
@@ -42,23 +43,8 @@ public class YouTubePreferenceFragment extends ToolbarPreferenceFragment {
         super.initialize();
 
         try {
-            preferenceScreen = getPreferenceScreen();
-            sortPreferenceGroups(preferenceScreen);
-            setPreferenceScreenToolbar(preferenceScreen);
-
-            // Clunky work around until preferences are custom classes that manage themselves.
-            // A mount (root) install has its branding applied while patching and cannot change
-            // it at runtime. But the preferences must be added during patching because of
-            // difficulties detecting during patching if it's a root installation. So instead
-            // the non-functional preferences are removed during runtime.
-            if (GmsCoreSupportPatch.isPackageNameOriginal()) {
-                removePreferences(
-                        SharedYouTubeSettings.CUSTOM_BRANDING_ICON.key,
-                        SharedYouTubeSettings.CUSTOM_BRANDING_NOTIFICATION_ICON.key,
-                        SharedYouTubeSettings.CUSTOM_BRANDING_NAME.key);
-            }
-
-            NewSettingsIndicator.markNewPreferences(preferenceScreen);
+            PreferenceScreen preferenceScreen = getPreferenceScreen();
+            initializeMainScreen(preferenceScreen);
 
             Activity activity = getActivity();
             Intent intent = activity.getIntent();
@@ -84,48 +70,13 @@ public class YouTubePreferenceFragment extends ToolbarPreferenceFragment {
     }
 
     /**
-     * Called when the fragment starts.
-     */
-    @Override
-    public void onStart() {
-        super.onStart();
-        try {
-            // Initialize search controller if needed.
-            if (YouTubeActivityHook.searchViewController != null) {
-                // Trigger search data collection after fragment is ready.
-                YouTubeActivityHook.searchViewController.initializeSearchData();
-            }
-        } catch (Exception ex) {
-            Logger.printException(() -> "onStart failure", ex);
-        }
-    }
-
-    /**
-     * Sets toolbar for all nested preference screens.
-     */
-    @Override
-    protected void customizeToolbar(Toolbar toolbar) {
-        YouTubeActivityHook.setToolbarLayoutParams(toolbar);
-    }
-
-    /**
      * Perform actions after toolbar setup.
      */
     @Override
     protected void onPostToolbarSetup(Toolbar toolbar, Dialog preferenceScreenDialog) {
         HideStatusBarPatch.hideStatusBar(preferenceScreenDialog);
 
-        if (YouTubeActivityHook.searchViewController != null
-                && YouTubeActivityHook.searchViewController.isSearchActive()) {
-            toolbar.post(() -> YouTubeActivityHook.searchViewController.closeSearch());
-        }
-    }
-
-    /**
-     * Returns the preference screen for external access by SearchViewController.
-     */
-    public PreferenceScreen getPreferenceScreenForSearch() {
-        return preferenceScreen;
+        super.onPostToolbarSetup(toolbar, preferenceScreenDialog);
     }
 
     @Override
@@ -133,6 +84,14 @@ public class YouTubePreferenceFragment extends ToolbarPreferenceFragment {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == CustomSeekbarThumbPreference.PICK_THUMB_REQUEST_CODE) {
             CustomSeekbarThumbPreference.handleActivityResult(getContext(), resultCode, data);
+        } else if (requestCode == ShortsLikePhotoSettings.PICK_PHOTO_REQUEST_CODE) {
+            ShortsLikePhotoSettings.handleActivityResult(getContext(), resultCode, data);
         }
+    }
+
+    @Override
+    public void onDestroy() {
+        ShortsLikePhotoSettings.clearPendingPickCallback();
+        super.onDestroy();
     }
 }

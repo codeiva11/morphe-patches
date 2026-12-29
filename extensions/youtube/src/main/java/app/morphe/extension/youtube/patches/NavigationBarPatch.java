@@ -1,6 +1,10 @@
 /*
  * Copyright 2026 Morphe.
- * https://github.com/MorpheApp/morphe-patches
+ * https://github.com/MorpheApp/morphe-patches/pull634
+ * https://github.com/MorpheApp/morphe-patches/pull/4432
+ * https://github.com/MorpheApp/morphe-patches/pull/5255
+ * https://github.com/MorpheApp/morphe-patches/pull/5995
+ * https://github.com/MorpheApp/morphe-patches/pull/6538
  *
  * Original hard forked code:
  * https://github.com/ReVanced/revanced-patches/commit/724e6d61b2ecd868c1a9a37d465a688e83a74799
@@ -15,15 +19,21 @@ import static app.morphe.extension.shared.StringRef.str;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ObjectAnimator;
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.support.v7.widget.RecyclerView;
 import android.util.SparseArray;
 import android.view.MenuItem;
 import android.view.MotionEvent;
@@ -32,42 +42,35 @@ import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
 import android.view.ViewStub;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.widget.ImageView;
 import android.widget.TextView;
 
 import androidx.annotation.ChecksSdkIntAtLeast;
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 
 import com.google.android.apps.youtube.app.application.Shell_SettingsActivity;
-import com.google.protobuf.ExtensionRegistryLite;
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.MessageLite;
-
-import org.json.JSONArray;
-import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 
+import app.morphe.extension.shared.ByteTrieSearch;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceType;
 import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
-import app.morphe.extension.shared.settings.Setting;
-import app.morphe.extension.shared.settings.StringSetting;
-import app.morphe.extension.shared.ui.Dim;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.Accessibility;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.AccessibilityData;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.BrowseEndpoint;
@@ -82,6 +85,7 @@ import app.morphe.extension.shared.innertube.GuideResponseOuterClass.CreationMod
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.CreationModesControlsRendererHolder;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.CreationModesSwitcherRenderer;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.CreationModesSwitcherRendererHolder;
+import app.morphe.extension.shared.innertube.GuideResponseOuterClass.DownloadsEndpoint;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.NavigationEndpoint;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.NavigationType;
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.PivotBarIconOnlyItemRendererBytes;
@@ -94,15 +98,31 @@ import app.morphe.extension.shared.innertube.GuideResponseOuterClass.SignInEndpo
 import app.morphe.extension.shared.innertube.GuideResponseOuterClass.Title;
 import app.morphe.extension.shared.innertube.IconOuterClass.Icon;
 import app.morphe.extension.shared.innertube.IconOuterClass.YTIconType;
+import app.morphe.extension.shared.innertube.utils.AuthUtils;
+import app.morphe.extension.shared.patches.ButtonsOrder;
+import app.morphe.extension.shared.settings.Setting;
+import app.morphe.extension.shared.theme.ThemeUtils;
+import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.ViewParents;
+import app.morphe.extension.shared.ui.ViewTree;
+import app.morphe.extension.shared.ui.WindowListeners;
+import app.morphe.extension.shared.ui.glass.GlassBackdrop;
+import app.morphe.extension.youtube.patches.liquidglass.LiquidGlassNavBar;
+import app.morphe.extension.youtube.patches.liquidglass.LiquidGlassSettings;
 import app.morphe.extension.youtube.patches.spoof.SpoofOSNamePatch;
+import app.morphe.extension.youtube.patches.utils.ProtoNode;
 import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.settings.YouTubeActivityHook;
+import app.morphe.extension.youtube.shared.ActionBarMenu;
 import app.morphe.extension.youtube.shared.NavigationBar;
 import app.morphe.extension.youtube.shared.PlayerType;
 import app.morphe.extension.youtube.shared.ShortsPlayerState;
 
 @SuppressWarnings("unused")
 public final class NavigationBarPatch {
+
+    private static final boolean MOVE_YOU_BUTTON_TO_TOOLBAR = Settings.MOVE_YOU_BUTTON_TO_TOOLBAR.get()
+            && !Settings.HIDE_YOU_BUTTON.get();
 
     private static final Map<NavigationBar.NavigationButton, Boolean> shouldHideMap =
             new EnumMap<>(NavigationBar.NavigationButton.class) {
@@ -112,6 +132,7 @@ public final class NavigationBarPatch {
             put(NavigationBar.NavigationButton.NOTIFICATIONS, Settings.HIDE_NOTIFICATIONS_BUTTON.get());
             put(NavigationBar.NavigationButton.SHORTS, Settings.HIDE_SHORTS_BUTTON.get());
             put(NavigationBar.NavigationButton.SUBSCRIPTIONS, Settings.HIDE_SUBSCRIPTIONS_BUTTON.get());
+            put(NavigationBar.NavigationButton.LIBRARY, Settings.HIDE_YOU_BUTTON.get() || MOVE_YOU_BUTTON_TO_TOOLBAR);
         }
     };
 
@@ -138,6 +159,19 @@ public final class NavigationBarPatch {
         @Override
         public List<Setting<?>> getParentSettings() {
             return List.of(Settings.HIDE_NAVIGATION_BAR, Settings.SWAP_CREATE_WITH_NOTIFICATIONS_BUTTON);
+        }
+    }
+
+    public static final class YouButtonAccountSwitcherAvailability implements Setting.Availability {
+        @Override
+        public boolean isAvailable() {
+            return !Settings.HIDE_YOU_BUTTON.get()
+                    && (!Settings.HIDE_NAVIGATION_BAR.get() || Settings.MOVE_YOU_BUTTON_TO_TOOLBAR.get());
+        }
+
+        @Override
+        public List<Setting<?>> getParentSettings() {
+            return List.of(Settings.HIDE_NAVIGATION_BAR, Settings.HIDE_YOU_BUTTON, Settings.MOVE_YOU_BUTTON_TO_TOOLBAR);
         }
     }
 
@@ -197,9 +231,11 @@ public final class NavigationBarPatch {
     /**
      * The view the Shorts player is in, inside the layout of the Shorts player fragment.
      */
-    private static final int shortsPlayerContainerId = HIDE_SHORTS_NAVIGATION_BAR
-            ? ResourceUtils.getIdentifier(ResourceType.ID, "fragment_container_view")
-            : 0;
+    private static final int shortsPlayerContainerId =
+            ResourceUtils.getIdentifier(ResourceType.ID, "fragment_container_view");
+
+    private static final int bottomBarContainerId =
+            ResourceUtils.getIdentifier(ResourceType.ID, "bottom_bar_container");
 
     /**
      * If the room below the Shorts player is set by {@link #setShortsPlayerBottomInset(View)}.
@@ -220,6 +256,22 @@ public final class NavigationBarPatch {
         return false;
     }
 
+    private static final boolean ACCOUNT_PICTURE_AS_LIBRARY = Settings.HIDE_ACCOUNT_PICTURE_AS_LIBRARY.get();
+
+    private static final boolean HIDE_ACCOUNT_PICTURE = ACCOUNT_PICTURE_AS_LIBRARY
+            || Settings.HIDE_ACCOUNT_PICTURE.get();
+
+    private static final int accountPictureId = HIDE_ACCOUNT_PICTURE
+            ? ResourceUtils.getIdIdentifier("pivot_bar_thumbnail")
+            : 0;
+
+    /**
+     * Layout that holds the account picture and everything drawn around it, or the icon of other tabs.
+     */
+    private static final int accountPictureLayoutId = HIDE_ACCOUNT_PICTURE
+            ? ResourceUtils.getIdIdentifier("thumbnail_layout")
+            : 0;
+
     /**
      * Injection point.
      */
@@ -232,6 +284,10 @@ public final class NavigationBarPatch {
      */
     public static void navigationTabCreated(NavigationBar.NavigationButton button, View tabView) {
         YouTubeGlassNavigationBar.navigationTabCreated(button, tabView);
+
+        if (HIDE_ACCOUNT_PICTURE && button == NavigationBar.NavigationButton.LIBRARY) {
+            hideAccountPicture(tabView);
+        }
 
         if (button == NavigationBar.NavigationButton.NOTIFICATIONS) {
             notificationsTabCreated = true;
@@ -256,7 +312,7 @@ public final class NavigationBarPatch {
             return;
         }
 
-        if (YOU_BUTTON_ACCOUNT_SWITCHER && button == NavigationBar.NavigationButton.LIBRARY) {
+        if (YOU_BUTTON_ACCOUNT_SWITCHER && !MOVE_YOU_BUTTON_TO_TOOLBAR && button == NavigationBar.NavigationButton.LIBRARY) {
             youTabRef = new WeakReference<>(tabView);
             // The app sets its own long press listener on the button after the button is created.
             Utils.runOnMainThread(() -> setTabLongPressAction(tabView, NavigationBarPatch::openAccountSwitcher));
@@ -267,13 +323,18 @@ public final class NavigationBarPatch {
         // theme patch keeps the color of the dot the same way.
         if (HIDE_NAVIGATION_NEW_CONTENT_DOT && newContentDotId != 0) {
             try {
-                tabView.getViewTreeObserver().addOnPreDrawListener(() -> {
+                ViewTreeObserver.OnPreDrawListener hideDot = () -> {
                     View dot = tabView.findViewById(newContentDotId);
                     if (dot != null && !(dot instanceof ViewStub) && dot.getVisibility() == View.VISIBLE) {
                         dot.setVisibility(View.INVISIBLE);
                     }
                     return true;
-                });
+                };
+
+                // The app creates the tabs again whenever the navigation bar changes.
+                WindowListeners.addWhileAttached(tabView,
+                        observer -> observer.addOnPreDrawListener(hideDot),
+                        observer -> observer.removeOnPreDrawListener(hideDot));
             } catch (Exception ex) {
                 Logger.printException(() -> "navigationTabCreated new content dot failure", ex);
             }
@@ -281,6 +342,97 @@ public final class NavigationBarPatch {
 
         if (Boolean.TRUE.equals(shouldHideMap.get(button))) {
             tabView.setVisibility(View.GONE);
+        }
+    }
+
+    /**
+     * Replaces the account picture of the 'You' tab with an icon.
+     */
+    private static void hideAccountPicture(View tabView) {
+        try {
+            // The tab has a regular icon if the user is logged out or is using incognito mode.
+            if (tabView.findViewById(accountPictureId) == null) return;
+
+            ViewGroup pictureLayout = tabView.findViewById(accountPictureLayoutId);
+
+            // The app loads the picture later, and changes the visibility and the position of these
+            // views when the tab is selected or the account changes. It never changes their alpha.
+            for (int i = 0, count = pictureLayout.getChildCount(); i < count; i++) {
+                pictureLayout.getChildAt(i).setAlpha(0);
+            }
+
+            TextView label = tabView.findViewById(YouTubeGlassNavigationBar.BUTTON_LABEL);
+            if (ACCOUNT_PICTURE_AS_LIBRARY && label != null) {
+                label.setText(ResourceUtils.getString("library"));
+            }
+
+            pictureLayout.addView(new AccountTabIcon(tabView.getContext(), label),
+                    new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        } catch (Exception ex) {
+            Logger.printException(() -> "hideAccountPicture failure", ex);
+        }
+    }
+
+    /**
+     * Icon shown instead of the account picture. It is filled while the tab is selected, and has the
+     * color of the label, which the app changes with the theme and for the dark bar of the Shorts player.
+     */
+    @SuppressLint({"AppCompatCustomView", "ViewConstructor"})
+    private static final class AccountTabIcon extends ImageView implements ViewTreeObserver.OnPreDrawListener {
+        @Nullable
+        private final TextView label;
+
+        AccountTabIcon(Context context, @Nullable TextView label) {
+            super(context);
+            this.label = label;
+
+            final int outlineId;
+            final int filledId;
+            if (ACCOUNT_PICTURE_AS_LIBRARY) {
+                outlineId = ResourceUtils.getDrawableIdentifier("morphe_outline_video_library_24");
+                filledId = ResourceUtils.getDrawableIdentifier("morphe_fill_video_library_24");
+            } else {
+                final int experimentalFilledId = ResourceUtils.getDrawableIdentifier(
+                        "yt_fill_experimental_person_circle_vd_theme_24");
+                // 20.26 has only the outlined icon of the newer pair.
+                final boolean useExperimental = experimentalFilledId != 0;
+                outlineId = ResourceUtils.getDrawableIdentifier(useExperimental
+                        ? "yt_outline_experimental_person_circle_vd_theme_24"
+                        : "yt_outline_person_circle_black_24");
+                filledId = useExperimental
+                        ? experimentalFilledId
+                        : ResourceUtils.getDrawableIdentifier("yt_fill_person_circle_black_24");
+            }
+
+            // The app sets the selected state on the tab, which passes it on to its children.
+            StateListDrawable icon = new StateListDrawable();
+            icon.addState(new int[]{android.R.attr.state_selected}, context.getDrawable(filledId));
+            icon.addState(new int[0], context.getDrawable(outlineId));
+            setImageDrawable(icon);
+            setScaleType(ScaleType.CENTER);
+            setImageTintList(label == null
+                    ? ColorStateList.valueOf(ThemeUtils.getAppForegroundColor())
+                    : label.getTextColors());
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (label != null) getViewTreeObserver().addOnPreDrawListener(this);
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            getViewTreeObserver().removeOnPreDrawListener(this);
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        public boolean onPreDraw() {
+            if (label != null && getImageTintList() != label.getTextColors()) {
+                setImageTintList(label.getTextColors());
+            }
+            return true;
         }
     }
 
@@ -305,13 +457,6 @@ public final class NavigationBarPatch {
      */
     public static boolean enableNarrowNavigationButton(boolean original) {
         return (NARROW_NAVIGATION_BUTTONS && !YouTubeGlassNavigationBar.isEnabled()) || original;
-    }
-
-    /**
-     * Injection point.
-     */
-    public static boolean disableAutoHidingNavigationBar() {
-        return DISABLE_AUTO_HIDE_NAVIGATION_BAR;
     }
 
     /**
@@ -360,6 +505,11 @@ public final class NavigationBarPatch {
 
     @Nullable
     private static ObjectAnimator navigationBarScrollAnimator;
+
+    /**
+     * List that hid the navigation bar.
+     */
+    private static WeakReference<View> hiddenOnScrollListRef = new WeakReference<>(null);
 
     private static boolean navigationBarScrollObserversAdded;
 
@@ -517,6 +667,7 @@ public final class NavigationBarPatch {
 
         if (hide) {
             removePageRoom(list, container);
+            hiddenOnScrollListRef = new WeakReference<>(list);
         } else {
             if (container.getVisibility() == View.GONE) {
                 container.setTranslationY(container.getHeight());
@@ -526,6 +677,7 @@ public final class NavigationBarPatch {
         ObjectAnimator animator = ObjectAnimator.ofFloat(container, View.TRANSLATION_Y,
                 hide ? container.getHeight() : 0);
         animator.setDuration(NAVIGATION_BAR_SCROLL_ANIMATION_MILLISECONDS);
+        animator.addUpdateListener(animation -> drawNavigationBarBlurAgain());
         animator.addListener(new AnimatorListenerAdapter() {
             private boolean cancelled;
 
@@ -568,9 +720,52 @@ public final class NavigationBarPatch {
                 container.setTranslationY(0);
                 container.setVisibility(View.VISIBLE);
             }
+            drawNavigationBarBlurAgain();
         } catch (Exception ex) {
             Logger.printException(() -> "showNavigationBarHiddenOnScroll failure", ex);
         }
+    }
+
+    /**
+     * Raised each time the blur of the bar is to be recorded again, see {@link #useRecordedNavigationBarBlur(Drawable, boolean)}.
+     */
+    private static int navigationBarBlurRequest;
+
+    /**
+     * The {@link #navigationBarBlurRequest} each blurred background of the bar was last drawn for. Main thread only.
+     */
+    private static final Map<Drawable, Integer> navigationBarBlurDrawnRequests = new WeakHashMap<>();
+
+    /**
+     * Injection point. 21.45+.
+     * <p>
+     * Depending on the account, the blurred background of the bar draws again the copy it recorded until the size
+     * of the view behind the bar or the place of the bar in the layout changes. The copy is also recorded again
+     * when it was asked for since the background was last drawn ({@link #drawNavigationBarBlurAgain()}).
+     *
+     * @param blur     The blurred background of the bar.
+     * @param recorded If the background has a recorded copy it would draw again.
+     * @return If the recorded copy is drawn again.
+     */
+    public static boolean useRecordedNavigationBarBlur(Drawable blur, boolean recorded) {
+        Integer drawnRequest = navigationBarBlurDrawnRequests.put(blur, navigationBarBlurRequest);
+        return recorded && drawnRequest != null && drawnRequest == navigationBarBlurRequest;
+    }
+
+    /**
+     * Draws again the blur of the bar, a copy moved back by the slide ({@link #drawNavigationBarBlurSource(View, Canvas)}),
+     * which a slide alone does not draw again. Depending on the account, the app keeps the copy it recorded
+     * until the size of the page changes, so the copy is recorded again ({@link #useRecordedNavigationBarBlur(Drawable, boolean)}).
+     * Otherwise, the copy recorded while the bar slid in, moved back by the slide, stays once the bar is in place,
+     * and the blur shows the page below the bar, which is empty.
+     * On Android 12 and 13 the same goes for the views copied into the blur ({@link BlurSourceWatcher}).
+     */
+    private static void drawNavigationBarBlurAgain() {
+        View navigationBar = blurNavigationBarRef.get();
+        if (navigationBar == null) return;
+
+        navigationBarBlurRequest++;
+        navigationBar.invalidate();
     }
 
     /**
@@ -597,7 +792,7 @@ public final class NavigationBarPatch {
         // The room is still removed if the bar was hidden again before it had slid in.
         if (pageRoomViewRef.get() != null) return;
 
-        for (View view = list; view != null; view = view.getParent() instanceof View parent ? parent : null) {
+        for (View view = list; view != null; view = ViewParents.parentOf(view)) {
             if (view.getId() != paneFragmentContainerId) continue;
 
             final int padding = view.getPaddingBottom();
@@ -642,6 +837,19 @@ public final class NavigationBarPatch {
         // The navigation bar of a recreated activity is shown.
         if (bottomBarContainerRef.get() != view) {
             showNavigationBarHiddenOnScroll();
+            if (HIDE_NAVIGATION_BAR_ON_SCROLL) {
+                // Opening or closing a page shows the navigation bar again, as the app does, because
+                // the page shown next can be at its top, where it cannot scroll up.
+                // Closing a page does not lay out the pages again.
+                view.getViewTreeObserver().addOnPreDrawListener(() -> {
+                    if (!navigationBarHiddenOnScroll) return true;
+                    View list = hiddenOnScrollListRef.get();
+                    if (list == null || !list.isShown()) {
+                        showNavigationBarHiddenOnScroll();
+                    }
+                    return true;
+                });
+            }
         }
         bottomBarContainerRef = new WeakReference<>(view);
         Utils.hideViewUnderCondition(HIDE_NAVIGATION_BAR, view);
@@ -949,26 +1157,187 @@ public final class NavigationBarPatch {
     }
 
     /**
+     * The room for the navigation bar the app gave each pane on the side of a two pane page.
+     */
+    private static final Map<View, Integer> sidePaneRooms = new WeakHashMap<>();
+
+    /**
      * Injection point.
      * <p>
-     * The blurred background of the navigation bar draws a copy of the watch layout, so the player
-     * surface is drawn twice in every frame, at two positions. Android 12 and 13 send the two
-     * positions to the surface from two threads at the same time, and the app crashes while
-     * the player moves, such as when it is slowly dragged down to the miniplayer
-     * (<a href="https://github.com/MorpheApp/morphe-patches/pull/3684#issuecomment-6322984709">...</a>).
-     * With {@link NavigationBarStyle#TRANSPARENT} and {@link NavigationBarStyle#OPAQUE} the copy
-     * is not drawn either, so the bar keeps its translucent color, without the blur.
+     * On a page with two panes, such as the subscriptions on a tablet, the pane on the side is given
+     * the room for the navigation bar as bottom padding, so its list ends above the bar, and the room
+     * beside the bar is left empty (<a href="https://github.com/MorpheApp/morphe-patches/issues/5911">...</a>).
+     * With the pages laid out behind the navigation bar, the room is given to the list instead,
+     * which draws into its padding, as the feed beside it. The list is created later, and the app
+     * also sets the padding when the room changes, so the room is moved whenever the pane is laid out.
+     *
+     * @return The bottom padding of the pane.
+     */
+    public static int getSidePaneBottomPadding(@Nullable View pane, int room) {
+        if (!translucentNavigationBarBackgroundForced || pane == null) {
+            return room;
+        }
+        try {
+            if (sidePaneRooms.put(pane, room) == null) {
+                // A padding set while the pane is laid out is only used in the next layout, so it is set right after.
+                pane.addOnLayoutChangeListener((view, left, top, right, bottom,
+                                                oldLeft, oldTop, oldRight, oldBottom) -> view.post(() -> {
+                    try {
+                        moveSidePaneRoom(view);
+                    } catch (Exception ex) {
+                        Logger.printException(() -> "moveSidePaneRoom failure", ex);
+                    }
+                }));
+            }
+            moveSidePaneRoom(pane);
+            return 0;
+        } catch (Exception ex) {
+            Logger.printException(() -> "getSidePaneBottomPadding failure", ex);
+            return room;
+        }
+    }
+
+    private static void moveSidePaneRoom(View pane) {
+        // The app also sets the padding of the pane when the room changes.
+        final int padding = pane.getPaddingBottom();
+        if (padding != 0) {
+            sidePaneRooms.put(pane, padding);
+            pane.setPadding(pane.getPaddingLeft(), pane.getPaddingTop(), pane.getPaddingRight(), 0);
+        }
+
+        Integer room = sidePaneRooms.get(pane);
+        if (room != null && ViewTree.find(pane, view -> view instanceof RecyclerView) instanceof RecyclerView list
+                && list.getPaddingBottom() != room) {
+            list.setClipToPadding(false);
+            list.setPadding(list.getPaddingLeft(), list.getPaddingTop(), list.getPaddingRight(), room);
+        }
+    }
+
+    /**
+     * The blurred background of the navigation bar draws a copy of the watch layout. Android 12 and 13
+     * crash if the player surface is drawn there too, as the two positions of the surface are sent to it
+     * from two threads at the same time while the player moves
+     * (<a href="https://github.com/MorpheApp/morphe-patches/pull/3684#issuecomment-6322984709">...</a>),
+     * so the copy is drawn without the surface ({@link #drawNavigationBarBlurSource(View, Canvas)}).
+     */
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.S)
+    private static final boolean BLUR_WITHOUT_SURFACES = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE;
+
+    /**
+     * The navigation bar, which draws the blur again while it slides on scroll,
+     * and on Android 12 and 13 when the copied views change.
+     */
+    private static WeakReference<View> blurNavigationBarRef = new WeakReference<>(null);
+
+    /**
+     * The view the blur is a copy of. Android 12 and 13 only.
+     */
+    private static WeakReference<View> blurSourceRef = new WeakReference<>(null);
+
+    /**
+     * Injection point.
+     * <p>
+     * With {@link NavigationBarStyle#TRANSPARENT} and {@link NavigationBarStyle#OPAQUE} the copy of the
+     * watch layout is not drawn, so the bar keeps its translucent color, without the blur. On Android 12
+     * and 13 it is also left out while the player slides or covers the bar, where it can still crash the app,
+     * and while another backdrop is recording the window so the blur node of the bar is not recorded empty.
      *
      * @param hardwareAccelerated If the canvas is hardware accelerated, which the blur is drawn for.
      */
     public static boolean useNavigationBarBlur(boolean hardwareAccelerated) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            return false;
+        return hardwareAccelerated && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                && !(translucentNavigationBarBackgroundForced
+                && (NAVIGATION_BAR_STYLE == NavigationBarStyle.TRANSPARENT
+                || NAVIGATION_BAR_STYLE == NavigationBarStyle.OPAQUE))
+                && !(BLUR_WITHOUT_SURFACES && (isPlayerMovingOrCoveringBar() || GlassBackdrop.isRecording()));
+    }
+
+    private static boolean isPlayerMovingOrCoveringBar() {
+        PlayerType type = PlayerType.getCurrent();
+        return !type.isNoneHiddenOrMinimized() && type != PlayerType.INLINE_MINIMAL;
+    }
+
+    /**
+     * Injection point.
+     * <p>
+     * Draws the watch layout into the blurred background of the navigation bar. On Android 12 and 13
+     * it is drawn without the videos ({@link GlassBackdrop#drawWithoutSurfaceViews(Canvas, View)}).
+     * The views around the player are then copied instead of referenced, so the bar is drawn again
+     * when they change ({@link BlurSourceWatcher}).
+     */
+    public static void drawNavigationBarBlurSource(View source, Canvas canvas) {
+        // The app places the copy for the laid out bar, so while the bar slides on scroll the copy is
+        // moved back by the slide. Otherwise, the player surface drawn in the copy is moved with the bar.
+        View container = bottomBarContainerRef.get();
+        final float slide = container == null ? 0 : container.getTranslationY();
+        final int saveCount = canvas.save();
+        canvas.translate(0, -slide);
+
+        try {
+            if (!BLUR_WITHOUT_SURFACES) {
+                source.draw(canvas);
+                return;
+            }
+
+            // The watch layout holds glass views that draw a blurred copy of the page.
+            // Inside such a copy, the blur of the bar is left out.
+            if (GlassBackdrop.isRecording()) return;
+
+            if (blurSourceRef.get() != source) {
+                blurSourceRef = new WeakReference<>(source);
+                source.getViewTreeObserver().addOnPreDrawListener(new BlurSourceWatcher(source));
+            }
+            GlassBackdrop.drawWithoutSurfaceViews(canvas, source);
+        } catch (Exception ex) {
+            Logger.printException(() -> "drawNavigationBarBlurSource failure", ex);
+        } finally {
+            canvas.restoreToCount(saveCount);
+        }
+    }
+
+    /**
+     * Draws the navigation bar again when the views copied into its blur change, or when the blur
+     * was left out while the player moved. Android 12 and 13 only.
+     */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private static final class BlurSourceWatcher implements ViewTreeObserver.OnPreDrawListener {
+        private final WeakReference<View> sourceRef;
+        private boolean blurDrawn;
+        private int drawnStateHash;
+
+        BlurSourceWatcher(View source) {
+            sourceRef = new WeakReference<>(source);
         }
 
-        return hardwareAccelerated && !(translucentNavigationBarBackgroundForced
-                && (NAVIGATION_BAR_STYLE == NavigationBarStyle.TRANSPARENT
-                || NAVIGATION_BAR_STYLE == NavigationBarStyle.OPAQUE));
+        @Override
+        public boolean onPreDraw() {
+            try {
+                View source = sourceRef.get();
+                if (source == null) return true;
+                if (blurSourceRef.get() != source) {
+                    source.getViewTreeObserver().removeOnPreDrawListener(this);
+                    return true;
+                }
+
+                View navigationBar = blurNavigationBarRef.get();
+                if (navigationBar == null || !navigationBar.isShown() || isPlayerMovingOrCoveringBar()) {
+                    blurDrawn = false;
+                    return true;
+                }
+
+                final int hash = GlassBackdrop.copiedStateHash(source);
+                if (!blurDrawn || hash != drawnStateHash) {
+                    blurDrawn = true;
+                    drawnStateHash = hash;
+                    // Invalidating the bar alone draws again the old copy the app may keep.
+                    drawNavigationBarBlurAgain();
+                }
+            } catch (Exception ex) {
+                Logger.printException(() -> "BlurSourceWatcher onPreDraw failure", ex);
+            }
+            return true;
+        }
     }
 
     public static int getKeyboardMargin(int original) {
@@ -1145,21 +1514,29 @@ public final class NavigationBarPatch {
      * so with the navigation bar hidden that room is left out ({@link #getShortsPlayerBottomRoom(int)}),
      * and the Shorts player always ends a slight room above the system navigation buttons,
      * or the seekbar thumb at the bottom of the Shorts player overlaps them.
+     * <p>
+     * The layout of the Shorts player can end above the system navigation buttons, while the room the Shorts
+     * player reserves below itself is the height of a navigation bar that covers them. The room for the buttons
+     * is then added twice, see {@link #fixShortsPlayerBottomMargin(View, View, int[])}.
      *
      * @param shortsFragmentLayout The layout of the Shorts player fragment.
      */
     public static void setShortsPlayerBottomInset(View shortsFragmentLayout) {
-        if (!SETS_SHORTS_PLAYER_BOTTOM_ROOM) {
-            return;
-        }
-
         try {
+            // The bottom margin last set, and the margin of the app it replaced.
+            final int[] fixedMargin = {-1, 0};
             shortsFragmentLayout.addOnLayoutChangeListener((view, left, top, right, bottom,
                                                             oldLeft, oldTop, oldRight, oldBottom) -> {
                 try {
-                    WindowInsets insets = view.getRootWindowInsets();
                     View shortsPlayerContainer = view.findViewById(shortsPlayerContainerId);
-                    if (insets == null || shortsPlayerContainer == null) return;
+                    if (shortsPlayerContainer == null) return;
+
+                    fixShortsPlayerBottomMargin(view, shortsPlayerContainer, fixedMargin);
+
+                    if (!SETS_SHORTS_PLAYER_BOTTOM_ROOM) return;
+
+                    WindowInsets insets = view.getRootWindowInsets();
+                    if (insets == null) return;
 
                     // The window can already end above the system navigation buttons, such as
                     // without the translucent navigation bar, so only the room still missing
@@ -1194,6 +1571,55 @@ public final class NavigationBarPatch {
     }
 
     /**
+     * Leaves out of the bottom margin of the Shorts player what is not needed to end it at the navigation bar,
+     * or an empty band the height of the system navigation buttons is shown between the two
+     * (<a href="https://github.com/MorpheApp/morphe-patches/issues/6712">...</a>).
+     * With the navigation bar hidden in the Shorts player, the margin is left out completely.
+     *
+     * @param fixedMargin The bottom margin last set here, and the margin of the app it replaced.
+     */
+    private static void fixShortsPlayerBottomMargin(View shortsFragmentLayout, View shortsPlayerContainer,
+                                                    int[] fixedMargin) {
+        if (!(shortsPlayerContainer.getLayoutParams() instanceof ViewGroup.MarginLayoutParams params)) {
+            return;
+        }
+        // The app sets the margin again only if the room it reserves changes.
+        final int appMargin = params.bottomMargin == fixedMargin[0] ? fixedMargin[1] : params.bottomMargin;
+        if (appMargin <= 0) {
+            return;
+        }
+
+        final int margin;
+        if (SETS_SHORTS_PLAYER_BOTTOM_ROOM) {
+            margin = 0;
+        } else {
+            View navigationBar = shortsFragmentLayout.getRootView().findViewById(bottomBarContainerId);
+            if (navigationBar == null || !navigationBar.isShown() || navigationBar.getHeight() == 0) {
+                return;
+            }
+            int[] location = new int[2];
+            navigationBar.getLocationInWindow(location);
+            final int navigationBarTop = location[1] - (int) navigationBar.getTranslationY();
+            shortsFragmentLayout.getLocationInWindow(location);
+            final int layoutBottom = location[1] + shortsFragmentLayout.getHeight();
+            final int roomBelowLayout = shortsFragmentLayout.getRootView().getHeight() - layoutBottom;
+            // Only the room that is already below the layout can be counted twice.
+            final int extraRoom = Math.min(roomBelowLayout, navigationBarTop - (layoutBottom - appMargin));
+            margin = appMargin - Math.max(0, Math.min(appMargin, extraRoom));
+        }
+
+        fixedMargin[0] = margin;
+        fixedMargin[1] = appMargin;
+        if (params.bottomMargin != margin) {
+            Logger.printDebug(() -> "Shorts player bottom margin: " + margin + " (app: " + appMargin + ")");
+            shortsPlayerContainer.post(() -> {
+                params.bottomMargin = margin;
+                shortsPlayerContainer.setLayoutParams(params);
+            });
+        }
+    }
+
+    /**
      * Injection point.
      *
      * @param original The room the Shorts player reserves below itself for the navigation bar.
@@ -1224,6 +1650,9 @@ public final class NavigationBarPatch {
      * Called whenever the navigation bar is measured.
      */
     public static int getNavigationBarHeightMeasureSpec(View navigationBar, int heightMeasureSpec) {
+        if (blurNavigationBarRef.get() != navigationBar) {
+            blurNavigationBarRef = new WeakReference<>(navigationBar);
+        }
         return YouTubeGlassNavigationBar.getHeightMeasureSpec(navigationBar, heightMeasureSpec);
     }
 
@@ -1305,7 +1734,8 @@ public final class NavigationBarPatch {
     private static volatile WeakReference<View> settingsTabRef = new WeakReference<>(null);
 
     // 'You' button account switcher
-    private static final boolean YOU_BUTTON_ACCOUNT_SWITCHER = Settings.YOU_BUTTON_ACCOUNT_SWITCHER.get();
+    private static final boolean YOU_BUTTON_ACCOUNT_SWITCHER = Settings.YOU_BUTTON_ACCOUNT_SWITCHER.get()
+            && Settings.YOU_BUTTON_ACCOUNT_SWITCHER.isAvailable();
 
     /**
      * The server rejects the request of versions before 21.35 for the content of the lite account
@@ -1379,7 +1809,9 @@ public final class NavigationBarPatch {
     private static void openAccountSwitcher(View view) {
         try {
             SignInEndpoint.Builder signInEndpoint = SignInEndpoint.newBuilder();
-            if (USE_LITE_ACCOUNT_SWITCHER) {
+            // Some versions open the lite account switcher in incognito too, with the rows of a
+            // signed in account, instead of the incognito sheet. Newer versions check it themselves.
+            if (USE_LITE_ACCOUNT_SWITCHER && !AuthUtils.isIncognito()) {
                 signInEndpoint.setUseAccountSwitcher(true);
             }
             byte[] command = NavigationEndpoint.newBuilder()
@@ -1397,15 +1829,22 @@ public final class NavigationBarPatch {
         }
     }
 
+    /**
+     * @return If the touch is on a button whose long press is handled here.
+     */
+    public static boolean hasTabLongPress(View navigationBar, MotionEvent event) {
+        return getLongPressTab(navigationBar, event) != null;
+    }
+
     @Nullable
-    private static View getLongPressTab(MotionEvent event) {
+    private static View getLongPressTab(View navigationBar, MotionEvent event) {
         if (SHOW_SETTINGS_BUTTON) {
             View tab = settingsTabRef.get();
-            if (tab != null && isTouchInView(event, tab)) return tab;
+            if (tab != null && NavigationBar.isTouchInView(navigationBar, event, tab)) return tab;
         }
         if (YOU_BUTTON_ACCOUNT_SWITCHER) {
             View tab = youTabRef.get();
-            if (tab != null && isTouchInView(event, tab)) return tab;
+            if (tab != null && NavigationBar.isTouchInView(navigationBar, event, tab)) return tab;
         }
         return null;
     }
@@ -1418,9 +1857,24 @@ public final class NavigationBarPatch {
      * turned off with a feature flag, and then a long press ends as a tap. The long press of the buttons
      * is found here instead, and the touch that ends it is changed to a cancel, so the button is not tapped.
      *
-     * @return The touch the navigation bar handles.
+     * @return The touch the navigation bar handles, or null if the touch is handled and the navigation bar
+     *         does not get it.
      */
-    public static MotionEvent navigationBarTouched(MotionEvent event) {
+    @Nullable
+    public static MotionEvent navigationBarTouched(View navigationBar, MotionEvent event) {
+        if (LiquidGlassSettings.isNavbarActive()) {
+            // The touches of the liquid glass search button and tab lens.
+            MotionEvent filtered = LiquidGlassNavBar.onNavigationBarTouch(navigationBar, event);
+            if (filtered != event) {
+                if (filtered == null || filtered.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+                    cancelTabLongPress();
+                    touchedTabRef = new WeakReference<>(null);
+                    tabLongPressed = false;
+                }
+                return filtered;
+            }
+        }
+
         if (!SHOW_SETTINGS_BUTTON && !YOU_BUTTON_ACCOUNT_SWITCHER) return event;
 
         try {
@@ -1428,7 +1882,7 @@ public final class NavigationBarPatch {
                 case MotionEvent.ACTION_DOWN -> {
                     cancelTabLongPress();
                     tabLongPressed = false;
-                    View tab = getLongPressTab(event);
+                    View tab = getLongPressTab(navigationBar, event);
                     touchedTabRef = new WeakReference<>(tab);
                     if (tab != null) {
                         tabTouchX = event.getRawX();
@@ -1480,22 +1934,136 @@ public final class NavigationBarPatch {
         }
     }
 
-    private static boolean isTouchInView(MotionEvent event, View view) {
-        if (!view.isShown()) return false;
-        int[] location = new int[2];
-        view.getLocationOnScreen(location);
-        final float x = event.getRawX();
-        final float y = event.getRawY();
-        return x >= location[0] && x < location[0] + view.getWidth()
-                && y >= location[1] && y < location[1] + view.getHeight();
-    }
-
     private static final boolean SHOW_WATCH_LATER_BUTTON = Settings.SHOW_WATCH_LATER_BUTTON.get();
     public static final String WATCH_LATER_PIVOT_IDENTIFIER = "morphe_watch_later";
     private static final String WATCH_LATER_BROWSE_ID = "VLWL";
 
     @Nullable
     private static Object pivotBarWatchLaterRenderer = null;
+
+    private static final boolean SHOW_DOWNLOADS_BUTTON = Settings.SHOW_DOWNLOADS_BUTTON.get();
+    public static final String DOWNLOADS_PIVOT_IDENTIFIER = "morphe_downloads";
+
+    @Nullable
+    private static Object pivotBarDownloadsRenderer = null;
+
+    private static final boolean SHOW_HISTORY_BUTTON = Settings.SHOW_HISTORY_BUTTON.get();
+    public static final String HISTORY_PIVOT_IDENTIFIER = "morphe_history";
+    private static final String HISTORY_BROWSE_ID = "FEhistory";
+
+    @Nullable
+    private static Object pivotBarHistoryRenderer = null;
+
+    private static NavigationEndpoint browseEndpoint(String browseId) {
+        return NavigationEndpoint.newBuilder()
+                .setBrowseEndpoint(BrowseEndpoint.newBuilder().setBrowseId(browseId))
+                .build();
+    }
+
+    private static NavigationEndpoint downloadsEndpoint() {
+        // A FEdownloads browse request goes to the server and fails offline.
+        // Use the same local library command as the You tab.
+        return NavigationEndpoint.newBuilder()
+                .setDownloadsEndpoint(DownloadsEndpoint.newBuilder().setMorpheNavigationButton(true))
+                .build();
+    }
+
+    /**
+     * Injection point.
+     * <p>
+     * The app selects the 'You' button for every page that shows the local downloads library.
+     * The added Downloads button is selected instead, but only if the page was opened with it
+     * and not from the 'You' tab, a snackbar or a notification.
+     *
+     * @param pivotIdentifier Pivot identifier of the 'You' button.
+     * @param endpoint        NavigationEndpoint the page was opened with.
+     * @return Pivot identifier of the navigation button to select.
+     */
+    public static String getDownloadsPivotIdentifier(String pivotIdentifier, MessageLite endpoint) {
+        if (!SHOW_DOWNLOADS_BUTTON) return pivotIdentifier;
+
+        try {
+            if (NavigationEndpoint.parseFrom(endpoint.toByteArray())
+                    .getDownloadsEndpoint().getMorpheNavigationButton()) {
+                return DOWNLOADS_PIVOT_IDENTIFIER;
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "getDownloadsPivotIdentifier failure", ex);
+        }
+
+        return pivotIdentifier;
+    }
+
+    @Nullable
+    private static Object createNavigationButton(PivotBarItemRenderer renderer, String id,
+                                             NavigationEndpoint endpoint, String label, YTIconType icon)
+            throws InvalidProtocolBufferException {
+        byte[] item = renderer.toBuilder()
+                .setPivotIdentifier(id)
+                .setNavigationEndpoint(endpoint)
+                .setAccessibility(Accessibility.newBuilder()
+                        .setAccessibilityData(AccessibilityData.newBuilder().setLabel(label)))
+                .setTitle(Title.newBuilder().setRuns(Runs.newBuilder().setText(label)))
+                .setIcon(Icon.newBuilder().setYtIconType(icon))
+                .clearTargetId()
+                .build().toByteArray();
+
+        // The tracking params and thumbnail belong to the home button.
+        var itemBytes = PivotBarItemRendererBytes.parseFrom(item).toBuilder()
+                .clearTrackingParams()
+                .clearThumbnail()
+                .setNavigationType(NavigationType.PIVOT_BAR_NAVIGATION_TYPE_SELECT_TAB_VALUE)
+                .build().toByteString();
+
+        return buildPivotBarItem(PivotBarItemBytes.newBuilder()
+                .setPivotBarItemRenderer(itemBytes)
+                .build().toByteArray());
+    }
+
+    @Nullable
+    private static Object createNavigationButton(PivotBarIconOnlyItemRendererBytes renderer, String id,
+                                             NavigationEndpoint endpoint, String label, YTIconType icon) {
+        // The tracking params and thumbnail belong to the home button.
+        return buildPivotBarItem(PivotBarItemBytes.newBuilder()
+                .setPivotBarIconOnlyItemRenderer(renderer.toBuilder()
+                        .setPivotIdentifier(id)
+                        .setNavigationEndpoint(endpoint.toByteString())
+                        .setAccessibility(Title.newBuilder()
+                                .setRuns(Runs.newBuilder().setText(label)))
+                        .setIcon(Icon.newBuilder().setYtIconType(icon)
+                                .build().toByteString())
+                        .clearTargetId()
+                        .clearTrackingParams()
+                        .clearThumbnail()
+                        .setNavigationType(NavigationType.PIVOT_BAR_NAVIGATION_TYPE_SELECT_TAB_VALUE)
+                        .build().toByteString())
+                .build().toByteArray());
+    }
+
+    private interface NavigationButtonFactory {
+        @Nullable
+        Object create(String id, NavigationEndpoint endpoint, String label, YTIconType icon)
+                throws InvalidProtocolBufferException;
+    }
+
+    /**
+     * Creates the additional navigation buttons that open a page of the app.
+     */
+    private static void createPageButtons(NavigationButtonFactory factory) throws InvalidProtocolBufferException {
+        if (SHOW_WATCH_LATER_BUTTON) {
+            // The Cairo icon has no drawable in some app versions.
+            pivotBarWatchLaterRenderer = factory.create(WATCH_LATER_PIVOT_IDENTIFIER,
+                    browseEndpoint(WATCH_LATER_BROWSE_ID), str("morphe_watch_later"), YTIconType.WATCH_LATER);
+        }
+        if (SHOW_DOWNLOADS_BUTTON) {
+            pivotBarDownloadsRenderer = factory.create(DOWNLOADS_PIVOT_IDENTIFIER,
+                    downloadsEndpoint(), str("morphe_navigation_downloads"), YTIconType.OFFLINE_DOWNLOAD);
+        }
+        if (SHOW_HISTORY_BUTTON) {
+            pivotBarHistoryRenderer = factory.create(HISTORY_PIVOT_IDENTIFIER,
+                    browseEndpoint(HISTORY_BROWSE_ID), str("morphe_navigation_history"), YTIconType.WATCH_HISTORY);
+        }
+    }
 
     private static final View.OnClickListener openSearchBarOnClickListener = v -> {
         if (NavigationBar.isSearchBarActive() && searchQueryRef.get() != null) {
@@ -1515,12 +2083,31 @@ public final class NavigationBarPatch {
     };
 
     /**
+     * Opens the search, as the search button of the navigation bar does.
+     */
+    public static void openSearch(View view) {
+        openSearchBarOnClickListener.onClick(view);
+    }
+
+    static final int SEARCH_EDIT_TEXT = ResourceUtils.getIdIdentifier("search_edit_text");
+
+    /**
+     * Injection point.
+     * <p>
+     * The search page, where the query is typed, is made again every time it is opened,
+     * and it shows the last query in its text field.
+     */
+    public static String getOpenedSearchQuery(String query) {
+        return Settings.CLEAR_SEARCH_ON_OPEN.get() ? "" : query;
+    }
+
+    /**
      * Injection point.
      *
      * @param searchQuery The text view of the search query shown in the search results.
      */
     public static void searchQueryViewLoaded(TextView searchQuery) {
-        if (SHOW_SEARCH_BUTTON) {
+        if (SHOW_SEARCH_BUTTON || LiquidGlassSettings.isDetachedSearchActive()) {
             searchQueryRef = new WeakReference<>(searchQuery);
         }
     }
@@ -1532,7 +2119,7 @@ public final class NavigationBarPatch {
      * @param listener    OnClickListener for topBar buttons (Create, Notification, Search, Settings).
      */
     public static void setSearchBarOnClickListener(MessageLite messageLite, View.OnClickListener listener) {
-        if (SHOW_SEARCH_BUTTON) {
+        if (SHOW_SEARCH_BUTTON || LiquidGlassSettings.isDetachedSearchActive()) {
             try {
                 var buttonRenderer = ButtonRenderer.parseFrom(messageLite.toByteArray());
                 if (buttonRenderer.hasIcon()) {
@@ -1552,59 +2139,19 @@ public final class NavigationBarPatch {
     /**
      * Order of the navigation buttons, as their pivot identifiers. Empty to keep the order of the server.
      */
-    private static final List<String> NAVIGATION_BUTTONS_ORDER = Settings.NAVIGATION_BUTTONS_ORDER.get().isEmpty()
-            ? Collections.emptyList()
-            : Arrays.asList(Settings.NAVIGATION_BUTTONS_ORDER.get().split(","));
+    private static final List<String> NAVIGATION_BUTTONS_ORDER = ButtonsOrder.parseOrder(Settings.NAVIGATION_BUTTONS_ORDER);
 
     /**
      * Navigation buttons seen in the navigation bar, as id and label, in the order they were seen.
      * Synchronized on itself.
      */
     public static final Map<String, String> discoveredNavigationButtons =
-            loadDiscoveredButtons(Settings.NAVIGATION_BUTTONS_DISCOVERED);
+            ButtonsOrder.loadDiscovered(Settings.NAVIGATION_BUTTONS_DISCOVERED);
 
     /**
      * Ids of the navigation buttons of the last navigation bar, in their order.
      */
     public static volatile List<String> navigationButtons = Collections.emptyList();
-
-    private static Map<String, String> loadDiscoveredButtons(StringSetting setting) {
-        Map<String, String> buttons = new LinkedHashMap<>();
-        if (setting.get().isEmpty()) return buttons;
-
-        try {
-            JSONArray array = new JSONArray(setting.get());
-            for (int i = 0, length = array.length(); i < length; i++) {
-                JSONObject button = array.getJSONObject(i);
-                buttons.put(button.getString("id"), button.getString("label"));
-            }
-        } catch (Exception ex) {
-            Logger.printException(() -> "loadDiscoveredButtons failure", ex);
-        }
-        return buttons;
-    }
-
-    /**
-     * Saves a button that is seen for the first time, or whose label changed,
-     * so the order setting can show it.
-     * The caller holds the lock of {@code buttons}, which the settings also lock to read it.
-     */
-    private static void discoverButton(StringSetting setting, Map<String, String> buttons,
-                                       String id, @Nullable String label) {
-        if (label == null || label.isEmpty()) label = id;
-        if (label.equals(buttons.get(id))) return;
-        buttons.put(id, label);
-
-        try {
-            JSONArray array = new JSONArray();
-            for (Map.Entry<String, String> button : buttons.entrySet()) {
-                array.put(new JSONObject().put("id", button.getKey()).put("label", button.getValue()));
-            }
-            setting.save(array.toString());
-        } catch (Exception ex) {
-            Logger.printException(() -> "discoverButton failure", ex);
-        }
-    }
 
     /**
      * Injection point.
@@ -1622,6 +2169,12 @@ public final class NavigationBarPatch {
         if (SHOW_WATCH_LATER_BUTTON && pivotBarWatchLaterRenderer != null) {
             newList.add(index++, pivotBarWatchLaterRenderer);
         }
+        if (SHOW_DOWNLOADS_BUTTON && pivotBarDownloadsRenderer != null) {
+            newList.add(index++, pivotBarDownloadsRenderer);
+        }
+        if (SHOW_HISTORY_BUTTON && pivotBarHistoryRenderer != null) {
+            newList.add(index++, pivotBarHistoryRenderer);
+        }
         if (SHOW_SEARCH_BUTTON && pivotBarRenderer != null) {
             newList.add(index++, pivotBarRenderer);
         }
@@ -1635,49 +2188,24 @@ public final class NavigationBarPatch {
             if (info == null || info.id().isEmpty()) continue;
 
             ids[i] = info.id();
-            synchronized (discoveredNavigationButtons) {
-                discoverButton(Settings.NAVIGATION_BUTTONS_DISCOVERED, discoveredNavigationButtons, info.id(), info.label());
-            }
+            ButtonsOrder.discover(Settings.NAVIGATION_BUTTONS_DISCOVERED, discoveredNavigationButtons, info.id(), info.label());
         }
 
-        // The buttons in the order setting are sorted in the positions they take in the list.
-        // Other buttons, such as the buttons of other patches, stay in their position.
-        List<Integer> positions = new ArrayList<>(ids.length);
-        for (int i = 0; i < ids.length; i++) {
-            if (ids[i] != null && NAVIGATION_BUTTONS_ORDER.contains(ids[i])) {
-                positions.add(i);
-            }
-        }
-        if (!positions.isEmpty()) {
-            List<Integer> sortedPositions = new ArrayList<>(positions);
-            sortedPositions.sort(Comparator.comparingInt(i -> NAVIGATION_BUTTONS_ORDER.indexOf(ids[i])));
-
-            List<Object> items = new ArrayList<>(newList);
-            String[] originalIds = ids.clone();
-            for (int i = 0, count = positions.size(); i < count; i++) {
-                newList.set(positions.get(i), items.get(sortedPositions.get(i)));
-                ids[positions.get(i)] = originalIds[sortedPositions.get(i)];
-            }
-        }
-
-        List<String> buttons = new ArrayList<>(ids.length);
-        for (String id : ids) {
-            if (id != null) buttons.add(id);
-        }
-        navigationButtons = buttons;
+        navigationButtons = ButtonsOrder.sort(newList, ids, NAVIGATION_BUTTONS_ORDER);
 
         return newList;
     }
 
     /**
      * Injection point.
-     * Creates the Search, Settings and Watch later buttons from the home button.
+     * Creates the additional navigation buttons from the home button.
      * The buttons are created with the factory of the app, so the app reads their own pivot identifier.
      *
      * @param messageLite MessageLite class of PivotBarItemRenderer.
      */
     public static void createPivotBarItems(MessageLite messageLite) {
-        if (!SHOW_SEARCH_BUTTON && !SHOW_SETTINGS_BUTTON && !SHOW_WATCH_LATER_BUTTON) return;
+        if (!SHOW_SEARCH_BUTTON && !SHOW_SETTINGS_BUTTON && !SHOW_WATCH_LATER_BUTTON
+                && !SHOW_DOWNLOADS_BUTTON && !SHOW_HISTORY_BUTTON) return;
 
         try {
             var renderer = PivotBarItemRenderer.parseFrom(messageLite.toByteArray());
@@ -1710,31 +2238,8 @@ public final class NavigationBarPatch {
                         .build().toByteArray());
             }
 
-            if (SHOW_WATCH_LATER_BUTTON) {
-                String label = str("morphe_watch_later_navigation_label");
-                byte[] watchLaterRenderer = renderer.toBuilder()
-                        .setPivotIdentifier(WATCH_LATER_PIVOT_IDENTIFIER)
-                        .setNavigationEndpoint(NavigationEndpoint.newBuilder()
-                                .setBrowseEndpoint(BrowseEndpoint.newBuilder().setBrowseId(WATCH_LATER_BROWSE_ID)))
-                        .setAccessibility(Accessibility.newBuilder()
-                                .setAccessibilityData(AccessibilityData.newBuilder().setLabel(label)))
-                        .setTitle(Title.newBuilder().setRuns(Runs.newBuilder().setText(label)))
-                        // The Cairo icon has no drawable in some app versions.
-                        .setIcon(Icon.newBuilder().setYtIconType(YTIconType.WATCH_LATER))
-                        .clearTargetId()
-                        .build().toByteArray();
-
-                // The tracking params and thumbnail belong to the home button.
-                var watchLaterRendererBytes = PivotBarItemRendererBytes.parseFrom(watchLaterRenderer).toBuilder()
-                        .clearTrackingParams()
-                        .clearThumbnail()
-                        .setNavigationType(NavigationType.PIVOT_BAR_NAVIGATION_TYPE_SELECT_TAB_VALUE)
-                        .build().toByteString();
-
-                pivotBarWatchLaterRenderer = buildPivotBarItem(PivotBarItemBytes.newBuilder()
-                        .setPivotBarItemRenderer(watchLaterRendererBytes)
-                        .build().toByteArray());
-            }
+            createPageButtons((id, endpoint, label, icon)
+                    -> createNavigationButton(renderer, id, endpoint, label, icon));
         } catch (Exception ex) {
             Logger.printException(() -> "createPivotBarItems failure", ex);
         }
@@ -1742,13 +2247,14 @@ public final class NavigationBarPatch {
 
     /**
      * Injection point.
-     * Creates the Search, Settings and Watch later buttons from the home button of the A/B layout without labels,
+     * Creates the additional navigation buttons from the home button of the A/B layout without labels,
      * if its buttons are not converted to buttons with labels, so the buttons have no label either.
      *
      * @param messageLite MessageLite class of PivotBarIconOnlyItemRenderer.
      */
     public static void createIconOnlyPivotBarItems(MessageLite messageLite) {
-        if (!SHOW_SEARCH_BUTTON && !SHOW_SETTINGS_BUTTON && !SHOW_WATCH_LATER_BUTTON) return;
+        if (!SHOW_SEARCH_BUTTON && !SHOW_SETTINGS_BUTTON && !SHOW_WATCH_LATER_BUTTON
+                && !SHOW_DOWNLOADS_BUTTON && !SHOW_HISTORY_BUTTON) return;
 
         try {
             var renderer = PivotBarIconOnlyItemRendererBytes.parseFrom(messageLite.toByteArray());
@@ -1780,26 +2286,8 @@ public final class NavigationBarPatch {
                         .build().toByteArray());
             }
 
-            if (SHOW_WATCH_LATER_BUTTON) {
-                // The tracking params and thumbnail belong to the home button.
-                pivotBarWatchLaterRenderer = buildPivotBarItem(PivotBarItemBytes.newBuilder()
-                        .setPivotBarIconOnlyItemRenderer(renderer.toBuilder()
-                                .setPivotIdentifier(WATCH_LATER_PIVOT_IDENTIFIER)
-                                .setNavigationEndpoint(NavigationEndpoint.newBuilder()
-                                        .setBrowseEndpoint(BrowseEndpoint.newBuilder().setBrowseId(WATCH_LATER_BROWSE_ID))
-                                        .build().toByteString())
-                                .setAccessibility(Title.newBuilder()
-                                        .setRuns(Runs.newBuilder().setText(str("morphe_watch_later_navigation_label"))))
-                                // The Cairo icon has no drawable in some app versions.
-                                .setIcon(Icon.newBuilder().setYtIconType(YTIconType.WATCH_LATER)
-                                        .build().toByteString())
-                                .clearTargetId()
-                                .clearTrackingParams()
-                                .clearThumbnail()
-                                .setNavigationType(NavigationType.PIVOT_BAR_NAVIGATION_TYPE_SELECT_TAB_VALUE)
-                                .build().toByteString())
-                        .build().toByteArray());
-            }
+            createPageButtons((id, endpoint, label, icon)
+                    -> createNavigationButton(renderer, id, endpoint, label, icon));
         } catch (Exception ex) {
             Logger.printException(() -> "createIconOnlyPivotBarItems failure", ex);
         }
@@ -1818,18 +2306,46 @@ public final class NavigationBarPatch {
 
     /**
      * Injection point.
-     * The app has no selected icon for the Watch later icon, so the outline icon is shown
-     * when the Watch later button is selected.
+     * Adds the selected icons that are missing from the map of selected navigation icons of the app.
+     * The app has no selected icon for Watch later, and some app versions have none for Downloads and History,
+     * so the outline icon is shown when these buttons are selected.
      */
-    public static <E extends Enum<E>> void setWatchLaterSelectedIcon(EnumMap<E, Integer> icons, E watchLaterIcon) {
+    public static <E extends Enum<E>> void setSelectedNavigationIcons(EnumMap<E, Integer> icons,
+                                                                      E watchLaterIcon,
+                                                                      E downloadsIcon,
+                                                                      E historyIcon) {
         if (SHOW_WATCH_LATER_BUTTON) {
             icons.put(watchLaterIcon, ResourceUtils.getIdentifier(
                     ResourceType.DRAWABLE, "morphe_watch_later_selected"));
+        }
+        if (SHOW_DOWNLOADS_BUTTON) {
+            icons.putIfAbsent(downloadsIcon, ResourceUtils.getIdentifier(
+                    ResourceType.DRAWABLE, "morphe_downloads_selected"));
+        }
+        if (SHOW_HISTORY_BUTTON) {
+            icons.putIfAbsent(historyIcon, ResourceUtils.getIdentifier(
+                    ResourceType.DRAWABLE, "morphe_history_selected"));
         }
     }
 
     // Toolbar
     private static final String CHAT_BUTTON_ENUMS = "MESSAGE_BUBBLE_OVERLAP";
+
+    /**
+     * Page opened by the chat button.
+     */
+    private static final ByteTrieSearch CHAT_BUTTON_BROWSE_ID = new ByteTrieSearch(
+            ByteTrieSearch.convertStringsToBytes("FEconnections_inbox"));
+
+    /**
+     * Path from an element to the model of the top bar of the Shorts player.
+     */
+    private static final int[] SHORTS_TOP_BAR_PATH = {1, 168777401, 5, 413471385, 1, 2188};
+
+    /**
+     * Repeated field of the top bar of the Shorts player with its buttons.
+     */
+    private static final int SHORTS_TOP_BAR_BUTTON_FIELD = 6;
 
     private static final String[] CREATE_BUTTON_ENUMS = {
             "CREATION_ENTRY", // Phone layout.
@@ -1871,23 +2387,29 @@ public final class NavigationBarPatch {
 
     private static final boolean HIDE_TOOLBAR_SEARCH_BUTTON = Settings.HIDE_TOOLBAR_SEARCH_BUTTON.get();
 
+    private static final boolean WIDE_SEARCHBAR_ENABLED = Settings.SEARCHBAR_TYPE.get().isEnabled();
+
     private static final boolean HIDE_TOOLBAR_MICROPHONE_BUTTON = Settings.HIDE_TOOLBAR_MICROPHONE_BUTTON.get();
 
     private static final boolean SHOW_TOOLBAR_SETTINGS_BUTTON = Settings.SHOW_TOOLBAR_SETTINGS_BUTTON.get();
 
     /**
+     * Only hide the app Settings button if a Morphe Settings button remains available.
+     */
+    private static final boolean HIDE_TOOLBAR_SETTINGS_BUTTON = Settings.HIDE_TOOLBAR_SETTINGS_BUTTON.get()
+            && (SHOW_TOOLBAR_SETTINGS_BUTTON || (SHOW_SETTINGS_BUTTON && !HIDE_NAVIGATION_BAR));
+
+    /**
      * Order of the toolbar buttons, as their ids. Empty to keep the order of the server.
      */
-    private static final List<String> TOOLBAR_BUTTONS_ORDER = Settings.TOOLBAR_BUTTONS_ORDER.get().isEmpty()
-            ? Collections.emptyList()
-            : Arrays.asList(Settings.TOOLBAR_BUTTONS_ORDER.get().split(","));
+    private static final List<String> TOOLBAR_BUTTONS_ORDER = ButtonsOrder.parseOrder(Settings.TOOLBAR_BUTTONS_ORDER);
 
     /**
      * Toolbar buttons seen in the toolbars, as id and label, in the order they were seen.
      * Synchronized on itself.
      */
     public static final Map<String, String> discoveredToolbarButtons =
-            loadDiscoveredButtons(Settings.TOOLBAR_BUTTONS_DISCOVERED);
+            ButtonsOrder.loadDiscovered(Settings.TOOLBAR_BUTTONS_DISCOVERED);
 
     /**
      * Ids of the buttons of the last toolbar, in their order.
@@ -1990,7 +2512,7 @@ public final class NavigationBarPatch {
             Object castButton = buttons.get(TOOLBAR_CAST_BUTTON_ID);
             if (castButton == null) return;
 
-            final WeakReference<Object> companionButtonRef;
+            WeakReference<Object> companionButtonRef;
             synchronized (toolbarCompanionButtons) {
                 companionButtonRef = toolbarCompanionButtons.get(castButton);
             }
@@ -2084,6 +2606,39 @@ public final class NavigationBarPatch {
 
     /**
      * Injection point.
+     * <p>
+     * The top bar of the Shorts player is an element and not a toolbar. The button is removed from
+     * the model of the element, which both Litho and RenderNext use.
+     */
+    public static byte[] hideShortsChatButton(byte[] bytes) {
+        try {
+            if (!HIDE_TOOLBAR_CHAT_BUTTON || !CHAT_BUTTON_BROWSE_ID.matches(bytes)) {
+                return bytes;
+            }
+            List<ProtoNode> element = ProtoNode.parseShallow(bytes);
+            List<ProtoNode> topBar = element;
+            for (int fieldNumber : SHORTS_TOP_BAR_PATH) {
+                ProtoNode field = ProtoNode.field(topBar, fieldNumber);
+                topBar = field == null ? null : field.parseChildren();
+            }
+            if (topBar == null) {
+                return bytes;
+            }
+            for (ProtoNode button : new ArrayList<>(topBar)) {
+                if (button.getFieldNumber() == SHORTS_TOP_BAR_BUTTON_FIELD
+                        && button.payloadContains(CHAT_BUTTON_BROWSE_ID)) {
+                    button.remove();
+                }
+            }
+            return ProtoNode.isModified(element) ? ProtoNode.write(element) : bytes;
+        } catch (Exception ex) {
+            Logger.printException(() -> "hideShortsChatButton failure", ex);
+        }
+        return bytes;
+    }
+
+    /**
+     * Injection point.
      */
     public static void hideCreateButton(String enumName, View parentView, ImageView imageView) {
         final boolean shouldHide = HIDE_TOOLBAR_CREATE_BUTTON && Utils.equalsAny(enumName, CREATE_BUTTON_ENUMS);
@@ -2131,7 +2686,7 @@ public final class NavigationBarPatch {
     /**
      * Injection point.
      */
-    public static void setSettingsController(@NonNull SettingsController settingsController) {
+    public static void setSettingsController(SettingsController settingsController) {
         if (SHOW_TOOLBAR_SETTINGS_BUTTON || SHOW_SETTINGS_BUTTON) {
             settingsControllerRef = new WeakReference<>(settingsController);
         }
@@ -2143,16 +2698,8 @@ public final class NavigationBarPatch {
      *
      * @param message Message of the class to parse.
      */
-    @SuppressWarnings("SameReturnValue")
-    private static MessageLite parseWithRegistry(MessageLite message, byte[] bytes, ExtensionRegistryLite registry) {
-        return null; // Modified during patching.
-    }
-
-    /**
-     * @return The extension registry of the app.
-     */
-    @SuppressWarnings("SameReturnValue")
-    private static ExtensionRegistryLite getGeneratedRegistry() {
+    @SuppressWarnings({"SameReturnValue", "unused"})
+    private static MessageLite parseWithRegistry(MessageLite message, byte[] bytes) {
         return null; // Modified during patching.
     }
 
@@ -2228,8 +2775,7 @@ public final class NavigationBarPatch {
                                 .build();
                         buttonRenderer = parseWithRegistry(buttonRenderer, renderer.toBuilder()
                                         .setNavigationEndpoint(endpoint.toBuilder().setCreationEntrySheetEndpoint(creationModesSheetEndpoint))
-                                        .build().toByteArray(),
-                                getGeneratedRegistry());
+                                        .build().toByteArray());
                         Logger.printDebug(() -> "Toolbar create button opens the upload in the creation modes");
                     }
                 }
@@ -2252,6 +2798,27 @@ public final class NavigationBarPatch {
 
     /**
      * Injection point.
+     * Called when a toolbar button is added to the menu of a toolbar, on any page. The Settings button
+     * of the account page is not in the toolbar buttons of {@link #modifyToolbarButtons(List)},
+     * as that page gets its toolbar buttons from its own response.
+     */
+    public static void hideToolbarSettingsButton(MenuItem menuItem, MessageLite buttonRenderer) {
+        if (!HIDE_TOOLBAR_SETTINGS_BUTTON) return;
+
+        try {
+            ButtonRenderer renderer = ButtonRenderer.parseFrom(buttonRenderer.toByteArray());
+            // The Settings button of Morphe has the same icon.
+            if (!renderer.getIsMorpheButton() && NavigationBar.NavigationButton.SETTINGS.ytEnumNames.contains(
+                    renderer.getIcon().getYtIconType().name())) {
+                menuItem.setVisible(false);
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "hideToolbarSettingsButton failure", ex);
+        }
+    }
+
+    /**
+     * Injection point.
      * The create button does not show the new content count of the notifications button it replaced.
      *
      * @param countIds The ids of the pages whose new content count the button shows.
@@ -2267,6 +2834,9 @@ public final class NavigationBarPatch {
         if (rawButtonList == null || rawButtonList.isEmpty()) return;
 
         try {
+            // Keep a native message for parsing even if every stock button is hidden.
+            MessageLite template = rawButtonList.get(0);
+            boolean addYou = MOVE_YOU_BUTTON_TO_TOOLBAR;
             for (int i = rawButtonList.size() - 1; i >= 0; i--) {
                 MessageLite msg = rawButtonList.get(i);
                 Buttons buttons = Buttons.parseFrom(msg.toByteArray());
@@ -2274,16 +2844,41 @@ public final class NavigationBarPatch {
                 if (buttons.hasButtonRenderer() && buttons.getButtonRenderer().hasIcon()) {
                     String iconName = buttons.getButtonRenderer().getIcon().getYtIconType().name();
 
+                    if (addYou && ClassicSubscriptionsLayoutPatch.LIBRARY_BROWSE_ID.equals(
+                            getToolbarButtonId(buttons.getButtonRenderer()))) {
+                        addYou = false;
+                    }
+
                     boolean isCreate = Utils.equalsAny(iconName, CREATE_BUTTON_ENUMS);
                     boolean isNotification = Utils.equalsAny(iconName, NOTIFICATION_BUTTON_ENUMS);
                     boolean isSearch = NavigationBar.NavigationButton.SEARCH.ytEnumNames.contains(iconName);
+                    // The Settings button of Morphe is added after this, so only the button of the app is removed.
+                    boolean isSettings = NavigationBar.NavigationButton.SETTINGS.ytEnumNames.contains(iconName);
 
+                    // The wide search bar and the search button of the navigation bar open the search
+                    // with a click on this button, which is hidden by its view. Without the button
+                    // the search is opened with an intent, and then the back arrow of the search does nothing.
                     if ((HIDE_TOOLBAR_CREATE_BUTTON && isCreate) ||
                             (HIDE_TOOLBAR_NOTIFICATION_BUTTON && isNotification) ||
-                            (HIDE_TOOLBAR_SEARCH_BUTTON && isSearch)) {
+                            (HIDE_TOOLBAR_SETTINGS_BUTTON && isSettings) ||
+                            (HIDE_TOOLBAR_SEARCH_BUTTON && isSearch && !WIDE_SEARCHBAR_ENABLED && !SHOW_SEARCH_BUTTON)) {
                         rawButtonList.remove(i);
                     }
                 }
+            }
+            if (addYou) {
+                // The Cairo account icon has no toolbar drawable on some versions.
+                // Use a fresh renderer so no command or badge from another button is inherited.
+                ButtonRendererAccessibilityData label = ButtonRendererAccessibilityData.newBuilder()
+                        .setLabel(str("morphe_you_button")).build();
+                Buttons you = Buttons.newBuilder().setButtonRenderer(ButtonRenderer.newBuilder()
+                        .setIcon(Icon.newBuilder().setYtIconType(YTIconType.ACCOUNT_CIRCLE))
+                        .setNavigationEndpoint(NavigationEndpoint.newBuilder().setBrowseEndpoint(
+                                BrowseEndpoint.newBuilder().setBrowseId(ClassicSubscriptionsLayoutPatch.LIBRARY_BROWSE_ID)))
+                        .setButtonRendererAccessibilityData(label)
+                        .setRendererAccessibilityData(RendererAccessibilityData.newBuilder()
+                                .setButtonRendererAccessibilityData(label))).build();
+                rawButtonList.add(parseWithRegistry(template, you.toByteArray()));
             }
         } catch (Exception ex) {
             Logger.printException(() -> "Failed to modify toolbar buttons", ex);
@@ -2313,6 +2908,7 @@ public final class NavigationBarPatch {
 
                         renderer.clearIcon();
                         renderer.setIcon(Icon.newBuilder().setYtIconType(YTIconType.SETTINGS_CAIRO).build());
+                        renderer.setIsMorpheButton(true);
 
                         return originalButtons.toBuilder().setButtonRenderer(renderer.build()).build().toByteArray();
                     }
@@ -2385,10 +2981,8 @@ public final class NavigationBarPatch {
         try {
             ButtonRenderer renderer = ButtonRenderer.parseFrom(buttonRenderer.toByteArray());
             String id = getToolbarButtonId(renderer);
-            synchronized (discoveredToolbarButtons) {
-                discoverButton(Settings.TOOLBAR_BUTTONS_DISCOVERED, discoveredToolbarButtons,
-                        id, renderer.getButtonRendererAccessibilityData().getLabel());
-            }
+            ButtonsOrder.discover(Settings.TOOLBAR_BUTTONS_DISCOVERED, discoveredToolbarButtons,
+                    id, renderer.getButtonRendererAccessibilityData().getLabel());
 
             final int rank = TOOLBAR_BUTTONS_ORDER.indexOf(id);
             if (rank >= 0) {
@@ -2406,7 +3000,19 @@ public final class NavigationBarPatch {
      * Injection point.
      */
     public static void setToolbarSettingsOnClickListener(String enumName, View parentView, ImageView imageView) {
+        if (MOVE_YOU_BUTTON_TO_TOOLBAR && YOU_BUTTON_ACCOUNT_SWITCHER && imageView != null
+                && YTIconType.ACCOUNT_CIRCLE.name().equals(enumName)) {
+            Utils.runOnMainThread(() -> imageView.setOnLongClickListener(button -> {
+                openAccountSwitcher(button);
+                return true;
+            }));
+        }
         if (SHOW_TOOLBAR_SETTINGS_BUTTON && SETTING_BUTTON_ENUM_NAME.equals(enumName)) {
+            if (imageView != null) {
+                // YouTube tints the toolbar icons white in the Shorts player and may keep that color
+                // on the settings button after leaving it, so track it to reset its color.
+                Utils.runOnMainThread(() -> ActionBarMenu.addToolbarIcon(imageView));
+            }
             Utils.runOnMainThreadDelayed(() -> {
                 if (imageView != null) {
                     imageView.setClickable(true);

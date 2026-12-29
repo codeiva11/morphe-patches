@@ -51,8 +51,16 @@ class QueueFullscreenBoundaryTest {
             "PlayerType" to """
                 package app.morphe.extension.youtube.shared;
                 public enum PlayerType {
-                    WATCH_WHILE_FULLSCREEN, WATCH_WHILE_MINIMIZED;
-                    public static PlayerType getCurrent() { return WATCH_WHILE_MINIMIZED; }
+                    NONE, WATCH_WHILE_FULLSCREEN, WATCH_WHILE_MINIMIZED, INLINE_MINIMAL;
+                    public static PlayerType current = WATCH_WHILE_MINIMIZED;
+                    public static PlayerType getCurrent() { return current; }
+                }
+            """,
+            "ShortsPlayerState" to """
+                package app.morphe.extension.youtube.shared;
+                public class ShortsPlayerState {
+                    public static boolean open;
+                    public static boolean isOpen() { return open; }
                 }
             """,
             "Settings" to """
@@ -70,16 +78,19 @@ class QueueFullscreenBoundaryTest {
                 import java.util.*;
                 import app.morphe.extension.youtube.patches.OpenVideosFullscreenHookPatch;
                 import app.morphe.extension.youtube.patches.VideoInformation;
+                import app.morphe.extension.youtube.shared.*;
                 public class StartFixture {
                     static void require(boolean value) { if (!value) throw new AssertionError(); }
                     enum Status { VIDEO_PLAYING }
+                    // The patch only holds a weak reference, so the fixture must keep the interface alive.
+                    static OpenVideosFullscreenHookPatch.FullscreenInterface fullscreenInterface;
                     public static void verifyFullscreenCoexistence() {
                         int[] fullscreenCalls = {0};
-                        OpenVideosFullscreenHookPatch.setFullscreenInterface(
-                            new OpenVideosFullscreenHookPatch.FullscreenInterface() {
-                                public void patch_exitFullscreen() {}
-                                public void patch_enterFullscreen() { fullscreenCalls[0]++; }
-                            });
+                        fullscreenInterface = new OpenVideosFullscreenHookPatch.FullscreenInterface() {
+                            public void patch_exitFullscreen() {}
+                            public void patch_enterFullscreen() { fullscreenCalls[0]++; }
+                        };
+                        OpenVideosFullscreenHookPatch.setFullscreenInterface(fullscreenInterface);
                         VideoInformation.videoId = "abcdefghijk";
                         OpenVideosFullscreenHookPatch.keepVideoMinimized("abcdefghijk");
                         require(OpenVideosFullscreenHookPatch.doNotOpenVideoFullscreenPortrait(false));
@@ -103,6 +114,21 @@ class QueueFullscreenBoundaryTest {
                         require(OpenVideosFullscreenHookPatch.doNotOpenVideoFullscreenPortrait(false));
                         app.morphe.extension.shared.Utils.expiration.run();
                         require(!OpenVideosFullscreenHookPatch.doNotOpenVideoFullscreenPortrait(false));
+                        // A video that plays in the feed, and the same video after it is opened.
+                        PlayerType.current = PlayerType.INLINE_MINIMAL;
+                        OpenVideosFullscreenHookPatch.initialize(null);
+                        OpenVideosFullscreenHookPatch.playerStatusChanged(Status.VIDEO_PLAYING);
+                        require(fullscreenCalls[0] == 2);
+                        PlayerType.current = PlayerType.WATCH_WHILE_MINIMIZED;
+                        OpenVideosFullscreenHookPatch.initialize(null);
+                        OpenVideosFullscreenHookPatch.playerStatusChanged(Status.VIDEO_PLAYING);
+                        require(fullscreenCalls[0] == 3);
+                        // A Short.
+                        PlayerType.current = PlayerType.NONE;
+                        ShortsPlayerState.open = true;
+                        OpenVideosFullscreenHookPatch.initialize(null);
+                        OpenVideosFullscreenHookPatch.playerStatusChanged(Status.VIDEO_PLAYING);
+                        require(fullscreenCalls[0] == 3);
                     }
 
                 }

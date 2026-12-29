@@ -16,12 +16,6 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
-
-import app.morphe.extension.shared.Logger;
-import app.morphe.extension.shared.Utils;
 
 /**
  * Mandarin word readings from pinyin-pro, which knows words the {@link UniDictionaryStore} character
@@ -31,8 +25,6 @@ import app.morphe.extension.shared.Utils;
  */
 @SuppressWarnings("unused")
 public final class PinyinDictionaryStore {
-
-    public static final String VERSION = "18.0.0";
 
     /**
      * The commit is what names the version: the file is updated in place, and the table
@@ -47,15 +39,8 @@ public final class PinyinDictionaryStore {
             "pinyin_words_" + WORDS_REVISION + ".bin",
             new byte[]{'M', 'P', 'Y', 'W', '0', '0', '0', '1'}, 1 << 20);
 
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "lyrics-pinyin-dict");
-        thread.setDaemon(true);
-        return thread;
-    });
-
-    private static final AtomicBoolean RUNNING = new AtomicBoolean();
-
-    private static final RomanizationDictionary.Channel CHANNEL = new RomanizationDictionary.Channel();
+    private static final DictionaryBuild BUILD = new DictionaryBuild("lyrics-pinyin-dict", "Pinyin dictionary build failed");
+    private static final RomanizationDictionary.Channel CHANNEL = BUILD.channel;
 
     private PinyinDictionaryStore() {
     }
@@ -65,9 +50,8 @@ public final class PinyinDictionaryStore {
      * a word table does not cover would be missing.
      */
     public static boolean isReady() {
-        try (WordReadingTable words = word()) {
-            return UniDictionaryStore.isReady() && words != null;
-        }
+        WordReadingTable words = word();
+        return UniDictionaryStore.isReady() && words != null;
     }
 
     /**
@@ -75,11 +59,7 @@ public final class PinyinDictionaryStore {
      * {@link UniDictionaryStore}'s to remove, and is left alone.
      */
     public static void delete() {
-        WORDS.clear();
-        File file = WORDS.file();
-        if (file != null && file.exists()) {
-            Utils.deleteQuietly(file);
-        }
+        WORDS.delete();
     }
 
     /** The reading of a character, delegated to the shared character tables. */
@@ -108,34 +88,19 @@ public final class PinyinDictionaryStore {
             listener.onReady(entries());
             return;
         }
-        CHANNEL.attach(listener, RUNNING.get());
-        if (!RUNNING.compareAndSet(false, true)) return;
-
-        WORKER.execute(() -> {
-            try {
-                build();
-            } catch (Exception ex) {
-                Logger.printDebug(() -> "Pinyin dictionary build failed", ex);
-                CHANNEL.onFailed();
-            } finally {
-                RUNNING.set(false);
-                CHANNEL.detach();
-            }
-        });
+        BUILD.start(listener, PinyinDictionaryStore::build);
     }
 
     private static int entries() {
-        try (WordReadingTable words = word()) {
-            return words == null ? 0 : words.size();
-        }
+        WordReadingTable words = word();
+        return words == null ? 0 : words.size();
     }
 
     private static void build() throws IOException {
-        File directory = RomanizationDictionary.directory();
-        if (directory == null) throw new IOException("no cache directory");
+        File directory = RomanizationDictionary.requireDirectory();
 
-        WORDS.build(directory, WORDS_URL, WORDS_ARCHIVE, PinyinDictionaryStore::addWords, PinyinDictionaryStore.CHANNEL);
-        PinyinDictionaryStore.CHANNEL.onReady(entries());
+        WORDS.build(directory, WORDS_URL, WORDS_ARCHIVE, PinyinDictionaryStore::addWords, CHANNEL);
+        CHANNEL.onReady(entries());
     }
 
     /**
@@ -176,7 +141,7 @@ public final class PinyinDictionaryStore {
     }
 
     @Nullable
-    private static String quoted(String line, int from) {
+    static String quoted(String line, int from) {
         if (from < 0) return null;
         int open = line.indexOf('"', from);
         if (open < 0) return null;
@@ -188,7 +153,7 @@ public final class PinyinDictionaryStore {
      * The erhua suffix rides on the syllable before it, since such a word has one syllable
      * fewer than it has characters.
      */
-    private static String withErhua(String reading) {
+    static String withErhua(String reading) {
         int cut = reading.lastIndexOf(' ');
         if (cut < 0 || !"er".equals(reading.substring(cut + 1))) return reading;
         return reading.substring(0, cut) + "r";

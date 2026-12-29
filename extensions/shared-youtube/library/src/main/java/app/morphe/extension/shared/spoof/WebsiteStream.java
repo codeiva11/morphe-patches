@@ -2,6 +2,7 @@
  * Copyright 2026 Morphe.
  * https://github.com/MorpheApp/morphe-patches/pull/4764
  * https://github.com/MorpheApp/morphe-patches/pull/5208
+ * https://github.com/MorpheApp/morphe-patches/pull/6439
  *
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
  */
@@ -14,8 +15,6 @@ import androidx.annotation.GuardedBy;
 import androidx.annotation.Nullable;
 
 import com.google.android.libraries.youtube.media.interfaces.HttpHeader;
-import com.google.protobuf.CodedInputStream;
-import com.google.protobuf.WireFormat;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -27,9 +26,11 @@ import java.util.WeakHashMap;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.innertube.utils.ProtoFields;
 import app.morphe.extension.shared.patches.MediaHttpHeader;
 import app.morphe.extension.shared.patches.MediaHttpRequest;
 import app.morphe.extension.shared.spoof.requests.StreamingDataRequest;
+import app.morphe.extension.shared.utils.StreamUtils;
 
 /**
  * A SABR stream of a web client (Mobile Web or Web).
@@ -65,7 +66,7 @@ public final class WebsiteStream {
 
     // StreamProtectionStatus.status.
     static final int STATUS_OK = 1;
-    private static final int STATUS_ATTESTATION_PENDING = 2;
+    static final int STATUS_ATTESTATION_PENDING = 2;
     private static final int STATUS_ATTESTATION_REQUIRED = 3;
 
     /**
@@ -132,6 +133,12 @@ public final class WebsiteStream {
     @GuardedBy("this")
     private int lastStatus = -1;
 
+    /**
+     * If the server waited for the ads of the session before it gave the first stream protection status.
+     */
+    @GuardedBy("this")
+    private boolean adsInSession;
+
     private WebsiteStream(String videoId, ClientType client, WebsiteSession.Session session) {
         this.videoId = videoId;
         this.client = client;
@@ -185,12 +192,13 @@ public final class WebsiteStream {
     }
 
     /**
-     * @param uri       The stream url of the request.
-     * @param body      The body of the request.
-     * @param callbacks Native callbacks of the request, which are also given the response.
+     * @param uri        The stream url of the request.
+     * @param message    The body of the request, decompressed if the app compressed it.
+     * @param compressed If the app compressed the body, so the new body must be compressed too.
+     * @param callbacks  Native callbacks of the request, which are also given the response.
      * @return The request to start.
      */
-    static MediaHttpRequest onMediaRequest(MediaHttpRequest request, Uri uri, byte[] body,
+    static MediaHttpRequest onMediaRequest(MediaHttpRequest request, Uri uri, byte[] message, boolean compressed,
                                            Object callbacks, Locale locale) throws IOException {
         String streamId = uri.getQueryParameter("id");
         WebsiteStream stream = streamId == null ? null : streams.get(streamId);
@@ -204,12 +212,14 @@ public final class WebsiteStream {
         byte[] clientInfo = session.clientInfo != null
                 ? session.clientInfo
                 : SabrRequestBody.buildClientInfo(stream.client, locale);
-        byte[] newBody = SabrRequestBody.replaceClientInfo(body, clientInfo, session.poToken,
+        byte[] newMessage = SabrRequestBody.replaceClientInfo(message, clientInfo, session.poToken,
                 stream.contexts.toSend(), session.ustreamerConfig);
+        byte[] newBody = compressed ? StreamUtils.compressGzip(newMessage) : newMessage;
 
         responseReaders.put(callbacks, new ResponseReader(stream, new SabrResponseReader(stream::onPart,
                 SabrContexts.PART_SABR_CONTEXT_UPDATE, SabrContexts.PART_SABR_CONTEXT_SENDING_POLICY,
-                PART_MEDIA_HEADER, PART_SABR_ERROR).hideParts(PART_SABR_SEEK, WebsiteStream::isSegmentStartSeek)));
+                PART_MEDIA_HEADER, PART_SABR_ERROR, SabrReadaheadLimit.PART_NEXT_REQUEST_POLICY)
+                .hideParts(PART_SABR_SEEK, WebsiteStream::isSegmentStartSeek)));
 
         return request.patch_withBodyAndHeaders(newBody, getHeaders(request, stream.client));
     }
@@ -273,6 +283,12 @@ public final class WebsiteStream {
             Logger.printDebug(() -> client + " stream protection status: " + status
                     + " previous: " + previous + " video: " + videoId);
         }
+        if (previous < 0 && !adsInSession) {
+            WebsiteSession.onSessionStatus(session, status == STATUS_OK);
+        }
+        if (status == STATUS_OK && previous != STATUS_OK) {
+            WebsiteSession.onSessionAttested(session);
+        }
         if (status == STATUS_ATTESTATION_REQUIRED) {
             onFailure("attestation required");
         } else if (status == STATUS_ATTESTATION_PENDING && previous < 0) {
@@ -297,9 +313,11 @@ public final class WebsiteStream {
             contexts.onPart(partType, part);
         } else if (partType == PART_SABR_ERROR) {
             onFailure("SABR error");
+        } else if (partType == SabrReadaheadLimit.PART_NEXT_REQUEST_POLICY) {
+            onNextRequestPolicy(part);
         } else if (partType == PART_MEDIA_HEADER) {
             try {
-                String mediaVideoId = readMediaVideoId(part);
+                String mediaVideoId = ProtoFields.readString(part, MEDIA_HEADER_VIDEO_ID_FIELD);
                 if (mediaVideoId != null && !mediaVideoId.isEmpty() && !mediaVideoId.equals(videoId)) {
                     // An ad the server puts in the streams of the video.
                     Logger.printDebug(() -> client + " media of another video: " + mediaVideoId
@@ -313,6 +331,27 @@ public final class WebsiteStream {
     }
 
     /**
+     * Before the first stream protection status, a request policy with a backoff means the server put ads
+     * in the session, and waits for them before it sends any media and the status.
+     */
+    private void onNextRequestPolicy(byte[] part) {
+        try {
+            final long backoffMs = ProtoFields.readVarint(part, SabrReadaheadLimit.POLICY_BACKOFF_TIME_MS_FIELD, 0);
+            synchronized (this) {
+                if (backoffMs <= 0 || lastStatus >= 0 || adsInSession) {
+                    return;
+                }
+                adsInSession = true;
+            }
+            Logger.printDebug(() -> client + " server waits " + backoffMs
+                    + " ms for the ads of the session of: " + videoId);
+            WebsiteSession.onSessionAds(session);
+        } catch (IOException ex) {
+            Logger.printInfo(() -> "Could not read next request policy", ex);
+        }
+    }
+
+    /**
      * @return If a SABR seek part only moves the player to the start of the first segment of the response.
      */
     private static boolean isSegmentStartSeek(ByteBuffer chunk, int offset, int length) {
@@ -320,31 +359,11 @@ public final class WebsiteStream {
             byte[] part = new byte[length];
             chunk.position(offset);
             chunk.get(part);
-            CodedInputStream input = CodedInputStream.newInstance(part);
-            for (int tag; (tag = input.readTag()) != 0; ) {
-                if (WireFormat.getTagFieldNumber(tag) == SABR_SEEK_SOURCE_FIELD
-                        && WireFormat.getTagWireType(tag) == WireFormat.WIRETYPE_VARINT) {
-                    final int source = input.readInt32();
-                    return source == SEEK_SOURCE_PLAYBACK_START || source == SEEK_SOURCE_SEGMENT_START;
-                }
-                input.skipField(tag);
-            }
+            final long source = ProtoFields.readVarint(part, SABR_SEEK_SOURCE_FIELD, -1);
+            return source == SEEK_SOURCE_PLAYBACK_START || source == SEEK_SOURCE_SEGMENT_START;
         } catch (IOException ex) {
             Logger.printInfo(() -> "Could not read SABR seek", ex);
         }
         return false;
-    }
-
-    @Nullable
-    private static String readMediaVideoId(byte[] part) throws IOException {
-        CodedInputStream input = CodedInputStream.newInstance(part);
-        for (int tag; (tag = input.readTag()) != 0; ) {
-            if (WireFormat.getTagFieldNumber(tag) == MEDIA_HEADER_VIDEO_ID_FIELD
-                    && WireFormat.getTagWireType(tag) == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
-                return input.readString();
-            }
-            input.skipField(tag);
-        }
-        return null;
     }
 }

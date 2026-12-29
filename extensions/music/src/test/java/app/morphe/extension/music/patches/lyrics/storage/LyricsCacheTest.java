@@ -8,8 +8,10 @@
 package app.morphe.extension.music.patches.lyrics.storage;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Before;
@@ -21,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 
 import app.morphe.extension.music.patches.lyrics.LyricsDirectories;
+import app.morphe.extension.music.patches.lyrics.LyricsMatch;
 
 import app.morphe.extension.music.patches.lyrics.LyricsFixtures;
 import app.morphe.extension.music.patches.lyrics.LyricsTestEnv;
@@ -41,7 +44,7 @@ public class LyricsCacheTest {
         track = LyricsFixtures.track("Test Song", "Test Artist");
     }
 
-    // ── get / put round trip ──
+    // -- get / put round trip --
 
     @Test
     public void getReturnsNullWhenNotFound() {
@@ -59,6 +62,32 @@ public class LyricsCacheTest {
     }
 
     @Test
+    public void instrumentalAndNotFoundAreReadBackFromDisk() {
+        LyricsCache.clear();
+        LyricsCache.put(track, "Instrumental", Lyrics.INSTRUMENTAL, "video");
+        LyricsCache.put(track, "NotFound", Lyrics.NOT_FOUND, "video");
+        // Clearing any bucket drops the entries in memory.
+        LyricsCache.clear(LyricsCache.CacheBucket.TRANSLATION);
+
+        assertSame(Lyrics.INSTRUMENTAL, LyricsCache.get(track, "Instrumental", "video"));
+        assertSame(Lyrics.NOT_FOUND, LyricsCache.get(track, "NotFound", "video"));
+        assertNull(LyricsCache.get(track, "Instrumental", "different"));
+        assertEquals(0, LyricsCache.stats().lyrics().items());
+    }
+
+    @Test
+    public void spicyLyricsCacheHitsWithProviderId() {
+        Lyrics base = LyricsFixtures.synced(new LyricsLine(0, "hello"));
+        Lyrics spicy = new Lyrics(base.lines(), "Spicy Lyrics (via Apple Music)", true,
+                null, null, null, null, null, null, null);
+        LyricsCache.put(track, LyricsMatch.cacheSourceFor(spicy), spicy, null);
+        Lyrics result = LyricsCache.get(track, "SpicyLyrics", null);
+        assertNotNull(result);
+        assertEquals(1, result.lines().size());
+        assertEquals("hello", result.lines().get(0).text());
+    }
+
+    @Test
     public void writersAndCreditsSurviveTheCache() {
         Lyrics lyrics = new Lyrics(List.of(new LyricsLine(0, "hello")), "TestProvider", true,
                 null, null, null, List.of("John Doe"), List.of("Uploaded by Jane"),
@@ -68,6 +97,21 @@ public class LyricsCacheTest {
         assertNotNull(result);
         assertEquals(List.of("John Doe"), result.songwriters());
         assertEquals(List.of("Uploaded by Jane"), result.credits());
+    }
+
+    @Test
+    public void agentNamesSurviveTheCacheOnNonTtml() {
+        // Non-TTML (LRC) is rebuilt from disk; agentNames must not be dropped, or agent
+        // tags (which need agentNames[agentId]) disappear after a reload.
+        LyricsLine line = new LyricsLine(0, 1000, "hello", List.of(), "v1", true, false, null);
+        Map<String, String> agentNames = Map.of("v1", "Addison Rae", "v2", "Singer Two");
+        Lyrics lyrics = new Lyrics(List.of(line), "TestProvider", true,
+                null, null, null, null, null, null, null, null, null, agentNames);
+        LyricsCache.put(track, "TestProvider", lyrics, null);
+        Lyrics result = LyricsCache.get(track, "TestProvider", null);
+        assertNotNull(result);
+        assertEquals(agentNames, result.agentNames());
+        assertEquals("v1", result.lines().get(0).agentId());
     }
 
     @Test
@@ -94,7 +138,7 @@ public class LyricsCacheTest {
         assertNotNull(result);
     }
 
-    // ── translation cache ──
+    // -- translation cache --
 
     @Test
     public void translationPutThenGetRoundTrip() {
@@ -111,7 +155,7 @@ public class LyricsCacheTest {
         assertNull(LyricsCache.getTranslation(track, "TestProvider", "en", List.of("line 1")));
     }
 
-    // ── section AI cache ──
+    // -- section AI cache --
 
     @Test
     public void sectionAIPutThenGetRoundTrip() {
@@ -131,7 +175,7 @@ public class LyricsCacheTest {
         assertNull(LyricsCache.getSectionAI(track, "TestProvider", List.of("line1")));
     }
 
-    // ── romanization cache ──
+    // -- romanization cache --
 
     @Test
     public void romanizationPutThenGetRoundTrip() {
@@ -192,6 +236,15 @@ public class LyricsCacheTest {
     @Test
     public void preferenceGetReturnsNullWhenMissing() {
         assertNull(LyricsCache.getPreference("video123", track));
+    }
+
+    @Test
+    public void deletePreferenceRemovesTheSavedChoice() {
+        Lyrics lyrics = LyricsFixtures.synced(new LyricsLine(0, "hello"));
+        LyricsCache.putPreference("vid1", track, null, null, lyrics, List.of(), "fp1");
+        assertNotNull(LyricsCache.getPreference("vid1", track));
+        LyricsCache.deletePreference("vid1", track);
+        assertNull(LyricsCache.getPreference("vid1", track));
     }
 
     // -- clear / size --
@@ -285,10 +338,14 @@ public class LyricsCacheTest {
 
         File dir = LyricsDirectories.directory(LyricsDirectories.OFFLINE);
         assertNotNull(dir);
-        assertTrue(dir.listFiles().length >= 4);
+        File[] files = dir.listFiles();
+        assertNotNull(files);
+        assertTrue(files.length >= 4);
 
         LyricsCache.clear(LyricsCache.CacheBucket.LYRICS);
-        assertEquals(0, dir.listFiles().length);
+        files = dir.listFiles();
+        assertNotNull(files);
+        assertEquals(0, files.length);
         assertEquals(0, LyricsCache.stats().total().items());
     }
 
@@ -324,10 +381,12 @@ public class LyricsCacheTest {
         LyricsCache.clear(LyricsCache.CacheBucket.TRANSLATION);
         File dir = LyricsDirectories.directory(LyricsDirectories.OFFLINE);
         assertNotNull(dir);
+        File[] files = dir.listFiles();
+        assertNotNull(files);
         int remainingRawCount = 0;
-        for (File file : dir.listFiles()) {
+        for (File file : files) {
             String name = file.getName();
-            assertTrue("Unexpected translation file remained: " + name, !name.contains(".trans."));
+            assertFalse("Unexpected translation file remained: " + name, name.contains(".trans."));
             if (name.endsWith(".raw")) {
                 remainingRawCount++;
             }

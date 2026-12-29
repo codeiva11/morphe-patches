@@ -27,10 +27,11 @@ import java.util.function.BooleanSupplier;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.utils.JsonUtils;
 
 /**
  * The exact publish date, view count, length, description and tags of videos, one request per video.
- * Only used for search results that the uploads of the channel do not tell about.
+ * Used for search results that the uploads of the channel do not tell about, and the Short that plays.
  */
 @SuppressWarnings("unused")
 public final class VideoDetailsRequest {
@@ -38,6 +39,7 @@ public final class VideoDetailsRequest {
     public static final class VideoDetails {
         /** Seconds since the epoch. */
         public final long publishTimeSeconds;
+        /** -1 if not known. */
         public final long viewCount;
         public final long lengthSeconds;
         /** Description and tags. */
@@ -153,9 +155,7 @@ public final class VideoDetailsRequest {
                 return null;
             }
 
-            JSONObject microformat = json.optJSONObject("microformat");
-            JSONObject renderer = microformat == null ? null
-                    : microformat.optJSONObject("playerMicroformatRenderer");
+            JSONObject renderer = JsonUtils.findObject(json, "microformat", "playerMicroformatRenderer");
             String publishDate = renderer == null ? "" : renderer.optString("publishDate");
             if (publishDate.isEmpty()) {
                 // Videos that need a sign in, such as age restricted ones, have no details.
@@ -181,7 +181,7 @@ public final class VideoDetailsRequest {
 
             return new VideoDetails(
                     OffsetDateTime.parse(publishDate).toEpochSecond(),
-                    videoDetails.optLong("viewCount"),
+                    videoDetails.optLong("viewCount", -1),
                     videoDetails.optLong("lengthSeconds"),
                     text.toString()
             );

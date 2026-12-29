@@ -1,3 +1,13 @@
+/*
+ * Copyright 2026 Morphe.
+ * https://github.com/MorpheApp/morphe-patches
+ *
+ * Original hard forked code:
+ * https://github.com/ReVanced/revanced-patches/commit/724e6d61b2ecd868c1a9a37d465a688e83a74799
+ *
+ * See the included NOTICE file for GPLv3 Section 7 terms that apply to Morphe contributions.
+ */
+
 package app.morphe.patches.youtube.misc.recyclerviewtree
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
@@ -13,7 +23,7 @@ fun addRecyclerViewTreeHook(classDescriptor: String) {
     val recyclerViewParameter = 2
     addRecyclerViewTreeHookMethodRef.get()!!.addInstruction(
         addRecyclerViewTreeHookInsertIndex,
-        "invoke-static/range { p$recyclerViewParameter .. p$recyclerViewParameter }, " +
+        "invoke-static { p$recyclerViewParameter }, " +
                 "$classDescriptor->onFlyoutMenuCreate(Landroid/support/v7/widget/RecyclerView;)V",
     )
 }
@@ -25,7 +35,7 @@ val recyclerViewTreeHookPatch = patch {
     execute {
         RecyclerViewTreeObserverFingerprint.let {
             addRecyclerViewTreeHookMethodRef = WeakReference(it.method)
-            addRecyclerViewTreeHookInsertIndex = it.instructionMatches.first().index + 1
+            addRecyclerViewTreeHookInsertIndex = it.instructionMatches.last().index + 1
         }
     }
 }

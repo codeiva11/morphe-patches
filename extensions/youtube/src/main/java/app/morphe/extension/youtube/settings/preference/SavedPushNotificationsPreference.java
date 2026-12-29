@@ -32,17 +32,8 @@ public class SavedPushNotificationsPreference extends Preference {
         });
     }
 
-    public SavedPushNotificationsPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-    }
-    public SavedPushNotificationsPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-    }
     public SavedPushNotificationsPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-    }
-    public SavedPushNotificationsPreference(Context context) {
-        super(context);
     }
 
     private void showDialog() {
@@ -56,18 +47,13 @@ public class SavedPushNotificationsPreference extends Preference {
             // Each line is one notification.
             long count = notifications.chars().filter(c -> c == '\n').count();
 
-            CustomDialog.create(
-                    getContext(),
-                    str("morphe_debug_saved_push_notifications_title"),
-                    str("morphe_debug_saved_push_notifications_count", count),
-                    null,
-                    str("morphe_settings_export_file"),
-                    () -> export(notifications),
-                    () -> {},
-                    str("morphe_debug_export_logs_clear"),
-                    SavedPushNotificationsPreference::clear,
-                    true
-            ).first.show();
+            new CustomDialog.Builder(getContext())
+                    .setTitle(str("morphe_debug_saved_push_notifications_title"))
+                    .setMessage(str("morphe_debug_saved_push_notifications_count", count))
+                    .setOkButton(str("morphe_settings_export_file"), () -> export(notifications))
+                    .setCancelButton()
+                    .setNeutralButton(str("morphe_settings_clear"), SavedPushNotificationsPreference::clear)
+                    .show();
         } catch (Exception ex) {
             Logger.printException(() -> "showDialog failure", ex);
         }

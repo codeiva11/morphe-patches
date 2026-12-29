@@ -1,6 +1,6 @@
 /*
  * Copyright 2026 Morphe.
- * https://github.com/MorpheApp/morphe-patches
+ * https://github.com/MorpheApp/morphe-patches/pull/6374
  *
  * Original hard forked code:
  * https://github.com/ReVanced/revanced-patches/commit/724e6d61b2ecd868c1a9a37d465a688e83a74799
@@ -12,28 +12,28 @@ package app.morphe.extension.youtube.sponsorblock;
 
 import static app.morphe.extension.shared.StringRef.str;
 
-import android.app.AlertDialog;
-import android.app.Dialog;
 import android.content.Context;
-import android.content.DialogInterface;
+import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Typeface;
+import android.graphics.Paint;
 import android.text.Spannable;
 import android.text.SpannableString;
-import android.text.SpannableStringBuilder;
 import android.text.style.ForegroundColorSpan;
-import android.text.style.StyleSpan;
-import android.util.Pair;
+import android.view.Gravity;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
-import java.lang.ref.WeakReference;
+import androidx.annotation.Nullable;
+
 import java.text.NumberFormat;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,12 +42,18 @@ import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.sponsorblock.SegmentPlaybackController;
 import app.morphe.extension.shared.sponsorblock.objects.CategoryBehaviour;
 import app.morphe.extension.shared.sponsorblock.objects.SegmentCategory;
+import app.morphe.extension.shared.sponsorblock.objects.SponsorChapter;
 import app.morphe.extension.shared.sponsorblock.objects.SponsorSegment;
 import app.morphe.extension.shared.sponsorblock.objects.SponsorSegment.SegmentVote;
 import app.morphe.extension.shared.sponsorblock.requests.SBRequester;
 import app.morphe.extension.shared.sponsorblock.requests.SBRequester.SegmentSubmitAction;
+import app.morphe.extension.shared.ui.ChoiceGroup;
 import app.morphe.extension.shared.ui.CustomDialog;
+import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.SheetBottomDialog;
 import app.morphe.extension.youtube.patches.VideoInformation;
+import app.morphe.extension.youtube.patches.utils.VoteRow;
+import app.morphe.extension.youtube.shared.PipDismissHelper;
 import app.morphe.extension.youtube.settings.Settings;
 import app.morphe.extension.youtube.shared.VideoState;
 import app.morphe.extension.youtube.sponsorblock.ui.SponsorBlockViewController;
@@ -57,140 +63,161 @@ import app.morphe.extension.youtube.sponsorblock.ui.SponsorBlockViewController;
  */
 public class SponsorBlockUtils {
     private static final int LOCKED_COLOR = Color.parseColor("#FFC83D");
+    /**
+     * Low enough to keep the video and the marked times in the seekbar visible above the sheet in portrait.
+     */
+    private static final int CATEGORIES_MAX_HEIGHT_PERCENT = 35;
     private static final String MANUAL_EDIT_TIME_TEXT_HINT = "hh:mm:ss.sss";
     private static final Pattern manualEditTimePattern
             = Pattern.compile("((\\d{1,2}):)?(\\d{1,2}):(\\d{2})(\\.(\\d{1,3}))?");
     private static final NumberFormat statsNumberFormatter = NumberFormat.getNumberInstance();
 
-    private static long newSponsorSegmentDialogShownMillis;
     private static long newSponsorSegmentStartMillis = -1;
     private static long newSponsorSegmentEndMillis = -1;
     private static boolean newSponsorSegmentPreviewed;
-    private static SegmentCategory newUserCreatedSegmentCategory;
-    private static final DialogInterface.OnClickListener segmentTypeListener = new DialogInterface.OnClickListener() {
-        @Override
-        public void onClick(DialogInterface dialog, int which) {
-            try {
-                SegmentCategory category = SegmentCategory.categoriesWithoutUnsubmitted()[which];
-                final boolean enableButton;
-                if (category.behaviour == CategoryBehaviour.IGNORE) {
-                    Utils.showSnackbarLong(str("morphe_sb_new_segment_disabled_category"));
-                    enableButton = false;
-                } else {
-                    newUserCreatedSegmentCategory = category;
-                    enableButton = true;
-                }
+    /**
+     * Video that a seek moved to its start while the video was not playing, until the next seek
+     * or until the video plays again.
+     */
+    private static volatile String videoSeekedToStartId;
 
-                ((AlertDialog) dialog)
-                        .getButton(DialogInterface.BUTTON_POSITIVE)
-                        .setEnabled(enableButton);
-            } catch (Exception ex) {
-                Logger.printException(() -> "segmentTypeListener failure", ex);
+    static {
+        VideoState.getOnChange().addObserver(state -> {
+            if (state == VideoState.PLAYING) {
+                videoSeekedToStartId = null;
             }
-        }
-    };
-    private static final DialogInterface.OnClickListener segmentCategorySelectedDialogListener = (dialog, which) -> {
-        dialog.dismiss();
-        submitNewSegment();
-    };
-    private static final EditByHandSaveDialogListener editByHandSaveDialogListener = new EditByHandSaveDialogListener();
-    private static void showEditByHandInputDialog(boolean isStart, Context context) {
-        final EditText textView = new EditText(context);
-        textView.setHint(MANUAL_EDIT_TIME_TEXT_HINT);
-        if (isStart) {
-            if (newSponsorSegmentStartMillis >= 0)
-                textView.setText(formatSegmentTime(newSponsorSegmentStartMillis));
-        } else {
-            if (newSponsorSegmentEndMillis >= 0)
-                textView.setText(formatSegmentTime(newSponsorSegmentEndMillis));
-        }
-
-        editByHandSaveDialogListener.settingStart = isStart;
-        editByHandSaveDialogListener.editTextRef = new WeakReference<>(textView);
-
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                str(isStart ? "morphe_sb_new_segment_time_start" : "morphe_sb_new_segment_time_end"),
-                null,
-                textView,
-                null,
-                () -> editByHandSaveDialogListener.saveTime(false),
-                null,
-                str("morphe_sb_new_segment_now"),
-                () -> editByHandSaveDialogListener.saveTime(true),
-                true
-        );
-        dialogPair.first.show();
-    }
-    private static void onSegmentVoteClicked(Context context, SponsorSegment segment) {
-        try {
-            SegmentVote[] voteOptions = (segment.category == SegmentCategory.HIGHLIGHT)
-                    ? SegmentVote.voteTypesWithoutCategoryChange // Highlight segments cannot change category.
-                    : SegmentVote.values();
-            final int voteOptionsLength = voteOptions.length;
-            final boolean userIsVip = Settings.SB_USER_IS_VIP.get();
-            CharSequence[] items = new CharSequence[voteOptionsLength];
-
-            for (int i = 0; i < voteOptionsLength; i++) {
-                SegmentVote voteOption = voteOptions[i];
-                CharSequence title = voteOption.title.toString();
-                if (userIsVip && segment.isLocked && voteOption.highlightIfVipAndVideoIsLocked) {
-                    SpannableString coloredTitle = new SpannableString(title);
-                    coloredTitle.setSpan(new ForegroundColorSpan(LOCKED_COLOR),
-                            0, title.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-                    title = coloredTitle;
-                }
-                items[i] = title;
-            }
-
-            new AlertDialog.Builder(context).setItems(items, (dialog1, which1) -> {
-                SegmentVote voteOption = voteOptions[which1];
-                switch (voteOption) {
-                    case UPVOTE:
-                    case DOWNVOTE:
-                        SBRequester.voteForSegmentOnBackgroundThread(segment, voteOption);
-                        break;
-                    case CATEGORY_CHANGE:
-                        onNewCategorySelect(segment, context);
-                        break;
-                }
-            }).show();
-        } catch (Exception ex) {
-            Logger.printException(() -> "onSegmentVoteClicked failure", ex);
-        }
+        });
     }
 
     private SponsorBlockUtils() {
     }
 
+    /**
+     * Picks a category, and submits it with a button.
+     *
+     * @param time        Start and end of the segment.
+     * @param onlyEnabled If a category that is turned off in the settings cannot be picked.
+     */
+    private static void showCategorySheet(Context context, String time, SegmentCategory[] options,
+                                          boolean onlyEnabled, Consumer<SegmentCategory> onSubmit) {
+        LinearLayout mainLayout = SheetBottomDialog.createMainLayout(context,
+                str("morphe_sb_new_segment_choose_category"));
+        SheetBottomDialog.SlideDialog dialog = SheetBottomDialog.createSlideDialog(context, mainLayout);
+
+        TextView timeView = CustomDialog.createSecondaryText(context, time, 14);
+        timeView.setGravity(Gravity.CENTER);
+        timeView.setPadding(0, 0, 0, Dim.dp16);
+        mainLayout.addView(timeView);
+
+        ChoiceGroup<SegmentCategory> categories = ChoiceGroup.list(context);
+        Button submit = CustomDialog.createAccentButton(context, str("morphe_submit"), () -> {
+            dialog.dismiss();
+            onSubmit.accept(categories.getChecked());
+        });
+        CustomDialog.setEnabled(submit, false);
+
+        categories.setOptions(List.of(options), SegmentCategory::getTitleWithColorDot);
+        categories.setOnPicked(category -> {
+            final boolean usable = !onlyEnabled || category.behaviour != CategoryBehaviour.IGNORE;
+            if (!usable) {
+                // A snackbar is behind the sheet.
+                Utils.showToastLong(str("morphe_sb_new_segment_disabled_category"));
+                categories.setChecked(null);
+            }
+            CustomDialog.setEnabled(submit, usable);
+        });
+        SheetBottomDialog.addScrollableContent(mainLayout, categories.getView(), CATEGORIES_MAX_HEIGHT_PERCENT);
+        mainLayout.addView(CustomDialog.createButtonRow(context, submit));
+
+        PipDismissHelper.dismissOnPip(dialog);
+        dialog.show();
+    }
+
     static void setNewSponsorSegmentPreviewed() {
         newSponsorSegmentPreviewed = true;
+        Utils.runOnMainThreadNowOrLater(SponsorBlockViewController::updateNewSegmentLayout);
     }
 
     static void clearUnsubmittedSegmentTimes() {
-        newSponsorSegmentDialogShownMillis = 0;
         newSponsorSegmentEndMillis = newSponsorSegmentStartMillis = -1;
         newSponsorSegmentPreviewed = false;
+        Utils.runOnMainThreadNowOrLater(SponsorBlockViewController::updateNewSegmentLayout);
     }
 
-    private static void submitNewSegment() {
+    /**
+     * Changed times have to be previewed again before the segment can be submitted.
+     */
+    private static void setNewSegmentTime(boolean isStart, long time) {
+        if (isStart) {
+            newSponsorSegmentStartMillis = time;
+        } else {
+            newSponsorSegmentEndMillis = time;
+        }
+        newSponsorSegmentPreviewed = false;
+        SegmentPlaybackController.removeUnsubmittedSegments();
+        SponsorBlockViewController.updateNewSegmentLayout();
+    }
+
+    /**
+     * @return The marked start or end of the new segment, or null if it is not marked.
+     */
+    @Nullable
+    public static String getNewSegmentTimeText(boolean isStart) {
+        final long time = isStart ? newSponsorSegmentStartMillis : newSponsorSegmentEndMillis;
+        return time < 0 ? null : formatSegmentTime(time);
+    }
+
+    public static boolean isNewSegmentPreviewed() {
+        return newSponsorSegmentPreviewed;
+    }
+
+    /**
+     * Draws the marked times in the seekbar while the panel of the new segment is open.
+     */
+    static void drawNewSegment(Canvas canvas, float posY) {
+        try {
+            if (!SponsorBlockViewController.isNewSegmentLayoutVisible()
+                    || SegmentPlaybackController.isAdProgressTextVisible()) return;
+
+            final long start = newSponsorSegmentStartMillis;
+            final long end = newSponsorSegmentEndMillis;
+            final long videoLength = VideoInformation.getVideoLength();
+            if (videoLength <= 0 || (start < 0 && end < 0)) return;
+
+            Paint paint = SegmentCategory.UNSUBMITTED.paint;
+            if (start >= 0 && end > start) {
+                SegmentPlaybackController.drawTimeBar(canvas, posY, videoLength, start, end, paint);
+                return;
+            }
+            if (start >= 0) {
+                SegmentPlaybackController.drawTimeBar(canvas, posY, videoLength, start, start, paint);
+            }
+            if (end >= 0) {
+                SegmentPlaybackController.drawTimeBar(canvas, posY, videoLength, end, end, paint);
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "drawNewSegment failure", ex);
+        }
+    }
+
+    private static void submitNewSegment(SegmentCategory segmentCategory) {
         try {
             Utils.verifyOnMainThread();
-            final SegmentCategory segmentCategory = newUserCreatedSegmentCategory;
             final boolean isHighlight = segmentCategory == SegmentCategory.HIGHLIGHT;
             final long start = newSponsorSegmentStartMillis;
             final long end = (isHighlight ? start : newSponsorSegmentEndMillis);
-            final String videoId = VideoInformation.getVideoId();
+            String videoId = VideoInformation.getVideoId();
             final long videoLength = VideoInformation.getVideoLength();
             SegmentSubmitAction submitType = isHighlight ? SegmentSubmitAction.HIGHLIGHT : SegmentSubmitAction.SKIP;
 
-            if (start < 0 || end < 0 || videoLength <= 0 || videoId.isEmpty() || segmentCategory == null
+            if (start < 0 || end < 0 || videoLength <= 0 || videoId.isEmpty()
                     || (!isHighlight && start >= end)) {
                 Logger.printException(() -> "Invalid parameters");
                 return;
             }
 
             clearUnsubmittedSegmentTimes();
+            SponsorBlockViewController.hideNewSegmentLayout();
             Utils.runOnBackgroundThread(() -> {
                 try {
                     SBRequester.submitSegments(videoId, segmentCategory, submitType, start, end, videoLength);
@@ -204,35 +231,66 @@ public class SponsorBlockUtils {
         }
     }
 
-    public static void onMarkLocationClicked() {
+    /**
+     * Injection point.
+     * Called when the player seeks, such as with the seekbar or the rewind button of the new segment.
+     *
+     * @param seekTime The time the player seeks to, which is before the start of the video
+     *                 when a relative seek goes past the start.
+     */
+    @SuppressWarnings("unused")
+    public static void onVideoSeek(long seekTime) {
+        videoSeekedToStartId = seekTime <= 0 && VideoState.getCurrent() != VideoState.PLAYING
+                ? VideoInformation.getVideoId()
+                : null;
+    }
+
+    /**
+     * @return The current video time for a new segment, or the start of the video after a seek to the start.
+     *         A seek to the start of a video lands on its first frame, which some formats, such as H.264,
+     *         have after the start, such as at 40 ms.
+     */
+    private static long getNewSegmentVideoTime() {
+        return VideoInformation.getVideoId().equals(videoSeekedToStartId)
+                ? 0
+                : VideoInformation.getVideoTime();
+    }
+
+    public static void onMarkTimeClicked(boolean isStart) {
         try {
             Utils.verifyOnMainThread();
-            newSponsorSegmentDialogShownMillis = VideoInformation.getVideoTime();
-            Context context = SponsorBlockViewController.getOverLaysViewGroupContext();
-
-            Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                    context,
-                    str("morphe_sb_new_segment_title"),
-                    str("morphe_sb_new_segment_mark_time_as_question",
-                            formatSegmentTime(newSponsorSegmentDialogShownMillis)),
-                    null,
-                    str("morphe_sb_new_segment_mark_end"),
-                    () -> {
-                        final long videoLength = VideoInformation.getVideoLength();
-                        newSponsorSegmentEndMillis =
-                                VideoState.getCurrent() == VideoState.ENDED && videoLength > 0
-                                        ? videoLength
-                                        : newSponsorSegmentDialogShownMillis;
-                    },
-                    null,
-                    str("morphe_sb_new_segment_mark_start"),
-                    () -> newSponsorSegmentStartMillis = newSponsorSegmentDialogShownMillis,
-                    true,
-                    false
-            );
-            dialogPair.first.show();
+            final long videoLength = VideoInformation.getVideoLength();
+            setNewSegmentTime(isStart, !isStart && VideoState.getCurrent() == VideoState.ENDED && videoLength > 0
+                    ? videoLength
+                    : getNewSegmentVideoTime());
         } catch (Exception ex) {
-            Logger.printException(() -> "onMarkLocationClicked failure", ex);
+            Logger.printException(() -> "onMarkTimeClicked failure", ex);
+        }
+    }
+
+    public static void onEditTimeClicked(boolean isStart) {
+        try {
+            Utils.verifyOnMainThread();
+            Context context = SponsorBlockViewController.getOverLaysViewGroupContext();
+            EditText editText = new EditText(context);
+            editText.setHint(MANUAL_EDIT_TIME_TEXT_HINT);
+            editText.setText(getNewSegmentTimeText(isStart));
+
+            new CustomDialog.Builder(context)
+                    .setTitle(str(isStart ? "morphe_sb_new_segment_time_start" : "morphe_sb_new_segment_time_end"))
+                    .setEditText(editText)
+                    .setOkButton(() -> {
+                        final long time = parseSegmentTime(editText.getText().toString());
+                        if (time < 0) {
+                            Utils.showSnackbarLong(str("morphe_sb_new_segment_edit_by_hand_parse_error"));
+                        } else {
+                            setNewSegmentTime(isStart, time);
+                        }
+                    })
+                    .setCancelButton()
+                    .show();
+        } catch (Exception ex) {
+            Logger.printException(() -> "onEditTimeClicked failure", ex);
         }
     }
 
@@ -244,28 +302,21 @@ public class SponsorBlockUtils {
             final boolean hasStart = newSponsorSegmentStartMillis >= 0;
             final boolean hasEnd = newSponsorSegmentEndMillis >= 0;
 
-            if (!hasStart && !hasEnd) {
+            if (!hasStart) {
                 Utils.showSnackbarShort(str("morphe_sb_new_segment_mark_locations_first"));
                 return;
             }
 
-            if (hasStart && !hasEnd) {
+            if (!hasEnd) {
                 // Only start marked - offer to submit start as highlight.
-                Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                        context,
-                        str("morphe_sb_new_segment_highlight_title"),
-                        str("morphe_sb_new_segment_highlight_content",
-                                formatSegmentTime(newSponsorSegmentStartMillis)),
-                        null,
-                        str("morphe_sb_new_segment_highlight_submit"),
-                        () -> {
-                            newUserCreatedSegmentCategory = SegmentCategory.HIGHLIGHT;
-                            newSponsorSegmentEndMillis = newSponsorSegmentStartMillis;
-                            submitNewSegment();
-                        },
-                        () -> {}, null, null, true
-                );
-                dialogPair.first.show();
+                new CustomDialog.Builder(context)
+                        .setTitle(str("morphe_sb_new_segment_highlight_title"))
+                        .setMessage(str("morphe_sb_new_segment_highlight_content",
+                                formatSegmentTime(newSponsorSegmentStartMillis)))
+                        .setOkButton(str("morphe_sb_new_segment_highlight_title"),
+                                () -> submitNewSegment(SegmentCategory.HIGHLIGHT))
+                        .setCancelButton()
+                        .show();
                 return;
             }
 
@@ -280,115 +331,107 @@ public class SponsorBlockUtils {
                 return;
             }
 
-            // Normal segment submit flow - show confirm then category picker.
             final long segmentLength = (newSponsorSegmentEndMillis - newSponsorSegmentStartMillis) / 1000;
-            Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                    context,
-                    str("morphe_sb_new_segment_confirm_title"),
-                    str("morphe_sb_new_segment_confirm_content",
-                            formatSegmentTime(newSponsorSegmentStartMillis),
-                            formatSegmentTime(newSponsorSegmentEndMillis),
-                            getTimeSavedString(segmentLength)),
-                    null,
-                    str("morphe_sb_new_segment_confirm_submit"),
-                    () -> {
-                        SponsorBlockViewController.hideNewSegmentLayout();
-                        CharSequence[] titles = getTitlesWithColorDot(
-                                SegmentCategory.categoriesWithoutUnsubmitted());
-                        newUserCreatedSegmentCategory = null;
-                        new AlertDialog.Builder(SponsorBlockViewController.getOverLaysViewGroupContext())
-                                .setTitle(str("morphe_sb_new_segment_choose_category"))
-                                .setSingleChoiceItems(titles, -1, segmentTypeListener)
-                                .setNegativeButton(android.R.string.cancel, null)
-                                .setPositiveButton(android.R.string.ok, segmentCategorySelectedDialogListener)
-                                .show()
-                                .getButton(DialogInterface.BUTTON_POSITIVE)
-                                .setEnabled(false);
-                    },
-                    () -> {}, null, null, true
-            );
-            dialogPair.first.show();
+            showCategorySheet(context,
+                    formatTimeRange(newSponsorSegmentStartMillis, newSponsorSegmentEndMillis)
+                            + " · " + getTimeSavedString(segmentLength),
+                    SegmentCategory.categoriesWithoutUnsubmitted(), true, SponsorBlockUtils::submitNewSegment);
         } catch (Exception ex) {
             Logger.printException(() -> "onPublishClicked failure", ex);
         }
     }
 
-    public static void onVotingClicked(Context context) {
+    /**
+     * Shows the segments and chapters of the video to vote on, and a button to create a new segment.
+     */
+    public static void showSegmentsSheet(Context context) {
         try {
             Utils.verifyOnMainThread();
+            LinearLayout mainLayout = SheetBottomDialog.createMainLayout(context,
+                    str("morphe_sponsorblock_screen_title"));
+            SheetBottomDialog.SlideDialog dialog = SheetBottomDialog.createSlideDialog(context, mainLayout);
+
+            LinearLayout listLayout = new LinearLayout(context);
+            listLayout.setOrientation(LinearLayout.VERTICAL);
+
             SponsorSegment[] segments = SegmentPlaybackController.getSegments();
-            if (segments == null || segments.length == 0) {
-                // Button is hidden if no segments exist.
-                // But if prior video had segments, and current video does not,
-                // then the button persists until the overlay fades out (this is intentional, as abruptly hiding the button is jarring).
-                Utils.showSnackbarShort(str("morphe_sb_vote_no_segments"));
-                return;
-            }
+            if (segments != null) {
+                for (SponsorSegment segment : segments) {
+                    if (segment.category == SegmentCategory.UNSUBMITTED) {
+                        continue;
+                    }
 
-            final int numberOfSegments = segments.length;
-            List<CharSequence> titleList = new ArrayList<>(numberOfSegments);
-            List<SponsorSegment> segmentList = new ArrayList<>(numberOfSegments);
-            for (SponsorSegment segment : segments) {
-                if (segment.category == SegmentCategory.UNSUBMITTED) {
-                    continue;
+                    final boolean isHighlight = segment.category == SegmentCategory.HIGHLIGHT;
+                    String time = isHighlight
+                            ? formatSegmentTime(segment.start)
+                            : formatTimeRange(segment.start, segment.end);
+                    LinearLayout row = createVoteRow(context, dialog, segment.category.getTitleWithColorDot(),
+                            time, segment.votes, segment.isLocked,
+                            vote -> SBRequester.voteForSegmentOnBackgroundThread(segment, vote));
+                    // Highlight segments cannot change category.
+                    if (!isHighlight) {
+                        VoteRow.addButton(row, "pencil", str("morphe_sb_vote_category"), () -> {
+                            dialog.dismiss();
+                            showCategorySheet(context, time, SegmentCategory.categoriesWithoutHighlights(), false,
+                                    category -> SBRequester.voteToChangeCategoryOnBackgroundThread(segment, category));
+                        });
+                    }
+                    listLayout.addView(row);
                 }
+            }
 
-                SpannableStringBuilder spannableBuilder = new SpannableStringBuilder();
-
-                spannableBuilder.append(segment.category.getTitleWithColorDot());
-                spannableBuilder.append('\n');
-
-                String startTime = formatSegmentTime(segment.start);
-                if (segment.category == SegmentCategory.HIGHLIGHT) {
-                    spannableBuilder.append(startTime);
-                } else {
-                    String toFromString = str("morphe_sb_vote_segment_time_to_from",
-                            startTime, formatSegmentTime(segment.end));
-                    spannableBuilder.append(toFromString);
+            SponsorChapter[] chapters = SegmentPlaybackController.getChapters();
+            if (chapters != null) {
+                for (SponsorChapter chapter : chapters) {
+                    listLayout.addView(createVoteRow(context, dialog,
+                            str("morphe_sb_vote_chapter_title", chapter.title),
+                            formatTimeRange(chapter.start, chapter.end), chapter.votes, chapter.isLocked,
+                            vote -> SBRequester.voteForChapterOnBackgroundThread(chapter, vote,
+                                    vote == SegmentVote.DOWNVOTE
+                                            ? () -> SegmentPlaybackController.removeChapter(chapter)
+                                            : null)));
                 }
-
-                spannableBuilder.setSpan(new StyleSpan(Typeface.BOLD),
-                        0, spannableBuilder.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
-
-                titleList.add(spannableBuilder);
-                segmentList.add(segment);
             }
 
-            if (titleList.isEmpty()) {
-                Utils.showSnackbarShort(str("morphe_sb_vote_no_segments"));
-                return;
+            if (listLayout.getChildCount() == 0) {
+                listLayout.addView(CustomDialog.createEmptyText(context, str("morphe_sb_vote_no_segments")));
             }
+            SheetBottomDialog.addScrollableContent(mainLayout, listLayout);
 
-            CharSequence[] titles = titleList.toArray(new CharSequence[0]);
-            SponsorSegment[] filteredSegments = segmentList.toArray(new SponsorSegment[0]);
+            mainLayout.addView(CustomDialog.createButtonRow(context, CustomDialog.createAccentButton(context,
+                    str("morphe_sb_new_segment_create"), () -> {
+                        dialog.dismiss();
+                        SponsorBlockViewController.showNewSegmentLayout();
+                    })));
 
-            new AlertDialog.Builder(context).setItems(titles, (dialog, which) ->
-                    onSegmentVoteClicked(context, filteredSegments[which])).show();
+            PipDismissHelper.dismissOnPip(dialog);
+            dialog.show();
         } catch (Exception ex) {
-            Logger.printException(() -> "onVotingClicked failure", ex);
+            Logger.printException(() -> "showSegmentsSheet failure", ex);
         }
     }
 
-    private static void onNewCategorySelect(SponsorSegment segment, Context context) {
-        try {
-            Utils.verifyOnMainThread();
-            final SegmentCategory[] values = SegmentCategory.categoriesWithoutHighlights();
-
-            new AlertDialog.Builder(context)
-                    .setTitle(str("morphe_sb_new_segment_choose_category"))
-                    .setItems(getTitlesWithColorDot(values), (dialog, which) -> SBRequester.voteToChangeCategoryOnBackgroundThread(segment, values[which]))
-                    .show();
-        } catch (Exception ex) {
-            Logger.printException(() -> "onNewCategorySelect failure", ex);
+    private static LinearLayout createVoteRow(Context context, SheetBottomDialog.SlideDialog dialog,
+                                              CharSequence title, String time, int votes, boolean isLocked,
+                                              Consumer<SegmentVote> onVote) {
+        List<CharSequence> details = new ArrayList<>(3);
+        details.add(time);
+        details.add(str("morphe_sb_vote_segment_votes", statsNumberFormatter.format(votes)));
+        if (isLocked) {
+            SpannableString locked = new SpannableString(str("morphe_sb_vote_segment_locked"));
+            // The votes of a VIP user also change locked segments.
+            if (Settings.SB_USER_IS_VIP.get()) {
+                locked.setSpan(new ForegroundColorSpan(LOCKED_COLOR),
+                        0, locked.length(), Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            details.add(locked);
         }
-    }
 
-    private static CharSequence[] getTitlesWithColorDot(SegmentCategory[] categories) {
-        CharSequence[] titles = new CharSequence[categories.length];
-        for (int i = 0; i < categories.length; i++) {
-            titles[i] = categories[i].getTitleWithColorDot();
-        }
-        return titles;
+        return VoteRow.create(context, null, title, details, true, downvote -> {
+            // The sheet is closed first, so a vote is not sent twice.
+            dialog.dismiss();
+            onVote.accept(downvote ? SegmentVote.DOWNVOTE : SegmentVote.UPVOTE);
+        });
     }
 
     public static void onPreviewClicked() {
@@ -402,7 +445,7 @@ public class SponsorBlockUtils {
                 SegmentPlaybackController.removeUnsubmittedSegments(); // If user hits preview more than once before playing.
                 SegmentPlaybackController.addUnsubmittedSegment(
                         new SponsorSegment(SegmentCategory.UNSUBMITTED, null,
-                                newSponsorSegmentStartMillis, newSponsorSegmentEndMillis, false));
+                                newSponsorSegmentStartMillis, newSponsorSegmentEndMillis, false, 0));
                 VideoInformation.seekTo(newSponsorSegmentStartMillis - 2000);
             }
         } catch (Exception ex) {
@@ -412,41 +455,14 @@ public class SponsorBlockUtils {
 
     public static void showErrorDialog(String dialogMessage) {
         Utils.runOnMainThreadNowOrLater(() -> {
-            Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                    SponsorBlockViewController.getOverLaysViewGroupContext(),
-                    null,
-                    dialogMessage,
-                    null,
-                    null,
-                    () -> {},
-                    null, null, null, true
-            );
-            dialogPair.first.setCancelable(false);
-            dialogPair.first.show();
+            CustomDialog customDialog = new CustomDialog.Builder(
+                    SponsorBlockViewController.getOverLaysViewGroupContext())
+                    .setMessage(dialogMessage)
+                    .setOkButton()
+                    .build();
+            customDialog.getDialog().setCancelable(false);
+            customDialog.show();
         });
-    }
-
-    public static void onEditByHandClicked() {
-        try {
-            Utils.verifyOnMainThread();
-            Context context = SponsorBlockViewController.getOverLaysViewGroupContext();
-            Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                    context,
-                    str("morphe_sb_new_segment_edit_by_hand_title"),
-                    str("morphe_sb_new_segment_edit_by_hand_content"),
-                    null,
-                    str("morphe_sb_new_segment_mark_end"),
-                    () -> showEditByHandInputDialog(false, context),
-                    null,
-                    str("morphe_sb_new_segment_mark_start"),
-                    () -> showEditByHandInputDialog(true, context),
-                    true,
-                    false
-            );
-            dialogPair.first.show();
-        } catch (Exception ex) {
-            Logger.printException(() -> "onEditByHandClicked failure", ex);
-        }
     }
 
     public static String getNumberOfSkipsString(int viewCount) {
@@ -485,6 +501,10 @@ public class SponsorBlockUtils {
         }
     }
 
+    private static String formatTimeRange(long start, long end) {
+        return str("morphe_sb_vote_segment_time_to_from", formatSegmentTime(start), formatSegmentTime(end));
+    }
+
     private static String formatSegmentTime(long segmentTime) {
         // Use same time formatting as shown in the video player.
         final long videoLength = VideoInformation.getVideoLength();
@@ -495,7 +515,7 @@ public class SponsorBlockUtils {
         final long seconds = TimeUnit.MILLISECONDS.toSeconds(segmentTime) % 60;
         final long milliseconds = segmentTime % 1000;
 
-        final String formatPattern;
+        String formatPattern;
         Object[] formatArgs = {minutes, seconds, milliseconds};
 
         if (videoLength < (10 * 60 * 1000)) {
@@ -532,40 +552,5 @@ public class SponsorBlockUtils {
         }
 
         return str("morphe_sb_stats_saved_second_format", secondsFormatted);
-    }
-
-    private static class EditByHandSaveDialogListener {
-        private boolean settingStart;
-        private WeakReference<EditText> editTextRef = new WeakReference<>(null);
-
-        public void saveTime(boolean useCurrentTime) {
-            try {
-                final EditText editText = editTextRef.get();
-                if (editText == null) return;
-
-                final long time;
-                if (useCurrentTime) {
-                    time = VideoInformation.getVideoTime();
-                } else {
-                    time = parseSegmentTime(editText.getText().toString());
-                    if (time < 0) {
-                        Utils.showSnackbarLong(str("morphe_sb_new_segment_edit_by_hand_parse_error"));
-                        return;
-                    }
-                }
-
-                if (settingStart) {
-                    newSponsorSegmentStartMillis = Math.max(time, 0);
-                } else {
-                    newSponsorSegmentEndMillis = time;
-                }
-
-                if (useCurrentTime) {
-                    showEditByHandInputDialog(settingStart, editText.getContext());
-                }
-            } catch (Exception ex) {
-                Logger.printException(() -> "EditByHandSaveDialogListener failure", ex);
-            }
-        }
     }
 }

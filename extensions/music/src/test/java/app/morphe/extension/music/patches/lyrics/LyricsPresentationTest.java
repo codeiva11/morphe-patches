@@ -30,7 +30,8 @@ public class LyricsPresentationTest {
     public void setUp() {
         LyricsTestEnv.bootstrap();
         LyricsPresentation.resetTrackCycle();
-        LyricsPresentation.setMainLineOnlyState(false, false, null, null);
+        LyricsManager.displayState().loaded(null, null);
+        LyricsManager.displayState().renderMode("NONE", false, false, false);
         // Pin the settings these tests touch so shared JVM state from other test classes cannot leak in.
         Settings.LYRICS_FORCE_CAPITALIZE.save(false);
         Settings.LYRICS_STRIP_TRAILING_PUNCTUATION.save(false);
@@ -43,7 +44,7 @@ public class LyricsPresentationTest {
         Settings.LYRICS_MINI_INSTRUMENTAL.save(MiniLyricsFormatter.DEFAULT_INSTRUMENTAL);
     }
 
-    // ── isFormattingEnabled ──
+    // -- isFormattingEnabled --
 
     @Test
     public void isFormattingDisabledByDefault() {
@@ -79,7 +80,7 @@ public class LyricsPresentationTest {
         assertFalse(LyricsPresentation.isFormattingEnabled());
     }
 
-    // ── formatText ──
+    // -- formatText --
 
     @Test
     public void formatTextReturnsRawWhenFormattingDisabled() {
@@ -99,7 +100,7 @@ public class LyricsPresentationTest {
         assertEquals("hello", LyricsPresentation.formatText("hello."));
     }
 
-    // ── format (delegation) ──
+    // -- format (delegation) --
 
     @Test
     public void formatDelegatesToFormatterWithDefaults() {
@@ -135,7 +136,7 @@ public class LyricsPresentationTest {
         assertEquals("你好", result.text());
     }
 
-    // ── trackLabel / resetTrackCycle ──
+    // -- trackLabel / resetTrackCycle --
 
     @Test
     public void trackLabelHidesVariantSegmentWithDefaultFormat() {
@@ -164,7 +165,7 @@ public class LyricsPresentationTest {
         assertEquals("Other", LyricsPresentation.trackLabel("Other", "Artist"));
     }
 
-    // ── miniLine ──
+    // -- miniLine --
 
     @Test
     public void miniLineReturnsVocalText() {
@@ -185,14 +186,14 @@ public class LyricsPresentationTest {
         Lyrics lyrics = LyricsFixtures.synced(
                 new LyricsLine(0, 2000, "hello", List.of()),
                 new LyricsLine(5000, 7000, "world", List.of()));
-        // Gap is [2000, 5000). Position 3000 → selectionPosition 3800 → instrumental frame 1.
+        // Gap is [2000, 5000). Position 3000 -> selectionPosition 3800 -> instrumental frame 1.
         assertEquals("♪♪", LyricsPresentation.miniLine(lyrics, 10000, 3000, "Song", "Artist"));
     }
 
     @Test
     public void miniLineReturnsInstrumentalBeforeFirstLine() {
         Lyrics lyrics = LyricsFixtures.synced(new LyricsLine(5000, 7000, "hello", List.of()));
-        // Gap is [0, 5000). Position 0 → selectionPosition 800 → instrumental frame 0.
+        // Gap is [0, 5000). Position 0 -> selectionPosition 800 -> instrumental frame 0.
         assertEquals("♪", LyricsPresentation.miniLine(lyrics, 10000, 0, "Song", "Artist"));
     }
 
@@ -203,23 +204,24 @@ public class LyricsPresentationTest {
         assertNull(LyricsPresentation.miniLine(empty, 10000, 1000, "Song", "Artist"));
     }
 
-    // ── setMainLineOnlyState ──
-
     @Test
-    public void setMainLineOnlyStateShowsTranslation() {
+    public void renderStateShowsTranslation() {
         Lyrics lyrics = LyricsFixtures.synced(new LyricsLine(0, 5000, "hello", List.of()));
         List<String> translatedLines = List.of("translated text");
-        LyricsPresentation.setMainLineOnlyState(true, false, translatedLines, null);
+        LyricsDisplayState state = LyricsManager.displayState();
+        state.loaded(lyrics, lyrics);
+        state.setTranslation(translatedLines, false, false, null, lyrics, "en");
+        state.renderMode("TRANS", true, false, false);
         // Translation replaces the text; hidden :(x{n}): leaves a trailing space.
         assertEquals("translated text ",
                 LyricsPresentation.miniLine(lyrics, 10000, 1000, "Song", "Artist"));
     }
 
     @Test
-    public void setMainLineOnlyStateFallsBackToOriginalWithoutTranslation() {
+    public void renderStateFallsBackToOriginalWithoutTranslation() {
         Lyrics lyrics = LyricsFixtures.synced(new LyricsLine(0, 5000, "hello", List.of()));
-        // translationOnly is true but the translation list is null → original text is shown.
-        LyricsPresentation.setMainLineOnlyState(true, false, null, null);
+        // translationShown is true but the translation list is null -> original text is shown.
+        LyricsManager.displayState().renderMode("TRANS", true, false, false);
         assertEquals("hello ", LyricsPresentation.miniLine(lyrics, 10000, 1000, "Song", "Artist"));
     }
 }

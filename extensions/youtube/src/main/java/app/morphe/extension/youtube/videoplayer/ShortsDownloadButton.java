@@ -21,10 +21,9 @@ import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.components.BufferAsciiStrings;
 import app.morphe.extension.shared.settings.BooleanSetting;
-import app.morphe.extension.shared.spoof.SpoofAppVersionPatch;
 import app.morphe.extension.youtube.patches.DownloadsPatch;
-import app.morphe.extension.youtube.patches.VersionCheckPatch;
 import app.morphe.extension.youtube.patches.components.LayoutComponentsFilter;
+import app.morphe.extension.youtube.patches.spoof.SpoofAppVersionPatch;
 import app.morphe.extension.youtube.patches.utils.FlyoutUtils;
 import app.morphe.extension.youtube.settings.Settings;
 
@@ -36,17 +35,19 @@ import app.morphe.extension.youtube.settings.Settings;
 @SuppressWarnings("unused")
 public final class ShortsDownloadButton {
 
-    private static final boolean USE_EXPERIMENTAL_ICONS = VersionCheckPatch.IS_20_31_OR_GREATER
-            && !SpoofAppVersionPatch.isSpoofingToLessThan("20.31.00");
-
-    static final String DOWNLOAD_ICON = USE_EXPERIMENTAL_ICONS
+    public static final String DOWNLOAD_ICON = SpoofAppVersionPatch.HAS_EXPERIMENTAL_ICONS
             ? "yt_outline_experimental_download_vd_theme_24"
             : "yt_outline_download_black_24";
 
     /**
      * Duration of a video, such as 6:01 or 1:02:03, at the start of a text of the card.
      */
-    private static final Pattern DURATION_PATTERN = Pattern.compile("(?:^|\u2759)\\d{1,2}(?::[0-5]\\d){1,2}");
+    private static final Pattern DURATION_PATTERN = Pattern.compile("(?:^|❙)\\d{1,2}(?::[0-5]\\d){1,2}");
+
+    /**
+     * Texts of the download item of the menus. Newer app versions also have the second text.
+     */
+    private static final String[] APP_DOWNLOAD_TEXTS = {"add_video_to_offline", "menu_add_to_offline"};
 
     /**
      * Time for the menu to close, so a menu or dialog opened by the download is not dismissed with it.
@@ -91,13 +92,19 @@ public final class ShortsDownloadButton {
                 return nextButtonIndex;
             }
 
-            String text = str("morphe_shorts_download_flyout_title");
             // The menus leave out the download item of the app when its text is hidden
             // by "Hide feed flyout menu", so this item is left out as well.
-            if (!isShort && Settings.HIDE_FEED_FLYOUT_MENU.get()
-                    && (LayoutComponentsFilter.isFlyoutMenuFiltered(text)
-                    || LayoutComponentsFilter.isFlyoutMenuFiltered(ResourceUtils.getString("menu_offline_placeholder")))) {
-                return nextButtonIndex;
+            String text = str("morphe_download");
+            if (!isShort && Settings.HIDE_FEED_FLYOUT_MENU.get()) {
+                if (LayoutComponentsFilter.isFlyoutMenuFiltered(text)) {
+                    return nextButtonIndex;
+                }
+                for (String appDownloadText : APP_DOWNLOAD_TEXTS) {
+                    if (ResourceUtils.getStringIdentifier(appDownloadText) != 0
+                            && LayoutComponentsFilter.isFlyoutMenuFiltered(ResourceUtils.getString(appDownloadText))) {
+                        return nextButtonIndex;
+                    }
+                }
             }
 
             if (downloadIcon == null) {

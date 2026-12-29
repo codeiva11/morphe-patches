@@ -18,8 +18,6 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.LayerDrawable;
 import android.os.Bundle;
 import android.util.AttributeSet;
-import android.util.DisplayMetrics;
-import android.util.Pair;
 import android.util.TypedValue;
 import android.view.View;
 import android.view.ViewGroup;
@@ -36,6 +34,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.ObjIntConsumer;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceType;
@@ -58,8 +57,8 @@ public class IconListPreference extends CustomDialogListPreference {
 
     public static final int ID_MORPHE_ITEM_ICON = View.generateViewId();
 
-    static final float ICON_SIZE_DP = 48f;
-    static final float ICON_CORNER_RADIUS_FRACTION = 0.22f;
+    private static final float ICON_SIZE_DP = 48f;
+    private static final float ICON_CORNER_RADIUS_FRACTION = 0.22f;
 
     /**
      * Mipmap resource names of the launcher icons of the app, such as the original unpatched
@@ -104,14 +103,6 @@ public class IconListPreference extends CustomDialogListPreference {
     @Nullable
     private Drawable[] iconDrawables;
 
-    public IconListPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-    }
-
-    public IconListPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-    }
-
     public IconListPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
     }
@@ -121,36 +112,37 @@ public class IconListPreference extends CustomDialogListPreference {
     }
 
     /**
-     * Builds a rounded icon drawable for each entry by combining
-     * {@code morphe_adaptive_background_{value}} and {@code morphe_adaptive_foreground_{value}}.
-     * Falls back to the app's launcher icon for unrecognized entries (e.g. ORIGINAL).
+     * @return The size of the icon of a row, a dimension in pixels or
+     *         {@link ViewGroup.LayoutParams#WRAP_CONTENT} for the width of the drawable.
      */
-    @NonNull
-    protected Drawable[] resolveIconDrawables() {
-        CharSequence[] values = getEntryValues();
-        if (values == null) return new Drawable[0];
+    protected int getIconWidth() {
+        return Dim.dp48;
+    }
 
-        Context context = getContext();
-        DisplayMetrics dm = context.getResources().getDisplayMetrics();
-        int sizePx = Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, ICON_SIZE_DP, dm));
-        float cornerRadius = sizePx * ICON_CORNER_RADIUS_FRACTION;
-
-        Drawable[] drawables = new Drawable[values.length];
-        for (int i = 0; i < values.length; i++) {
-            String suffix = values[i].toString().toLowerCase(Locale.US);
-            drawables[i] = buildIconDrawable(context, suffix, sizePx, cornerRadius);
-        }
-        return drawables;
+    protected int getIconHeight() {
+        return Dim.dp48;
     }
 
     /**
-     * Combines background + foreground for a given style suffix into a single
-     * rounded-corner drawable rendered at {@code sizePx}.
+     * @return If a row with an icon shows the icon in place of the name, for an icon that shows
+     *         the name itself, such as a logo. A row without an icon still shows its name.
+     */
+    protected boolean iconReplacesText() {
+        return false;
+    }
+
+    /**
+     * Combines {@code morphe_adaptive_background_{value}} and {@code morphe_adaptive_foreground_{value}}
+     * into a rounded icon. Falls back to the app's launcher icon for unrecognized entries (e.g. ORIGINAL).
+     *
+     * @param value Value of the entry.
+     * @return Null if the entry has no icon.
      */
     @Nullable
-    private static Drawable buildIconDrawable(
-            Context context, String suffix, int sizePx, float cornerRadius) {
+    protected Drawable resolveIconDrawable(String value) {
+        String suffix = value.toLowerCase(Locale.US);
         try {
+            Context context = getContext();
             int bgResId = resolveResId("morphe_adaptive_background_" + suffix);
             int fgResId = resolveResId("morphe_adaptive_foreground_" + suffix);
 
@@ -169,9 +161,9 @@ public class IconListPreference extends CustomDialogListPreference {
                                 () -> resolveAppLauncherIconDrawable(context, suffix)));
             }
 
-            return renderToRounded(context.getResources(), source, sizePx, cornerRadius, isAdaptive);
+            return renderToRounded(source, isAdaptive);
         } catch (Exception ex) {
-            Logger.printInfo(() -> "buildIconDrawable failure: " + suffix, ex);
+            Logger.printInfo(() -> "resolveIconDrawable failure: " + suffix, ex);
             return null;
         }
     }
@@ -182,31 +174,47 @@ public class IconListPreference extends CustomDialogListPreference {
         return resId;
     }
 
-    @NonNull
-    static Drawable renderToRounded(
-            Resources res, Drawable source, int sizePx, float cornerRadius, boolean isAdaptive) {
+    /**
+     * @param draw Draws an icon with the size in pixels on the canvas, which has rounded corners.
+     */
+    Drawable createRoundedIcon(ObjIntConsumer<Canvas> draw) {
+        Resources res = getContext().getResources();
+        final int sizePx = Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, ICON_SIZE_DP, res.getDisplayMetrics()));
+        final float cornerRadius = sizePx * ICON_CORNER_RADIUS_FRACTION;
+
         Bitmap bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(bmp);
         Path clip = new Path();
         clip.addRoundRect(0, 0, sizePx, sizePx, cornerRadius, cornerRadius, Path.Direction.CW);
         canvas.clipPath(clip);
-        if (isAdaptive) {
-            // Adaptive icon layers use a 108dp canvas with a 72dp safe zone.
-            // Scale so the safe-zone content fills the full bitmap.
-            int scaledSize = Math.round(sizePx * (108f / 72f));
-            int offset = (scaledSize - sizePx) / 2;
-            source.setBounds(-offset, -offset, sizePx + offset, sizePx + offset);
-        } else {
-            source.setBounds(0, 0, sizePx, sizePx);
-        }
-        source.draw(canvas);
+        draw.accept(canvas, sizePx);
         return new BitmapDrawable(res, bmp);
+    }
+
+    private Drawable renderToRounded(Drawable source, boolean isAdaptive) {
+        return createRoundedIcon((canvas, sizePx) -> {
+            if (isAdaptive) {
+                // Adaptive icon layers use a 108dp canvas with a 72dp safe zone.
+                // Scale so the safe-zone content fills the full bitmap.
+                int scaledSize = Math.round(sizePx * (108f / 72f));
+                int offset = (scaledSize - sizePx) / 2;
+                source.setBounds(-offset, -offset, sizePx + offset, sizePx + offset);
+            } else {
+                source.setBounds(0, 0, sizePx, sizePx);
+            }
+            source.draw(canvas);
+        });
     }
 
     @Override
     protected void showDialog(Bundle state) {
         if (iconDrawables == null) {
-            iconDrawables = resolveIconDrawables();
+            CharSequence[] values = getEntryValues();
+            iconDrawables = new Drawable[values == null ? 0 : values.length];
+            for (int i = 0; i < iconDrawables.length; i++) {
+                iconDrawables[i] = resolveIconDrawable(values[i].toString());
+            }
         }
 
         // Fall back to parent if no drawables could be resolved.
@@ -247,20 +255,15 @@ public class IconListPreference extends CustomDialogListPreference {
             }
         }
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                getTitle() != null ? getTitle().toString() : "",
-                null, null, null, null,
-                this::clearHighlightedEntriesForDialog,
-                null, null,
-                true
-        );
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(getTitle() != null ? getTitle().toString() : "")
+                .setCancelButton(this::clearHighlightedEntriesForDialog)
+                .build();
 
-        Dialog dialog = dialogPair.first;
+        Dialog dialog = customDialog.getDialog();
         dialog.setOnDismissListener(d -> clearHighlightedEntriesForDialog());
 
-        LinearLayout mainLayout = dialogPair.second;
-        mainLayout.addView(listView, mainLayout.getChildCount() - 1, new LinearLayout.LayoutParams(
+        customDialog.addContent(listView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f));
 
         listView.setOnItemClickListener((parent, view, position, id) -> {
@@ -285,7 +288,7 @@ public class IconListPreference extends CustomDialogListPreference {
      * Adapter that renders each list row with a checkmark, an adaptive icon preview,
      * and a text label.
      */
-    public static class IconListPreferenceAdapter extends ArrayAdapter<CharSequence> {
+    public class IconListPreferenceAdapter extends ArrayAdapter<CharSequence> {
 
         private static class ViewHolder {
             ImageView checkIcon;
@@ -325,8 +328,9 @@ public class IconListPreference extends CustomDialogListPreference {
                 ImageView itemIcon = new ImageView(itemContext);
                 itemIcon.setId(ID_MORPHE_ITEM_ICON);
                 itemIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                itemIcon.setAdjustViewBounds(true);
                 itemIcon.setVisibility(View.INVISIBLE);
-                LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(Dim.dp48, Dim.dp48);
+                LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(getIconWidth(), getIconHeight());
                 iconParams.setMarginEnd(Dim.dp(14));
                 // Before the text, after the checkmark and its placeholder.
                 row.addView(itemIcon, row.getChildCount() - 1, iconParams);
@@ -356,8 +360,12 @@ public class IconListPreference extends CustomDialogListPreference {
                     holder.itemIcon.setImageDrawable(icon);
                     holder.itemIcon.setVisibility(View.VISIBLE);
                 } else {
-                    holder.itemIcon.setVisibility(View.INVISIBLE);
+                    // The names of a list of icons line up, a name alone has no gap before it.
+                    holder.itemIcon.setVisibility(iconReplacesText() ? View.GONE : View.INVISIBLE);
                 }
+                final boolean iconOnly = iconReplacesText() && icon != null;
+                holder.itemText.setVisibility(iconOnly ? View.GONE : View.VISIBLE);
+                holder.itemIcon.setContentDescription(iconOnly ? getItem(position) : null);
             }
 
             return view;

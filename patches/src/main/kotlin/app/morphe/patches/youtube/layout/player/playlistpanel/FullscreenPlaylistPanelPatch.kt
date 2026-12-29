@@ -8,7 +8,6 @@
 package app.morphe.patches.youtube.layout.player.playlistpanel
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.patch.patch
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
@@ -37,12 +36,12 @@ val fullscreenPlaylistPanelPatch = patch(
     compatibleWith(COMPATIBILITY_YOUTUBE)
 
     execute {
-        PreferenceScreen.PLAYER.addPreferences(
-            SwitchPreference("morphe_fullscreen_playlist_panel")
+        PreferenceScreen.PLAYER_FULLSCREEN.addPreferences(
+            SwitchPreference("morphe_fullscreen_playlist_panel", summary = true)
         )
 
         // Keep fullscreen when the playlist panel opens.
-        PanelExitsFullscreenFingerprint.method.addInstructionsWithLabels(
+        PanelExitsFullscreenFingerprint.method.addInstructions(
             0,
             """
                 invoke-static { }, $EXTENSION_CLASS->keepFullscreen()Z
@@ -59,12 +58,12 @@ val fullscreenPlaylistPanelPatch = patch(
         // config only on phones. Without it the panel opens in the watch column, which fullscreen hides.
         PanelModeFingerprint.matchAll().forEach { match ->
             match.method.apply {
-                // The read of the server config: the boolean field, or the result of the static call.
-                val configIndex = match.instructionMatches.first().index
-                val register = getInstruction<OneRegisterInstruction>(configIndex).registerA
+                // The branch that checks whether the server config enables the fullscreen overlay.
+                val branch = match.instructionMatches[1]
+                val register = branch.getInstruction<OneRegisterInstruction>().registerA
 
                 addInstructions(
-                    configIndex + 1,
+                    branch.index,
                     """
                         invoke-static { v$register }, $EXTENSION_CLASS->useFullscreenOverlay(Z)Z
                         move-result v$register
@@ -74,7 +73,7 @@ val fullscreenPlaylistPanelPatch = patch(
         }
 
         // In the overlay YouTube refuses most panels unless a server config allows them.
-        PanelRefusedFingerprint.let {
+        PanelRefusedConfigFingerprint.let {
             it.method.apply {
                 val readIndex = it.instructionMatches.last().index
                 val register = getInstruction<TwoRegisterInstruction>(readIndex).registerA

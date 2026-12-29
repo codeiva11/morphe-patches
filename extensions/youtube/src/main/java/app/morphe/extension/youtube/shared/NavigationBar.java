@@ -14,7 +14,9 @@ import android.graphics.drawable.Drawable;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -35,11 +37,13 @@ import app.morphe.extension.shared.ResourceType;
 import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.components.ContextInterface;
-import app.morphe.extension.shared.spoof.SpoofAppVersionPatch;
+import app.morphe.extension.shared.ui.AfterDetached;
+import app.morphe.extension.shared.ui.ViewParents;
 import app.morphe.extension.youtube.patches.ClassicSubscriptionsLayoutPatch;
-import app.morphe.extension.youtube.patches.VersionCheckPatch;
+import app.morphe.extension.youtube.patches.UnwatchedVideosButton;
 import app.morphe.extension.youtube.patches.ghostplay.GhostPlayPatch;
 import app.morphe.extension.youtube.patches.ghostplay.GhostPlayToolbarButton;
+import app.morphe.extension.youtube.patches.spoof.SpoofAppVersionPatch;
 import app.morphe.extension.youtube.settings.Settings;
 
 @SuppressWarnings("unused")
@@ -50,6 +54,29 @@ public final class NavigationBar {
      */
     public interface AppCompatToolbarPatchInterface {
         Drawable patch_getNavigationIcon();
+    }
+
+    /**
+     * Implemented on the native browse fragment, which Android tags on its root view.
+     */
+    public interface BrowsePage {
+        @Nullable
+        String patch_getBrowseId();
+
+        /**
+         * Calls the hooks of the browse id with the browse id of this page, as when the page is opened.
+         */
+        void patch_showBrowseId();
+    }
+
+    /**
+     * Implemented on the fragment of the search results.
+     */
+    public interface SearchResultsPage {
+        /**
+         * Calls the hooks of the search results, as when the search results are opened.
+         */
+        void patch_showSearchResults();
     }
 
     /**
@@ -94,6 +121,7 @@ public final class NavigationBar {
     public static void searchBarResultsViewLoaded(View searchbarResults) {
         searchBarResultsRef = new WeakReference<>(searchbarResults);
         isSearchBarAttached = searchbarResults.isAttachedToWindow();
+        UnwatchedVideosButton.refresh();
 
         searchbarResults.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override
@@ -104,6 +132,7 @@ public final class NavigationBar {
                 }
                 if (view == searchBarResultsRef.get()) {
                     isSearchBarAttached = true;
+                    UnwatchedVideosButton.refresh();
                     Logger.printVerbose(() -> "Search bar shown");
                 }
             }
@@ -117,10 +146,21 @@ public final class NavigationBar {
                 if (view == searchBarResultsRef.get()) {
                     // View#isShown() is still true while the detach listeners are called.
                     isSearchBarAttached = false;
+                    UnwatchedVideosButton.refresh();
                     Logger.printVerbose(() -> "Search bar hidden");
                 }
             }
         });
+    }
+
+    private static volatile WeakReference<FrameLayout> toolbarLayoutRef = new WeakReference<>(null);
+
+    /**
+     * @return The layout of the toolbar at the top of the browse pages, or null if not yet created.
+     */
+    @Nullable
+    public static FrameLayout getToolbarLayout() {
+        return toolbarLayoutRef.get();
     }
 
     /**
@@ -137,6 +177,7 @@ public final class NavigationBar {
         }
 
         toolbarResultsRef = new WeakReference<>(toolbar);
+        toolbarLayoutRef = new WeakReference<>(layout);
 
         if (GhostPlayPatch.isPatchIncluded()) {
             GhostPlayToolbarButton.attachToToolbar(layout);
@@ -150,10 +191,26 @@ public final class NavigationBar {
      */
     public static boolean isSearchBarActive() {
         View searchbarResults = searchBarResultsRef.get();
-        return searchbarResults != null
-                && searchbarResults != closingSearchBarResultsRef.get()
-                && isSearchBarAttached
-                && searchbarResults.isShown();
+        if (searchbarResults == null || !isSearchBarAttached) {
+            return false;
+        }
+        if (!searchbarResults.isShown()) {
+            clearSearchBarClosingIfHidden(searchbarResults);
+            return false;
+        }
+        return searchbarResults != closingSearchBarResultsRef.get();
+    }
+
+    /**
+     * The search results are kept hidden under the page opened from them (see DisableAutoFeedRefreshPatch),
+     * so the search bar of the closing search can stay attached but hidden instead of detaching.
+     * Then it is no longer closing, and it is active as soon as the search results are shown again.
+     */
+    private static void clearSearchBarClosingIfHidden(View searchbarResults) {
+        if (searchbarResults == closingSearchBarResultsRef.get()) {
+            closingSearchBarResultsRef = new WeakReference<>(null);
+            Logger.printDebug(() -> "Search bar hidden under the page");
+        }
     }
 
     /**
@@ -187,7 +244,7 @@ public final class NavigationBar {
      * <p>
      * Only this search bar is considered closed, so a search bar loaded again
      * (such as going back to the previous search) is active as soon as it is shown.
-     * Cleared when this search bar is detached (closed) or attached again.
+     * Cleared when this search bar is detached (closed), attached again, or hidden.
      */
     private static volatile WeakReference<View> closingSearchBarResultsRef = new WeakReference<>(null);
 
@@ -213,16 +270,85 @@ public final class NavigationBar {
         closingSearchBarResultsRef = new WeakReference<>(searchbarResults);
 
         Utils.runOnMainThreadDelayed(() -> {
-            if (closingSearchBarResultsRef.get() == searchbarResults) {
+            if (!searchbarResults.isShown()) {
+                clearSearchBarClosingIfHidden(searchbarResults);
+            } else if (closingSearchBarResultsRef.get() == searchbarResults) {
                 Logger.printExceptionIfDebug(() -> "Search bar was not closed");
                 closingSearchBarResultsRef = new WeakReference<>(null);
             }
         }, SEARCH_BAR_CLOSING_TIMEOUT_MILLISECONDS);
     }
 
+    /**
+     * @return If the toolbar shows the back button of the shown page. The back button of the previous page,
+     * which stays a moment after a kept page is shown again (see {@link #keptPageShown()}), is not counted.
+     */
     public static boolean isBackButtonVisible() {
         AppCompatToolbarPatchInterface toolbar = toolbarResultsRef.get();
-        return toolbar != null && toolbar.patch_getNavigationIcon() != null;
+        if (toolbar == null || toolbar.patch_getNavigationIcon() == null) {
+            return false;
+        }
+        View previousPageBackButton = previousPageBackButtonRef.get();
+        return previousPageBackButton == null || getBackButton() != previousPageBackButton;
+    }
+
+    /**
+     * Back button of the page that was shown before a kept page was shown again, until the toolbar removes it.
+     */
+    private static volatile WeakReference<View> previousPageBackButtonRef = new WeakReference<>(null);
+
+    private static final View.OnAttachStateChangeListener previousPageBackButtonRemovedListener =
+            new AfterDetached() {
+                @Override
+                public void onViewDetachedFromWindow(@NonNull View view) {
+                    view.removeOnAttachStateChangeListener(this);
+                    if (view == previousPageBackButtonRef.get()) {
+                        previousPageBackButtonRef = new WeakReference<>(null);
+                    }
+                }
+            };
+
+    /**
+     * Called when a kept page that shows no back button, Home or Subscriptions, is shown again
+     * (see DisableAutoFeedRefreshPatch).
+     * The page sets its toolbar buttons at once, but the toolbar removes the back button of the previous page
+     * later, so until then the back button is not the one of the shown page.
+     */
+    public static void keptPageShown() {
+        View backButton = getBackButton();
+        if (backButton != null && backButton != previousPageBackButtonRef.get()) {
+            previousPageBackButtonRef = new WeakReference<>(backButton);
+            backButton.addOnAttachStateChangeListener(previousPageBackButtonRemovedListener);
+        }
+    }
+
+    /**
+     * Called when a page is opened, and not a kept page shown again (see DisableAutoFeedRefreshPatch).
+     */
+    public static void pageOpened() {
+        previousPageBackButtonRef = new WeakReference<>(null);
+    }
+
+    /**
+     * @return The back button of the toolbar, the button that shows the navigation icon, or null if it is not shown.
+     */
+    @Nullable
+    private static View getBackButton() {
+        AppCompatToolbarPatchInterface toolbar = toolbarResultsRef.get();
+        if (!(toolbar instanceof ViewGroup toolbarView)) {
+            return null;
+        }
+        Drawable icon = toolbar.patch_getNavigationIcon();
+        if (icon == null) {
+            return null;
+        }
+        for (int i = 0, count = toolbarView.getChildCount(); i < count; i++) {
+            View child = toolbarView.getChildAt(i);
+            if (child instanceof ImageView button && button.getDrawable() == icon) {
+                return child;
+            }
+        }
+        return null;
     }
 
     //
@@ -379,12 +505,16 @@ public final class NavigationBar {
      * Tapping a navigation tab while the search is on screen closes the search,
      * but does not select the tab again if it is already selected.
      */
-    public static void navigationBarTouched(MotionEvent event) {
+    public static void navigationBarTouched(View navigationBar, MotionEvent event) {
         try {
+            if (touchedNavigationBarRef.get() != navigationBar) {
+                touchedNavigationBarRef = new WeakReference<>(navigationBar);
+            }
+
             switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN -> touchedNavigationButton = getNavigationButtonAt(event);
+                case MotionEvent.ACTION_DOWN -> touchedNavigationButton = getNavigationButtonAt(navigationBar, event);
                 case MotionEvent.ACTION_UP -> {
-                    NavigationButton button = getNavigationButtonAt(event);
+                    NavigationButton button = getNavigationButtonAt(navigationBar, event);
                     if (button != null && button == touchedNavigationButton) {
                         tappedNavigationButton = button;
                         tappedNavigationButtonTime = SystemClock.uptimeMillis();
@@ -402,23 +532,78 @@ public final class NavigationBar {
     }
 
     @Nullable
-    private static NavigationButton getNavigationButtonAt(MotionEvent event) {
-        final float x = event.getRawX();
-        final float y = event.getRawY();
-        int[] location = new int[2];
-
+    private static NavigationButton getNavigationButtonAt(View navigationBar, MotionEvent event) {
         for (Map.Entry<View, NavigationButton> entry : viewToButtonMap.entrySet()) {
-            View view = entry.getKey();
-            if (!view.isShown()) {
-                continue;
-            }
-            view.getLocationOnScreen(location);
-            if (x >= location[0] && x < location[0] + view.getWidth()
-                    && y >= location[1] && y < location[1] + view.getHeight()) {
+            if (isTouchInView(navigationBar, event, entry.getKey())) {
                 return entry.getValue();
             }
         }
         return null;
+    }
+
+    /**
+     * Navigation bar that got the last touch.
+     * Accessed only on the main thread.
+     */
+    private static WeakReference<View> touchedNavigationBarRef = new WeakReference<>(null);
+
+    /**
+     * Accessed only on the main thread.
+     */
+    private static final int[] touchedNavigationBarLocation = new int[2];
+
+    /**
+     * Injection point.
+     * <p>
+     * Replaces {@link MotionEvent#getRawX()} of a touch on the navigation bar.
+     * The navigation bar finds the button under a touch by subtracting {@link View#getLocationOnScreen(int[])}
+     * from the raw coordinates of the touch. In a scaled window, such as the floating window of some devices,
+     * the raw coordinates are not in the space of {@link View#getLocationOnScreen(int[])}, so a touch misses
+     * the buttons and they do not respond. The touch is relative to the navigation bar, so its coordinates
+     * plus the location on screen of the navigation bar are always in that space.
+     */
+    public static float getTouchRawX(MotionEvent event) {
+        View navigationBar = touchedNavigationBarRef.get();
+        if (navigationBar == null) return event.getRawX();
+        navigationBar.getLocationOnScreen(touchedNavigationBarLocation);
+        return event.getX() + touchedNavigationBarLocation[0];
+    }
+
+    /**
+     * Injection point.
+     * <p>
+     * Replaces {@link MotionEvent#getRawY()} of a touch on the navigation bar.
+     *
+     * @see #getTouchRawX(MotionEvent)
+     */
+    public static float getTouchRawY(MotionEvent event) {
+        View navigationBar = touchedNavigationBarRef.get();
+        if (navigationBar == null) return event.getRawY();
+        navigationBar.getLocationOnScreen(touchedNavigationBarLocation);
+        return event.getY() + touchedNavigationBarLocation[1];
+    }
+
+    /**
+     * @param navigationBar The navigation bar, which the coordinates of the touch are relative to.
+     * @return If a touch on the navigation bar is inside a shown view.
+     * @see #getTouchRawX(MotionEvent)
+     */
+    public static boolean isTouchInView(View navigationBar, MotionEvent event, View view) {
+        if (!view.isShown()) return false;
+        int[] location = new int[2];
+        navigationBar.getLocationOnScreen(location);
+        final float x = event.getX() + location[0];
+        final float y = event.getY() + location[1];
+        view.getLocationOnScreen(location);
+        float width = view.getWidth();
+        float height = view.getHeight();
+        // The buttons are scaled down to make room for the search button of the liquid glass.
+        for (View scaled = view; scaled != null && scaled != navigationBar; scaled = ViewParents.parentOf(scaled)) {
+            width *= scaled.getScaleX();
+            height *= scaled.getScaleY();
+        }
+        return x >= location[0] && x < location[0] + width
+                && y >= location[1] && y < location[1] + height;
     }
 
     /**
@@ -684,7 +869,7 @@ public final class NavigationBar {
      * Custom cairo notification filled icon to fix unpatched app missing resource.
      */
     private static final int fillBellCairoBlack = ResourceUtils.getIdentifier(ResourceType.DRAWABLE,
-            VersionCheckPatch.IS_20_31_OR_GREATER && !SpoofAppVersionPatch.isSpoofingToLessThan("20.31.00")
+            SpoofAppVersionPatch.HAS_EXPERIMENTAL_ICONS
                     ? "yt_fill_experimental_bell_vd_theme_24"
                     : "morphe_fill_bell_cairo_black_24"
     );
@@ -728,6 +913,14 @@ public final class NavigationBar {
          */
         WATCH_LATER("WATCH_LATER", "WATCH_LATER_FILLED", "WATCH_LATER_CAIRO"),
         /**
+         * Only shown when 'Show Downloads' is turned on.
+         */
+        DOWNLOADS("OFFLINE_DOWNLOAD", "OFFLINE_DOWNLOAD_CAIRO"),
+        /**
+         * Only shown when 'Show History' is turned on.
+         */
+        HISTORY("WATCH_HISTORY", "WATCH_HISTORY_CAIRO"),
+        /**
          * Only shown when 'Show Series in navigation bar' is turned on.
          */
         SERIES("PLAYLISTS"),
@@ -766,7 +959,8 @@ public final class NavigationBar {
          */
         boolean closesSearch() {
             return this == HOME || this == SHORTS || this == SUBSCRIPTIONS
-                    || this == NOTIFICATIONS || this == SERIES || this == WATCH_LATER || this == LIBRARY;
+                    || this == NOTIFICATIONS || this == SERIES || this == WATCH_LATER
+                    || this == DOWNLOADS || this == HISTORY || this == LIBRARY;
         }
 
         /**

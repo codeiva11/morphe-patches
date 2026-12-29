@@ -12,16 +12,13 @@ import static app.morphe.extension.shared.settings.preference.ColorPickerPrefere
 import static app.morphe.extension.youtube.patches.LoopCountPatch.MAX_LOOP_COUNT;
 import static app.morphe.extension.youtube.patches.LoopCountPatch.MIN_LOOP_COUNT;
 
-import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.ShapeDrawable;
 import android.graphics.drawable.shapes.OvalShape;
-import android.graphics.drawable.shapes.RoundRectShape;
 import android.text.InputFilter;
 import android.text.InputType;
-import android.util.Pair;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.EditText;
@@ -73,12 +70,12 @@ public class LoopCountFlyoutButton {
                 return nextButtonIndex;
             }
 
-            final String videoId = VideoInformation.getVideoId();
+            String videoId = VideoInformation.getVideoId();
             Context context = Utils.getActivity();
             if (videoId.isEmpty() || context == null) {
                 return nextButtonIndex;
             }
-            final String playlistId = VideoInformation.getPlaylistId();
+            String playlistId = VideoInformation.getPlaylistId();
             final int loopCount = LoopCountPatch.getLoopCount(playlistId, videoId);
 
             LoopCountStepper stepper = new LoopCountStepper(context, playlistId, videoId, loopCount);
@@ -89,7 +86,7 @@ public class LoopCountFlyoutButton {
                     ResourceUtils.getDrawable(Utils.appIsUsingBoldIcons()
                             ? "yt_outline_experimental_hashtag_vd_theme_24"
                             : "yt_outline_hashtag_black_24"),
-                    str("morphe_loop_count_flyout_name"),
+                    str("morphe_loop_count_screen_title"),
                     v -> stepper.showInputDialog(),
                     nextButtonIndex,
                     stepper.view,
@@ -123,7 +120,7 @@ public class LoopCountFlyoutButton {
                 return;
             }
 
-            final String videoId = VideoInformation.getVideoId();
+            String videoId = VideoInformation.getVideoId();
             if (videoId.isEmpty() || videoId.equals(stepper.videoId)) {
                 return;
             }
@@ -182,6 +179,7 @@ public class LoopCountFlyoutButton {
             view.setOrientation(LinearLayout.HORIZONTAL);
             view.setGravity(Gravity.CENTER_VERTICAL);
             // The arrows point to lower and higher numbers, which do not change direction with the language.
+            //noinspection WrongConstant
             view.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
 
             decreaseButton = createArrowButton(context, foregroundColor, false);
@@ -193,8 +191,7 @@ public class LoopCountFlyoutButton {
             valueView.setGravity(Gravity.CENTER);
             valueView.setMinWidth(Dim.dp(40));
             valueView.setPadding(Dim.dp8, Dim.dp4, Dim.dp8, Dim.dp4);
-            ShapeDrawable background = new ShapeDrawable(new RoundRectShape(Dim.roundedCorners(8), null, null));
-            background.getPaint().setColor(ThemeUtils.getEditTextBackground());
+            ShapeDrawable background = CustomDialog.createRoundedBackground(8, ThemeUtils.getEditTextBackground());
             // The ripple is drawn over the box and stays inside it.
             valueView.setBackground(new RippleDrawable(getRippleColor(foregroundColor), background, null));
             valueView.setOnClickListener(v -> showInputDialog());
@@ -236,7 +233,7 @@ public class LoopCountFlyoutButton {
 
         private static ColorStateList getRippleColor(int foregroundColor) {
             // 20% of the foreground color.
-            return ColorStateList.valueOf((foregroundColor & 0x00FFFFFF) | 0x33000000);
+            return ColorStateList.valueOf(Utils.withAlpha(foregroundColor, 0x33));
         }
 
         private void setLoopCount(int count) {
@@ -279,7 +276,7 @@ public class LoopCountFlyoutButton {
             valueView.setText(formatLoopCount(loopCount));
             valueView.setContentDescription(loopCount > 0
                     ? str("morphe_loop_count_times", String.valueOf(loopCount))
-                    : str("morphe_loop_count_no_limit"));
+                    : str("morphe_no_limit"));
 
             setArrowEnabled(decreaseButton, loopCount > 0);
             setArrowEnabled(increaseButton, loopCount < MAX_LOOP_COUNT);
@@ -309,14 +306,12 @@ public class LoopCountFlyoutButton {
                     editText.setSelection(editText.getText().length());
                 }
 
-                Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                        context,
-                        str("morphe_loop_count_flyout_name"),
-                        str("morphe_loop_count_dialog_message",
-                                String.valueOf(MIN_LOOP_COUNT), String.valueOf(MAX_LOOP_COUNT)),
-                        editText,
-                        null,
-                        () -> {
+                new CustomDialog.Builder(context)
+                        .setTitle(str("morphe_loop_count_screen_title"))
+                        .setMessage(str("morphe_loop_count_dialog_message",
+                                String.valueOf(MIN_LOOP_COUNT), String.valueOf(MAX_LOOP_COUNT)))
+                        .setEditText(editText)
+                        .setOkButton(() -> {
                             try {
                                 String text = editText.getText().toString().trim();
                                 final int count = text.isEmpty() ? 0 : Integer.parseInt(text);
@@ -325,14 +320,9 @@ public class LoopCountFlyoutButton {
                             } catch (Exception ex) {
                                 Logger.printException(() -> "Loop count input failure", ex);
                             }
-                        },
-                        () -> {},
-                        null,
-                        null,
-                        false
-                );
-
-                dialogPair.first.show();
+                        })
+                        .setCancelButton()
+                        .show();
             } catch (Exception ex) {
                 Logger.printException(() -> "showInputDialog failure", ex);
             }

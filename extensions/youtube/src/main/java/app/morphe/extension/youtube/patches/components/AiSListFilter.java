@@ -13,6 +13,7 @@ import android.net.Uri;
 import androidx.annotation.Nullable;
 
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import app.morphe.extension.shared.ByteTrieSearch;
@@ -33,12 +34,17 @@ import app.morphe.extension.youtube.shared.PlayerType;
 @SuppressWarnings({"unused", "unchecked"})
 public final class AiSListFilter extends BufferPhraseFilter {
 
+    /** Shared static reference so the UI can query without holding a filter instance. */
+    private static final BufferHideStatsTracker sharedTracker =
+            new BufferHideStatsTracker(Settings.AISLIST_HIDES_24H);
+
     private volatile ByteTrieSearch blocklistSearch;
     private volatile ByteTrieSearch warnlistSearch;
     private volatile String lastBlocklistParsed;
     private volatile String lastWarnlistParsed;
 
     private final AtomicLong lastRefreshCheckMs = new AtomicLong(0);
+    private final AtomicBoolean reparseScheduled = new AtomicBoolean();
 
     /**
      * @return If the start and end indexes are not surrounded by other handle characters.
@@ -46,7 +52,7 @@ public final class AiSListFilter extends BufferPhraseFilter {
      */
     private static boolean keywordMatchIsWholeHandle(byte[] text, int keywordStartIndex, int keywordLength) {
         // No need to check before the mathc because handles starts with @ which is always the start.
-        final Integer codePointAfter = getUtf8CodePointAt(text, keywordStartIndex + keywordLength);
+        Integer codePointAfter = getUtf8CodePointAt(text, keywordStartIndex + keywordLength);
         if (codePointAfter == null || !isHandleCharacter(codePointAfter)) {
             return true;
         }
@@ -112,16 +118,35 @@ public final class AiSListFilter extends BufferPhraseFilter {
             Utils.runOnBackgroundThread(AiSListRequester::fetchAndStore);
         }
 
-        String currentBlocklist = Settings.AISLIST_BLOCKLIST_CACHE.get();
+        AiSListRequester.Lists lists = AiSListRequester.getLists();
         //noinspection StringEquality
-        if (currentBlocklist != lastBlocklistParsed) {
-            parseBlocklist(currentBlocklist);
+        final boolean blocklistChanged = lists.blocklist != lastBlocklistParsed;
+        //noinspection StringEquality
+        final boolean warnlistChanged = lists.warnlist != lastWarnlistParsed;
+        if (!blocklistChanged && !warnlistChanged) {
+            return;
         }
 
-        String currentWarnlist = Settings.AISLIST_WARNLIST_CACHE.get();
-        //noinspection StringEquality
-        if (currentWarnlist != lastWarnlistParsed) {
-            parseWarnlist(currentWarnlist);
+        // Parsing the blocklist takes a few hundred milliseconds. The lists in use stay valid
+        // until a new version is parsed, so the main thread waits only for the first version.
+        if (Utils.isCurrentlyOnMainThread() && lastBlocklistParsed != null && lastWarnlistParsed != null) {
+            if (reparseScheduled.compareAndSet(false, true)) {
+                Utils.runOnBackgroundThread(() -> {
+                    try {
+                        reparseIfNeeded();
+                    } finally {
+                        reparseScheduled.set(false);
+                    }
+                });
+            }
+            return;
+        }
+
+        if (blocklistChanged) {
+            parseBlocklist(lists.blocklist);
+        }
+        if (warnlistChanged) {
+            parseWarnlist(lists.warnlist);
         }
     }
 
@@ -134,14 +159,15 @@ public final class AiSListFilter extends BufferPhraseFilter {
     /**
      * @return The list the handle is on, or null if it is on neither.
      *         The cached text is scanned directly because the search tries are only
-     *         built while a scope toggle is on.
+     *         built while a scope toggle is on. Must be called off the main thread.
      */
     @Nullable
     public static ListedIn listContainingHandle(String handle) {
-        if (containsHandle(Settings.AISLIST_BLOCKLIST_CACHE.get(), handle)) {
+        AiSListRequester.Lists lists = AiSListRequester.getLists();
+        if (containsHandle(lists.blocklist, handle)) {
             return ListedIn.BLOCKLIST;
         }
-        if (containsHandle(Settings.AISLIST_WARNLIST_CACHE.get(), handle)) {
+        if (containsHandle(lists.warnlist, handle)) {
             return ListedIn.WARNLIST;
         }
         return null;
@@ -203,7 +229,7 @@ public final class AiSListFilter extends BufferPhraseFilter {
             // and cannot be reliably distinguished without a URL-prefix match.
             if (line.charAt(0) != '@') continue;
 
-            final String handle = line;
+            String handle = line;
             TrieSearch.TriePatternMatchedCallback<byte[]> callback =
                     (textSearched, startIndex, matchLength, callbackParam) -> {
                         // Don't block on partial match so blocklist value of @alex does not filter @alex.notspam
@@ -338,10 +364,6 @@ public final class AiSListFilter extends BufferPhraseFilter {
     public static void resetHidesTracker() {
         sharedTracker.reset();
     }
-
-    /** Shared static reference so the UI can query without holding a filter instance. */
-    private static final BufferHideStatsTracker sharedTracker =
-            new BufferHideStatsTracker(Settings.AISLIST_HIDES_24H);
 
     @Override
     protected void onHideConfirmed(String matched) {

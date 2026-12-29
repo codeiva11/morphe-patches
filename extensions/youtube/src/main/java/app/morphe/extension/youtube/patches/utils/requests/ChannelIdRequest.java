@@ -12,20 +12,17 @@ import android.util.Pair;
 import org.jetbrains.annotations.Nullable;
 import org.json.JSONObject;
 
-import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.SocketTimeoutException;
 import java.util.Collections;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.requests.FutureUtils;
+import app.morphe.extension.shared.requests.RequestErrors;
 import app.morphe.extension.shared.requests.Requester;
+import app.morphe.extension.shared.utils.JsonUtils;
 
 @SuppressWarnings("unused")
 public class ChannelIdRequest {
@@ -77,29 +74,32 @@ public class ChannelIdRequest {
 
     @Nullable
     public Pair<String, String> getChannelInfo() {
-        try {
-            Logger.printDebug(() -> !fetchIsDone() && Utils.isCurrentlyOnMainThread()
-                    ? "Debug: Blocking main thread"
-                    : null);
-            return future.get(MAX_MILLISECONDS_TO_WAIT_FOR_FETCH, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException ex) {
-            Logger.printInfo(() -> "getChannelId timed out", ex);
-        } catch (InterruptedException ex) {
-            Logger.printException(() -> "getChannelId interrupted", ex);
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException ex) {
-            Logger.printException(() -> "getChannelId failure", ex);
-        } catch (CancellationException ex) {
-            Logger.printDebug(() -> "getChannelId cancelled");
-        }
-        return null;
+        Logger.printDebug(() -> !fetchIsDone() && Utils.isCurrentlyOnMainThread()
+                ? "Debug: Blocking main thread"
+                : null);
+        return FutureUtils.getOrNull(future, MAX_MILLISECONDS_TO_WAIT_FOR_FETCH, "getChannelId");
     }
 
+    /**
+     * @return The request of the video: the cached one, unless it failed, such as without a connection,
+     * as a failed request is sent again.
+     */
     public static ChannelIdRequest fetchRequestIfNeeded(String videoId) {
-        return cache.computeIfAbsent(
-                videoId,
-                ChannelIdRequest::new
-        );
+        return cache.compute(videoId, (id, request) -> {
+            if (request != null) {
+                if (!request.fetchIsDone()) {
+                    return request;
+                }
+                try {
+                    if (request.future.get() != null) {
+                        return request;
+                    }
+                } catch (Exception ex) {
+                    Logger.printDebug(() -> "Previous request failed: " + id);
+                }
+            }
+            return new ChannelIdRequest(id);
+        });
     }
 
     /** Reuses an existing response without starting a request or waiting for it. */
@@ -108,38 +108,33 @@ public class ChannelIdRequest {
         return request == null ? "" : request.videoTitle;
     }
 
-    private static void handleConnectionError(String toastMessage, @Nullable Exception ex) {
-        Logger.printInfo(() -> toastMessage, ex);
-    }
-
     @Nullable
-    private JSONObject sendRequest(String videoId) {
+    private JSONObject sendRequest(String videoId, boolean watchPage) {
         Utils.verifyOffMainThread();
 
         final long startTime = System.currentTimeMillis();
         Logger.printDebug(() -> "Fetching config request");
 
         try {
-            byte[] requestBody = ChannelIdRoutes.createBody(videoId);
-            HttpURLConnection connection = ChannelIdRoutes.getConnection(ChannelIdRoutes.GET_CHANNEL_ID);
+            byte[] requestBody = watchPage
+                    ? ChannelIdRoutes.createWatchPageBody(videoId)
+                    : ChannelIdRoutes.createBody(videoId);
+            HttpURLConnection connection = watchPage
+                    ? ChannelIdRoutes.getWatchPageConnection()
+                    : ChannelIdRoutes.getConnection(ChannelIdRoutes.GET_CHANNEL_ID);
             openConnection = connection;
             // The fetch can start before the constructor sets the future.
             if (future != null && future.isCancelled()) {
                 return null; // Canceled before the request was sent.
             }
-            connection.setFixedLengthStreamingMode(requestBody.length);
-            connection.getOutputStream().write(requestBody);
+            Requester.writeBody(connection, requestBody);
             int responseCode = connection.getResponseCode();
             if (responseCode == 200 && connection.getContentLength() != 0) {
                 return Requester.parseJSONObject(connection);
             }
-            handleConnectionError("Channel id request failed with code: " + responseCode, null);
-        } catch (SocketTimeoutException ex) {
-            handleConnectionError("Connection timeout", ex);
-        } catch (IOException ex) {
-            handleConnectionError("Network error", ex);
+            Logger.printInfo(() -> "Channel id request failed with code: " + responseCode);
         } catch (Exception ex) {
-            Logger.printException(() -> "sendRequest failed", ex);
+            RequestErrors.log("Channel id request", ex);
         } finally {
             Logger.printDebug(() -> "Fetched channel id request, took: " + (System.currentTimeMillis() - startTime) + "ms");
         }
@@ -148,16 +143,29 @@ public class ChannelIdRequest {
 
     @Nullable
     private Pair<String, String> fetch(String videoId) {
-        JSONObject json = sendRequest(videoId);
-        JSONObject videoDetails = json == null ? null : json.optJSONObject("videoDetails");
+        JSONObject json = sendRequest(videoId, false);
+        JSONObject videoDetails = JsonUtils.findObject(json, "videoDetails");
         if (videoDetails != null) {
             if (videoId.equals(videoDetails.optString("videoId"))) {
                 videoTitle = videoDetails.optString("title");
             }
-            return new Pair<>(
-                    videoDetails.optString("author", ""),
-                    videoDetails.optString("channelId", "")
-            );
+            String channelId = videoDetails.optString("channelId", "");
+            if (!channelId.isEmpty()) {
+                return new Pair<>(videoDetails.optString("author", ""), channelId);
+            }
+        }
+
+        // YouTube can answer the player request without the details of the video.
+        Logger.printDebug(() -> "Player response has no channel, using the watch page: " + videoId);
+        JSONObject watchPage = sendRequest(videoId, true);
+        for (JSONObject content : JsonUtils.objects(JsonUtils.findArray(watchPage, "contents",
+                "twoColumnWatchNextResults", "results", "results", "contents"))) {
+            JSONObject owner = JsonUtils.findObject(content, "videoSecondaryInfoRenderer", "owner", "videoOwnerRenderer");
+            String channelId = JsonUtils.findString(owner, "navigationEndpoint", "browseEndpoint", "browseId");
+            if (channelId != null) {
+                String name = String.join("", JsonUtils.strings(JsonUtils.findArray(owner, "title", "runs"), "text"));
+                return new Pair<>(name, channelId);
+            }
         }
         return null;
     }

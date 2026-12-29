@@ -7,6 +7,7 @@
 
 package app.morphe.extension.music.patches.lyrics.session;
 
+import android.content.Context;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -16,19 +17,29 @@ import android.os.SystemClock;
 import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.LongUnaryOperator;
 
+import app.morphe.extension.music.patches.lyrics.LyricsDisplayState;
 import app.morphe.extension.music.patches.lyrics.LyricsManager;
 import app.morphe.extension.music.patches.lyrics.LyricsPresentation;
+import app.morphe.extension.music.patches.lyrics.SkipSegments;
+import app.morphe.extension.music.patches.lyrics.model.Lyrics;
 import app.morphe.extension.music.patches.lyrics.model.MetadataCleaner;
 import app.morphe.extension.music.patches.lyrics.model.TrackInfo;
 import app.morphe.extension.music.settings.Settings;
+import app.morphe.extension.music.shared.LocalMedia;
+import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.Utils;
 
 /**
- * Mirrors the currently sung lyric line into the MediaSession title so it shows on the
- * lock screen, Android Auto and Bluetooth displays. The artist field is rewritten to
- * {@code "artist - title"} so the track identity is preserved.
+ * Publishes synced lyrics into the MediaSession through two independent channels, which may
+ * be enabled together in a single metadata push: mirroring the currently sung line into the
+ * title (shown on the lock screen, Android Auto and Bluetooth displays, with the artist
+ * rewritten to {@code "artist - title"}), and the {@code lyricInfo} payload built by
+ * {@link LyricInfoLockScreenLyrics} for consumers that read it.
  *
  * <p>Observed at the app's {@link MediaSession#setMetadata(MediaMetadata)} call site to capture
  * the session and the original metadata; modified metadata is pushed from a ticker via the
@@ -48,8 +59,6 @@ public final class LockScreenLyrics {
     @Nullable
     private static volatile MediaMetadata originalMetadata;
     @Nullable
-    private static MediaMetadata.Builder metadataBuilder;
-    @Nullable
     private static volatile String realTitle;
     @Nullable
     private static volatile String realArtist;
@@ -62,6 +71,17 @@ public final class LockScreenLyrics {
     private static volatile String lastPushedTitle;
     @Nullable
     private static String lastPushedArtist;
+    /** {@code lyricInfo} payload pushed on the last tick, or null when it was not pushed. */
+    @Nullable
+    private static volatile String lastPushedLyricInfo;
+    /** LRC written next to the last pushed {@code lyricInfo}. */
+    @Nullable
+    private static String lastPushedLyricsWhole;
+    /** Signature of the pushed {@code lyricInfo} content, so it is pushed again only when it changes. */
+    @Nullable
+    private static String lastLyricInfoSignature;
+    /** Bumped on every push so the app's lyric loader never sees a repeated song id. */
+    private static int lyricPushSeq;
     /** Set when the app pushes fresh metadata, so the next tick pushes it again. */
     private static volatile boolean needsRepush;
     @Nullable
@@ -74,19 +94,40 @@ public final class LockScreenLyrics {
 
     /**
      * Re-arms the ticker whenever lyrics arrive or disappear, so a late lookup does not
-     * leave the mirror stuck on the track title.
+     * leave the mirror stuck on the track title, and when the offset changes outside the panel.
      */
-    private static final LyricsManager.Listener lyricsListener = (state, lyrics) -> {
-        if (state == LyricsManager.State.LOADED || state == LyricsManager.State.NOT_FOUND) {
+    private static final LyricsManager.Listener lyricsListener = new LyricsManager.Listener() {
+        @Override
+        public void onLyricsChanged(LyricsManager.State state, @Nullable Lyrics lyrics) {
+            if (state == LyricsManager.State.LOADED || state == LyricsManager.State.NOT_FOUND
+                    || state == LyricsManager.State.INSTRUMENTAL) {
+                ticker.schedule();
+            }
+        }
+
+        @Override
+        public void onTemporaryOffsetChanged(int offsetMs) {
             ticker.schedule();
         }
     };
 
+    /** Re-pushes at once when the panel changes what it shows, such as romaji or translation. */
+    private static final LyricsDisplayState.Listener displayStateListener = () -> ticker.schedule();
+
     private LockScreenLyrics() {
+    }
+
+    private static boolean titleLyricsEnabled() {
+        return Settings.LYRICS_ENABLED.get() && Settings.LYRICS_MEDIASESSION.get();
+    }
+
+    private static boolean anyLyricsEnabled() {
+        return titleLyricsEnabled() || LyricInfoLockScreenLyrics.isEnabled();
     }
 
     /** Pushes the current line again, as a lyrics setting changed how it is shown. */
     public static void onSettingsChanged() {
+        lastLyricInfoSignature = null;
         needsRepush = true;
         tick();
     }
@@ -103,7 +144,6 @@ public final class LockScreenLyrics {
 
             sessionRef = new WeakReference<>(session);
             originalMetadata = original;
-            metadataBuilder = new MediaMetadata.Builder(original);
 
             String rt = original.getString(MediaMetadata.METADATA_KEY_TITLE);
             String ra = original.getString(MediaMetadata.METADATA_KEY_ARTIST);
@@ -117,17 +157,19 @@ public final class LockScreenLyrics {
             cachedCleanedTitle = parsed[1];
             cachedCleanedArtist = parsed[0];
 
-            if (!Settings.LYRICS_ENABLED.get() || !Settings.LYRICS_MEDIASESSION.get()) {
+            if (!anyLyricsEnabled()) {
                 LyricsManager.getInstance().removeListener(lyricsListener);
+                LyricsManager.displayState().removeListener(displayStateListener);
                 ticker.stop();
-                lastPushedTitle = null;
+                forgetPushed();
                 return;
             }
 
-            Uri mediaUri = LyricsManager.parseMediaUri(original);
+            Uri mediaUri = LocalMedia.getMediaUri(original);
             LyricsManager.getInstance().onDisplayedTrackChanged(rt, ra, mediaUri);
             LyricsManager.getInstance().addListener(lyricsListener);
-            lastPushedTitle = null;
+            LyricsManager.displayState().addListener(displayStateListener);
+            forgetPushed();
             needsRepush = true;
             ticker.schedule();
         } catch (Exception ex) {
@@ -150,8 +192,7 @@ public final class LockScreenLyrics {
         observedAtElapsedMs = SystemClock.elapsedRealtime();
         playbackState = state;
 
-        if (Settings.LYRICS_ENABLED.get() && Settings.LYRICS_MEDIASESSION.get()
-                && sessionRef != null) {
+        if (anyLyricsEnabled() && sessionRef != null) {
             ticker.schedule();
         }
     }
@@ -161,17 +202,25 @@ public final class LockScreenLyrics {
             push();
         } catch (Exception ex) {
             Logger.printException(() -> "tick failure", ex);
-            lastPushedTitle = null;
+            forgetPushed();
             ticker.schedule();
         }
     }
 
+    private static void forgetPushed() {
+        lastPushedTitle = null;
+        lastPushedLyricInfo = null;
+        lastPushedLyricsWhole = null;
+        lastLyricInfoSignature = null;
+    }
+
     private static void push() {
         WeakReference<MediaSession> reference = sessionRef;
-        if (!Settings.LYRICS_ENABLED.get() || !Settings.LYRICS_MEDIASESSION.get()
-                || reference == null || originalMetadata == null) {
+        MediaMetadata original = originalMetadata;
+        if (!anyLyricsEnabled() || reference == null || original == null) {
             restoreIfPushed();
             LyricsManager.getInstance().removeListener(lyricsListener);
+            LyricsManager.displayState().removeListener(displayStateListener);
             ticker.stop();
             return;
         }
@@ -180,38 +229,98 @@ public final class LockScreenLyrics {
         if (session == null) {
             // The session was released; wait for the next metadata update.
             ticker.stop();
-            lastPushedTitle = null;
+            forgetPushed();
             return;
         }
 
-        if (!lyricsMatch()) {
+        @Nullable
+        String lyricInfo = null;
+        @Nullable
+        String lyricsWhole = null;
+        if (LyricInfoLockScreenLyrics.isEnabled()) {
+            try {
+                LyricInfoPayload payload = buildLyricInfo(original);
+                if (payload != null) {
+                    String signature = payload.signature();
+                    if (!signature.equals(lastLyricInfoSignature) || lastPushedLyricInfo == null) {
+                        lastLyricInfoSignature = signature;
+                        lyricPushSeq++;
+                        lyricInfo = LyricInfoLockScreenLyrics.lyricInfoJson(
+                                payload.songName(), payload.artist(),
+                                payload.songIdBase() + '#' + lyricPushSeq,
+                                payload.lyric(), payload.translation(), payload.provider());
+                        lyricsWhole = payload.lyric();
+                    } else {
+                        lyricInfo = lastPushedLyricInfo;
+                        lyricsWhole = lastPushedLyricsWhole;
+                    }
+                }
+            } catch (Exception ex) {
+                // Payload building failed; keep the plain title-mirroring channel working.
+                Logger.printException(() -> "lyricInfo lock screen lyrics failed, using title mirroring", ex);
+            }
+        }
+
+        @Nullable
+        String newTitle = null;
+        @Nullable
+        String artist = null;
+        if (titleLyricsEnabled() && lyricsMatch()) {
+            newTitle = getCurrentLine();
+            artist = getTrackLine();
+        }
+
+        if (lyricInfo == null && newTitle == null) {
             restoreIfPushed();
             ticker.schedule();
             return;
         }
 
-        String newTitle = getCurrentLine();
-        String artist = getTrackLine();
-        if (!needsRepush && newTitle.equals(lastPushedTitle) && artist.equals(lastPushedArtist)) {
+        if (!needsRepush && Objects.equals(lyricInfo, lastPushedLyricInfo)
+                && Objects.equals(newTitle, lastPushedTitle)
+                && Objects.equals(artist, lastPushedArtist)) {
             ticker.schedule();
             return;
         }
 
-        MediaMetadata metadata = buildMetadata(newTitle, artist);
-        if (metadata == null) {
-            ticker.schedule();
-            return;
+        MediaMetadata.Builder builder = new MediaMetadata.Builder(original);
+        if (lyricInfo != null) {
+            LyricInfoLockScreenLyrics.putInto(builder, lyricInfo, lyricsWhole);
         }
+        if (newTitle != null) {
+            builder.putString(MediaMetadata.METADATA_KEY_TITLE, newTitle);
+            builder.putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, newTitle);
+            builder.putString(MediaMetadata.METADATA_KEY_ARTIST, artist);
+            builder.putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, artist);
+        }
+        MediaMetadata metadata = builder.build();
 
+        boolean titleWasPushed = lastPushedTitle != null;
         session.setMetadata(metadata);
-        LyricsNotificationRefresh.refresh(session, newTitle,
-                metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE));
+        if (newTitle != null) {
+            LyricsNotificationRefresh.refresh(session, newTitle,
+                    metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE));
+        } else if (titleWasPushed) {
+            refreshNotificationWithOriginal(session, original);
+        }
+        lastPushedLyricInfo = lyricInfo;
+        lastPushedLyricsWhole = lyricsWhole;
         lastPushedTitle = newTitle;
         lastPushedArtist = artist;
         needsRepush = false;
-        nudgePlaybackState(session);
+        if (newTitle != null || titleWasPushed) {
+            nudgePlaybackState(session);
+        }
 
         ticker.schedule();
+    }
+
+    private static void refreshNotificationWithOriginal(MediaSession session, MediaMetadata original) {
+        String title = original.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
+        String text = original.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
+        LyricsNotificationRefresh.refresh(session,
+                title != null ? title : original.getString(MediaMetadata.METADATA_KEY_TITLE),
+                text != null ? text : original.getString(MediaMetadata.METADATA_KEY_ARTIST));
     }
 
     /**
@@ -246,23 +355,22 @@ public final class LockScreenLyrics {
     }
 
     private static void restoreIfPushed() {
-        if (lastPushedTitle == null) {
-            return;
-        }
         WeakReference<MediaSession> reference = sessionRef;
         MediaSession session = reference != null ? reference.get() : null;
         MediaMetadata original = originalMetadata;
-        if (session != null && original != null) {
-            session.setMetadata(original);
-            String title = original.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE);
-            String text = original.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE);
-            LyricsNotificationRefresh.refresh(session,
-                    title != null ? title : original.getString(MediaMetadata.METADATA_KEY_TITLE),
-                    text != null ? text : original.getString(MediaMetadata.METADATA_KEY_ARTIST));
+        boolean titleWasPushed = lastPushedTitle != null;
+        boolean lyricInfoWasPushed = lastPushedLyricInfo != null;
+        forgetPushed();
+        lastPushedArtist = null;
+        needsRepush = false;
+        if (session == null || original == null || (!titleWasPushed && !lyricInfoWasPushed)) {
+            return;
+        }
+        session.setMetadata(original);
+        if (titleWasPushed) {
+            refreshNotificationWithOriginal(session, original);
             nudgePlaybackState(session);
         }
-        lastPushedTitle = null;
-        needsRepush = false;
     }
 
     @Nullable
@@ -271,15 +379,84 @@ public final class LockScreenLyrics {
         return reference != null ? reference.get() : null;
     }
 
+    /**
+     * The {@code lyricInfo} content for the current track, timed like the panel: the offset and
+     * the skipped SponsorBlock segments are applied to every line, so all lyric surfaces agree.
+     */
+    @Nullable
+    private static LyricInfoPayload buildLyricInfo(MediaMetadata original) {
+        LyricsManager manager = LyricsManager.getInstance();
+        boolean match = trackMatches();
+        boolean hasSynced = match && manager.areLyricsSynced();
+        String lineLrc = null;
+        String translationLyric = null;
+        if (hasSynced) {
+            final long effectiveOffsetMs = Settings.LYRICS_OFFSET_MS.get()
+                    + (long) manager.getTemporaryOffsetMs();
+            List<SkipSegments.Seg> segs = manager.exportSegs();
+            LongUnaryOperator timeMapper = lyricTimeMs -> {
+                final long shifted = Math.max(0L, lyricTimeMs + effectiveOffsetMs);
+                return SkipSegments.remapTimestamp(shifted, segs);
+            };
+            LyricInfoLockScreenLyrics.TimedLyricTracks tracks =
+                    LyricInfoLockScreenLyrics.toLineLrcWithSecondary(
+                            manager.getCurrentLyrics(), LyricsPresentation.renderState(), timeMapper);
+            String lyric = tracks.lyric();
+            if (!lyric.isEmpty()) {
+                lineLrc = lyric;
+                translationLyric = tracks.translationLyric();
+            }
+        }
+
+        String songName = realTitle;
+        if (songName == null || songName.isEmpty()) {
+            songName = original.getString(MediaMetadata.METADATA_KEY_TITLE);
+        }
+        if (songName == null) {
+            songName = "";
+        }
+        String artistName = realArtist;
+        if (artistName == null || artistName.isEmpty()) {
+            artistName = original.getString(MediaMetadata.METADATA_KEY_ARTIST);
+        }
+        if (artistName == null) {
+            artistName = "";
+        }
+
+        String songId = VideoInformation.getVideoId();
+        if (songId == null || songId.isEmpty()) {
+            songId = songName + " - " + artistName;
+        }
+        Context context = Utils.getContext();
+        String provider = context != null ? context.getPackageName() : "";
+        String currentLine = hasSynced ? manager.getCurrentLineText() : null;
+
+        return new LyricInfoPayload(songName, artistName, songId,
+                lineLrc, translationLyric, provider, currentLine);
+    }
+
+    /** The {@code lyricInfo} content, with a signature that changes whenever anything shown changes. */
+    private record LyricInfoPayload(String songName, String artist, String songIdBase,
+                                    @Nullable String lyric, @Nullable String translation,
+                                    String provider, @Nullable String currentLine) {
+        String signature() {
+            return songIdBase + '|' + provider + '|' + songName + '|' + artist + '|'
+                    + lyric + '|' + translation + '|' + currentLine;
+        }
+    }
+
     private static boolean lyricsMatch() {
+        return trackMatches() && LyricsManager.getInstance().areLyricsSynced();
+    }
+
+    private static boolean trackMatches() {
         LyricsManager manager = LyricsManager.getInstance();
         TrackInfo track = manager.getCurrentTrack();
         if (track == null) {
             return false;
         }
         return Objects.equals(track.title(), cachedCleanedTitle)
-                && Objects.equals(track.artist(), cachedCleanedArtist)
-                && manager.areLyricsSynced();
+                && Objects.equals(track.artist(), cachedCleanedArtist);
     }
 
     private static String getCurrentLine() {
@@ -297,19 +474,5 @@ public final class LockScreenLyrics {
         String artist = ra == null ? "" : ra;
         String rt = realTitle;
         return rt == null || rt.isEmpty() ? artist : LyricsPresentation.trackLabel(rt, artist);
-    }
-
-    @Nullable
-    private static MediaMetadata buildMetadata(String title, String artist) {
-        MediaMetadata.Builder builder = metadataBuilder;
-        if (builder == null) {
-            return null;
-        }
-
-        builder.putString(MediaMetadata.METADATA_KEY_TITLE, title);
-        builder.putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, title);
-        builder.putString(MediaMetadata.METADATA_KEY_ARTIST, artist);
-        builder.putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, artist);
-        return builder.build();
     }
 }

@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Morphe.
+ * https://github.com/MorpheApp/morphe-patches/pull/5076
  *
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
  */
@@ -23,6 +24,17 @@ public class LayoutShiftRingTest {
         assertEquals(15f, ring.consume(2, 0L), 0f);
         assertEquals(10f, ring.consume(1, 0L), 0f);
         assertEquals(0f, ring.consume(2, 3L), 0f);
+    }
+
+    @Test
+    public void measuredHeightGrowthOnlyShiftsRowsAfterTheSource() {
+        LayoutShiftRing ring = new LayoutShiftRing();
+        ring.record(1, 42f);
+
+        assertEquals(0f, ring.consume(0, 0L), 0f);
+        assertEquals(0f, ring.consume(1, 0L), 0f);
+        assertEquals(42f, ring.consume(2, 0L), 0f);
+        assertEquals(42f, ring.consume(3, 0L), 0f);
     }
 
     @Test

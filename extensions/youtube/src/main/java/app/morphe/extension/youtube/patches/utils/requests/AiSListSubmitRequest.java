@@ -8,6 +8,7 @@
 package app.morphe.extension.youtube.patches.utils.requests;
 
 import android.net.Uri;
+import android.util.Pair;
 
 import androidx.annotation.Nullable;
 
@@ -20,6 +21,8 @@ import java.util.Locale;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.innertube.utils.RequestLocale;
+import app.morphe.extension.shared.requests.FutureUtils;
 import app.morphe.extension.shared.requests.Requester;
 
 /**
@@ -29,12 +32,13 @@ import app.morphe.extension.shared.requests.Requester;
 public final class AiSListSubmitRequest {
 
     /**
-     * The Android client player response has no microformat, so the web client is used
-     * because it is the only one returning the owner profile url with the channel handle.
+     * The channel page of the web client is the only response with the channel handle that
+     * YouTube always sends. The owner url of the web client player response is left out at times.
      */
-    private static final String PLAYER_URL = "https://www.youtube.com/youtubei/v1/player"
-            + "?prettyPrint=false&fields=microformat.playerMicroformatRenderer.ownerProfileUrl";
-    private static final String WEB_CLIENT_VERSION = "2.20250101.00.00";
+    private static final String BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse"
+            + "?prettyPrint=false&fields=metadata.channelMetadataRenderer.vanityChannelUrl";
+    private static final String WEB_CLIENT_NAME_ID = "1";
+    private static final String WEB_CLIENT_VERSION = ChannelIdRoutes.WEB_CLIENT_VERSION;
 
     private static final String SUBMIT_URL = "https://api.aisloplist.com";
 
@@ -51,24 +55,38 @@ public final class AiSListSubmitRequest {
     private AiSListSubmitRequest() {
     }
 
-    private static String createPlayerBody(String videoId) throws JSONException {
+    private static String createBrowseBody(String channelId) throws JSONException {
         JSONObject client = new JSONObject();
         client.put("clientName", "WEB");
         client.put("clientVersion", WEB_CLIENT_VERSION);
-        Locale locale = Locale.getDefault();
-        client.put("hl", locale.getLanguage());
-        client.put("gl", locale.getCountry());
+        RequestLocale.put(client, Locale.getDefault());
 
         JSONObject context = new JSONObject();
         context.put("client", client);
 
         JSONObject body = new JSONObject();
         body.put("context", context);
-        body.put("contentCheckOk", true);
-        body.put("racyCheckOk", true);
-        body.put("videoId", videoId);
+        body.put("browseId", channelId);
 
         return body.toString();
+    }
+
+    @Nullable
+    private static String fetchChannelId(String videoId) {
+        ChannelIdRequest request = ChannelIdRequest.fetchRequestIfNeeded(videoId);
+        // Nothing is blocked here, so a slow connection gets more time than on the main thread.
+        Pair<String, String> channelInfo = FutureUtils.getOrNull(request.getFuture(), TIMEOUT_MS, "fetchChannelId");
+        if (channelInfo == null && request.getFuture().isCancelled()) {
+            // Closing the menu cancels its pending request, which can be the same request.
+            channelInfo = FutureUtils.getOrNull(ChannelIdRequest.fetchRequestIfNeeded(videoId).getFuture(),
+                    TIMEOUT_MS, "fetchChannelId");
+        }
+
+        if (channelInfo == null || channelInfo.second.isEmpty()) {
+            Logger.printDebug(() -> "No channel id for video: " + videoId);
+            return null;
+        }
+        return channelInfo.second;
     }
 
     /**
@@ -78,12 +96,17 @@ public final class AiSListSubmitRequest {
     public static String fetchChannelHandle(String videoId) {
         Utils.verifyOffMainThread();
 
+        String channelId = fetchChannelId(videoId);
+        if (channelId == null) {
+            return null;
+        }
+
         HttpURLConnection connection = null;
         try {
-            connection = openPostConnection(PLAYER_URL);
-            connection.setRequestProperty("X-YouTube-Client-Name", "1");
+            connection = openPostConnection(BROWSE_URL);
+            connection.setRequestProperty("X-YouTube-Client-Name", WEB_CLIENT_NAME_ID);
             connection.setRequestProperty("X-YouTube-Client-Version", WEB_CLIENT_VERSION);
-            writeBody(connection, createPlayerBody(videoId));
+            Requester.writeBody(connection, createBrowseBody(channelId).getBytes(StandardCharsets.UTF_8));
 
             final int responseCode = connection.getResponseCode();
             if (responseCode != HttpURLConnection.HTTP_OK) {
@@ -92,20 +115,20 @@ public final class AiSListSubmitRequest {
             }
 
             JSONObject json = Requester.parseJSONObject(connection);
-            String profileUrl = json.getJSONObject("microformat")
-                    .getJSONObject("playerMicroformatRenderer")
-                    .getString("ownerProfileUrl");
+            String channelUrl = json.getJSONObject("metadata")
+                    .getJSONObject("channelMetadataRenderer")
+                    .getString("vanityChannelUrl");
 
-            final int handleIndex = profileUrl.indexOf('@');
+            final int handleIndex = channelUrl.indexOf('@');
             if (handleIndex < 0) {
-                Logger.printDebug(() -> "Owner profile url has no handle: " + profileUrl);
+                Logger.printDebug(() -> "Channel url has no handle: " + channelUrl);
                 return null;
             }
-            String handle = Uri.decode(profileUrl.substring(handleIndex));
+            String handle = Uri.decode(channelUrl.substring(handleIndex));
 
             return isValidHandle(handle) ? handle : null;
         } catch (Exception ex) {
-            Logger.printInfo(() -> "fetchChannelHandle failed for video: " + videoId, ex);
+            Logger.printInfo(() -> "fetchChannelHandle failed for channel: " + channelId, ex);
             return null;
         } finally {
             if (connection != null) connection.disconnect();
@@ -128,7 +151,7 @@ public final class AiSListSubmitRequest {
             body.put("username", username);
 
             connection = openPostConnection(SUBMIT_URL);
-            writeBody(connection, body.toString());
+            Requester.writeBody(connection, body.toString().getBytes(StandardCharsets.UTF_8));
 
             final int responseCode = connection.getResponseCode();
             if (responseCode == HttpURLConnection.HTTP_OK) {
@@ -140,9 +163,10 @@ public final class AiSListSubmitRequest {
             try {
                 errorResponse = Requester.parseErrorString(connection);
             } catch (Exception ex) {
+                Logger.printDebug(() -> "Could not read error response", ex);
                 errorResponse = "";
             }
-            final String error = errorResponse;
+            String error = errorResponse;
             Logger.printDebug(() -> "Submit failed with code: " + responseCode
                     + " response: " + error);
 
@@ -199,11 +223,5 @@ public final class AiSListSubmitRequest {
         connection.setConnectTimeout(TIMEOUT_MS);
         connection.setReadTimeout(TIMEOUT_MS);
         return connection;
-    }
-
-    private static void writeBody(HttpURLConnection connection, String body) throws Exception {
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        connection.setFixedLengthStreamingMode(bytes.length);
-        connection.getOutputStream().write(bytes);
     }
 }

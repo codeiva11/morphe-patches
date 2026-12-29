@@ -15,9 +15,7 @@ import android.app.Application;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.net.Uri;
-import android.os.Bundle;
 import android.os.Environment;
-import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 
 import androidx.annotation.NonNull;
@@ -37,6 +35,9 @@ import app.morphe.extension.reddit.utils.PostMedia;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.ui.CustomDialog;
+import app.morphe.extension.shared.utils.ActivityLifecycleAdapter;
+import app.morphe.extension.shared.utils.ActivityUtils;
+import app.morphe.extension.shared.utils.StreamUtils;
 
 @SuppressWarnings("unused")
 public final class DownloadAllFromGalleryPatch {
@@ -79,7 +80,7 @@ public final class DownloadAllFromGalleryPatch {
     private static volatile WeakReference<Activity> mediaViewerActivityRef = new WeakReference<>(null);
 
     private static final Application.ActivityLifecycleCallbacks ACTIVITY_LIFECYCLE_CALLBACKS
-            = new Application.ActivityLifecycleCallbacks() {
+            = new ActivityLifecycleAdapter() {
         @Override
         public void onActivityResumed(@NonNull Activity a) {
             mediaViewerActivityRef = new WeakReference<>(a);
@@ -89,21 +90,6 @@ public final class DownloadAllFromGalleryPatch {
         public void onActivityPaused(@NonNull Activity a) {
             mediaViewerActivityRef = new WeakReference<>(null);
         }
-
-        @Override
-        public void onActivityCreated(@NonNull Activity a, @Nullable Bundle b) {}
-
-        @Override
-        public void onActivityStarted(@NonNull Activity a) {}
-
-        @Override
-        public void onActivityStopped(@NonNull Activity a) {}
-
-        @Override
-        public void onActivitySaveInstanceState(@NonNull Activity a, @NonNull Bundle b) {}
-
-        @Override
-        public void onActivityDestroyed(@NonNull Activity a) {}
     };
 
     /**
@@ -180,18 +166,14 @@ public final class DownloadAllFromGalleryPatch {
             Activity activity = getActivity();
             if (activity != null) {
                 List<String> urls = PostMedia.getGalleryUrls(post);
-                CustomDialog.create(
-                        activity,
-                        str("morphe_download_all_dialog_title"),
-                        str("morphe_download_all_dialog_message"),
-                        null,
-                        str("morphe_download_all_all", urls.size()),
-                        () -> downloadGallery(post, urls),
-                        () -> {},
-                        str("morphe_download_all_this_one"),
-                        () -> handler.patch_launchDownload(block),
-                        true
-                ).first.show();
+                new CustomDialog.Builder(activity)
+                        .setTitle(str("morphe_download"))
+                        .setMessage(str("morphe_download_all_dialog_message"))
+                        .setOkButton(str("morphe_download_all_all", urls.size()), () -> downloadGallery(post, urls))
+                        .setCancelButton()
+                        .setNeutralButton(str("morphe_download_all_this_one"),
+                                () -> handler.patch_launchDownload(block))
+                        .show();
                 return;
             }
         } catch (Exception ex) {
@@ -207,16 +189,12 @@ public final class DownloadAllFromGalleryPatch {
     @Nullable
     private static Activity getActivity() {
         Activity mediaViewer = mediaViewerActivityRef.get();
-        if (isActive(mediaViewer)) {
+        if (ActivityUtils.isActive(mediaViewer)) {
             return mediaViewer;
         }
 
         Activity activity = Utils.getActivity();
-        return isActive(activity) ? activity : null;
-    }
-
-    private static boolean isActive(@Nullable Activity activity) {
-        return activity != null && !activity.isFinishing() && !activity.isDestroyed();
+        return ActivityUtils.isActive(activity) ? activity : null;
     }
 
     private static void downloadGallery(Link post, List<String> urls) {
@@ -247,7 +225,7 @@ public final class DownloadAllFromGalleryPatch {
     }
 
     /**
-     * Saves an item where Reddit saves images, or where the Download location patch saves them.
+     * Saves an item where Reddit saves images, or where DownloadLocationPatch saves them.
      */
     private static void saveItem(ContentResolver resolver, Link post, String url, int itemNumber) throws IOException {
         HttpURLConnection conn = PostMedia.openConnection(url);
@@ -281,11 +259,7 @@ public final class DownloadAllFromGalleryPatch {
                 if (out == null) {
                     throw new IOException("Could not open " + itemUri);
                 }
-                byte[] buffer = new byte[PostMedia.BUFFER_SIZE];
-                int bytesRead;
-                while ((bytesRead = in.read(buffer)) != -1) {
-                    out.write(buffer, 0, bytesRead);
-                }
+                StreamUtils.copy(in, out);
             }
 
             // A file of a folder picked with the system folder picker is not in the media store.
@@ -301,17 +275,5 @@ public final class DownloadAllFromGalleryPatch {
 
     private static boolean isInMediaStore(Uri uri) {
         return MediaStore.AUTHORITY.equals(uri.getAuthority());
-    }
-
-    private static void deleteItem(ContentResolver resolver, Uri itemUri) {
-        try {
-            if (isInMediaStore(itemUri)) {
-                resolver.delete(itemUri, null, null);
-            } else {
-                DocumentsContract.deleteDocument(resolver, itemUri);
-            }
-        } catch (Exception ex) {
-            Logger.printException(() -> "Could not delete unfinished file: " + itemUri, ex);
-        }
     }
 }

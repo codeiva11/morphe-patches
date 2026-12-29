@@ -27,13 +27,11 @@ import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
 import java.lang.ref.WeakReference;
-import java.util.ArrayList;
 import java.util.List;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
-import app.morphe.extension.shared.settings.EnumSetting;
-import app.morphe.extension.shared.settings.Setting;
+import app.morphe.extension.shared.ui.WindowTouchInterceptor;
 import app.morphe.extension.youtube.holdgesture.HoldGesture.Adjust;
 import app.morphe.extension.youtube.holdgesture.HoldGesture.Outcome;
 import app.morphe.extension.youtube.holdgesture.HoldGesture.State;
@@ -84,40 +82,12 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
         }
     }
 
-    /**
-     * A slot of the launcher can be set while the launcher has that many slots.
-     */
-    public static final class LauncherSlotAvailability implements Setting.Availability {
-        private final int slot;
-
-        public LauncherSlotAvailability(int slot) {
-            this.slot = slot;
-        }
-
-        @Override
-        public boolean isAvailable() {
-            return Settings.HOLD_GESTURE.get() && Settings.HOLD_GESTURE_LAUNCHER.get()
-                    && Settings.HOLD_GESTURE_LAUNCHER_SLOT_COUNT.get() >= slot;
-        }
-
-        @Override
-        public List<Setting<?>> getParentSettings() {
-            return List.of(Settings.HOLD_GESTURE, Settings.HOLD_GESTURE_LAUNCHER,
-                    Settings.HOLD_GESTURE_LAUNCHER_SLOT_COUNT);
-        }
-    }
-
     private static final float SLOWEST_SPEED = 0.1f;
     private static final long LOCK_FLASH_MS = 1500;
     private static final long UNLOCK_FLASH_MS = 1200;
     /** How long after a new video starts a locked speed is put back when something else changes it. */
     private static final long KEEP_LOCK_AFTER_VIDEO_CHANGE_MS = 5000;
     private static final float BADGE_ALPHA_WITHOUT_CONTROLS = 0.55f;
-    private static final int LAUNCHER_FEWEST_SLOTS = 3;
-    private static final List<EnumSetting<LauncherAction>> LAUNCHER_SLOTS = List.of(
-            Settings.HOLD_GESTURE_LAUNCHER_SLOT_1, Settings.HOLD_GESTURE_LAUNCHER_SLOT_2,
-            Settings.HOLD_GESTURE_LAUNCHER_SLOT_3, Settings.HOLD_GESTURE_LAUNCHER_SLOT_4,
-            Settings.HOLD_GESTURE_LAUNCHER_SLOT_5);
     private static final long UNLOCK_AFTER_LAUNCHER_MS = 400;
 
     private static final HoldGestureController instance = new HoldGestureController();
@@ -147,7 +117,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     /** Where the long press was, in the window, in dp. */
     private float pressX;
     private float pressY;
-    private LauncherAction[] launcherActions = new LauncherAction[0];
+    private List<LauncherAction> launcherActions = List.of();
     /** Null until the launcher is open. */
     @Nullable
     private RadialLayout launcherLayout;
@@ -209,10 +179,10 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     // endregion
 
     private void attach(ViewGroup overlayRoot) {
-        final Activity activity = Utils.getActivity();
+        Activity activity = Utils.getActivity();
         if (activity == null) return;
 
-        final Window window = activity.getWindow();
+        Window window = activity.getWindow();
         if (windowRef.get() != window) {
             windowRef = new WeakReference<>(window);
             interceptor = WindowTouchInterceptor.install(window, this::onWindowTouchEvent, this::onWindowKeyEvent);
@@ -226,20 +196,20 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
             gesture.cancel();
         }
 
-        final HoldGestureOverlayView previous = overlayRef.get();
+        HoldGestureOverlayView previous = overlayRef.get();
         if (previous != null && previous.getParent() instanceof ViewGroup parent) {
             parent.removeView(previous);
         }
-        final HoldGestureOverlayView overlay = new HoldGestureOverlayView(overlayRoot.getContext());
+        HoldGestureOverlayView overlay = new HoldGestureOverlayView(overlayRoot.getContext());
         overlayRoot.addView(overlay, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlayRef = new WeakReference<>(overlay);
 
-        final HoldLauncherView previousLauncher = launcherRef.get();
+        HoldLauncherView previousLauncher = launcherRef.get();
         if (previousLauncher != null && previousLauncher.getParent() instanceof ViewGroup parent) {
             parent.removeView(previousLauncher);
         }
-        final HoldLauncherView launcher = new HoldLauncherView(overlayRoot.getContext());
+        HoldLauncherView launcher = new HoldLauncherView(overlayRoot.getContext());
         overlayRoot.addView(launcher, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         launcherRef = new WeakReference<>(launcher);
@@ -340,19 +310,19 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     }
 
     private boolean isOnBadge() {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay == null || !overlay.isAttachedToWindow()) return false;
 
-        final int[] location = new int[2];
+        int[] location = new int[2];
         overlay.getLocationInWindow(location);
         return overlay.isOnBadge(fingerX - location[0], fingerY - location[1]);
     }
 
     private boolean isOnUnlock() {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay == null || !overlay.isAttachedToWindow()) return false;
 
-        final int[] location = new int[2];
+        int[] location = new int[2];
         overlay.getLocationInWindow(location);
         return overlay.isOnUnlock(fingerX - location[0], fingerY - location[1]);
     }
@@ -361,10 +331,10 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
      * Ends the touch for the views of the app, which saw it begin and now get nothing more of it.
      */
     private void cancelTouchForApp() {
-        final WindowTouchInterceptor current = interceptor;
+        WindowTouchInterceptor current = interceptor;
         if (current == null) return;
 
-        final MotionEvent cancel = MotionEvent.obtain(fingerDownTime, SystemClock.uptimeMillis(),
+        MotionEvent cancel = MotionEvent.obtain(fingerDownTime, SystemClock.uptimeMillis(),
                 MotionEvent.ACTION_CANCEL, fingerX, fingerY, 0);
         cancel.setSource(InputDevice.SOURCE_TOUCHSCREEN);
         current.dispatchToViews(cancel);
@@ -379,7 +349,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
      * @return Whether the gesture took over the long press.
      */
     private boolean begin() {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (pressToSwipeUsesLongPress()) {
             tellAboutPressToSwipe();
             return false;
@@ -392,15 +362,15 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
             return false;
         }
 
-        final SpeedStep step = Settings.HOLD_GESTURE_SPEED_STEP.get();
+        SpeedStep step = Settings.HOLD_GESTURE_SPEED_STEP.get();
         final float maxSpeed = Utils.clamp(Settings.HOLD_GESTURE_SPEED_MAX.get(),
                 SLOWEST_SPEED, VideoInformation.PLAYBACK_SPEED_MAXIMUM);
         final float minSpeed = Utils.clamp(Settings.HOLD_GESTURE_SPEED_MIN.get(), SLOWEST_SPEED, maxSpeed);
         launcherActions = launcherActions();
-        final HoldGesture.Config config = new HoldGesture.Config(
+        HoldGesture.Config config = new HoldGesture.Config(
                 Settings.HOLD_GESTURE_SPEED_SWIPE.get(),
                 Settings.HOLD_GESTURE_LOCK.get(),
-                launcherActions.length > 0,
+                !launcherActions.isEmpty(),
                 step.speed, minSpeed, maxSpeed,
                 Settings.HOLD_GESTURE_SPEED_SENSITIVITY.get().stepDistance);
 
@@ -409,8 +379,8 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
         final float holdSpeed = locked ? lockedSpeed : CustomPlaybackSpeedPatch.getTapAndHoldSpeed();
 
         final float density = density();
-        final View root = overlay.getRootView();
-        final HoldGesture.Room room = new HoldGesture.Room(fingerX / density,
+        View root = overlay.getRootView();
+        HoldGesture.Room room = new HoldGesture.Room(fingerX / density,
                 (root.getWidth() - fingerX) / density, (root.getHeight() - fingerY) / density);
 
         ownsTouch = true;
@@ -436,11 +406,11 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
      * the hold gesture is not used while press to swipe is on.
      */
     private static boolean pressToSwipeUsesLongPress() {
-        final SwipeControlsHostActivity host = SwipeControlsHostActivity.getCurrentHost().get();
+        SwipeControlsHostActivity host = SwipeControlsHostActivity.getCurrentHost().get();
         if (host == null) return false;
 
         // What the swipe controls use since the app started, which is what the setting was then.
-        final SwipeControlsConfigurationProvider config = host.getConfig();
+        SwipeControlsConfigurationProvider config = host.getConfig();
         return config != null && config.shouldEnablePressToSwipe() && hasSwipeAction();
     }
 
@@ -469,7 +439,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
 
     @Override
     public void onStateChanged(State previous, State current) {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay == null) return;
 
         switch (current) {
@@ -498,8 +468,8 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
      * Part of a sideways drag goes on while the finger rests, so the gesture is asked every frame.
      */
     private void tickGesture() {
-        final HoldGesture current = gesture;
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGesture current = gesture;
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (current == null || overlay == null || current.state() != State.SPEED_ADJUST) return;
 
         // The same clock as the times of the touch events.
@@ -512,7 +482,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     @Override
     public void onAdjustChanged(Adjust adjust, int direction) {
         Logger.printDebug(() -> "Sideways drag: " + adjust + ", direction: " + direction);
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             overlay.setAdjust(adjust, direction);
         }
@@ -531,7 +501,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     @Override
     public void onSpeedChanged(float speed, boolean stepped) {
         applySpeed(speed);
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             if (stepped) {
                 overlay.setSpeed(speed);
@@ -544,7 +514,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
 
     @Override
     public void onLockProgress(float progress, boolean armed) {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             overlay.setLockProgress(progress, armed);
         }
@@ -556,12 +526,12 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
 
     @Override
     public void onLauncherMoved(float x, float y) {
-        final HoldLauncherView launcher = launcherRef.get();
+        HoldLauncherView launcher = launcherRef.get();
         if (launcher == null || !launcher.isAttachedToWindow()) return;
 
         // The launcher is laid out in the coordinates of its view, which is the player.
         final float density = density();
-        final int[] location = new int[2];
+        int[] location = new int[2];
         launcher.getLocationInWindow(location);
         final float left = location[0] / density;
         final float top = location[1] / density;
@@ -570,16 +540,16 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
 
         RadialLayout layout = launcherLayout;
         if (layout == null) {
-            final RectF area = launcher.safeArea();
+            RectF area = launcher.safeArea();
             layout = RadialLayout.create(pressX - left, pressY - top, fingerInViewX, fingerInViewY,
-                    area.left, area.top, area.right, area.bottom, launcherActions.length);
+                    area.left, area.top, area.right, area.bottom, launcherActions.size());
             launcherLayout = layout;
-            final HoldLauncherView.Item[] items = new HoldLauncherView.Item[launcherActions.length];
+            HoldLauncherView.Item[] items = new HoldLauncherView.Item[launcherActions.size()];
             for (int i = 0; i < items.length; i++) {
-                final LauncherAction action = launcherActions[i];
+                LauncherAction action = launcherActions.get(i);
                 items[i] = new HoldLauncherView.Item(new LauncherIcon(action), action.label(), action.isOn());
             }
-            Logger.printDebug(() -> "Launcher opens with: " + List.of(launcherActions));
+            Logger.printDebug(() -> "Launcher opens with: " + launcherActions);
             launcher.open(layout, items, fingerInViewX, fingerInViewY);
             haptic(HapticFeedbackConstants.KEYBOARD_TAP);
         }
@@ -587,7 +557,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
         final int selected = layout.select(fingerInViewX, fingerInViewY, launcherSelected);
         if (selected != launcherSelected) {
             launcherSelected = selected;
-            Logger.printDebug(() -> "Launcher points at: " + (selected < 0 ? "nothing" : launcherActions[selected]));
+            Logger.printDebug(() -> "Launcher points at: " + (selected < 0 ? "nothing" : launcherActions.get(selected)));
             if (selected >= 0) {
                 haptic(HapticFeedbackConstants.CLOCK_TICK);
             }
@@ -599,13 +569,13 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     public void onFinished(Outcome outcome, float speed) {
         Logger.printDebug(() -> "Hold ends: " + outcome + " at " + speed + "x");
         gesture = null;
-        final LauncherAction picked = outcome == Outcome.LAUNCHER && launcherSelected >= 0
-                ? launcherActions[launcherSelected]
+        LauncherAction picked = outcome == Outcome.LAUNCHER && launcherSelected >= 0
+                ? launcherActions.get(launcherSelected)
                 : null;
         if (launcherLayout != null) {
             launcherLayout = null;
             launcherSelected = -1;
-            final HoldLauncherView launcher = launcherRef.get();
+            HoldLauncherView launcher = launcherRef.get();
             if (launcher != null) {
                 launcher.close(picked != null);
             }
@@ -629,22 +599,10 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     // region launcher and screen lock
 
     /**
-     * @return The actions of the slots that are in use, each one once, without those of patches
-     *         that were not used on the app. Empty if the launcher is off.
+     * @return The actions of the launcher. Empty if the launcher is off.
      */
-    private static LauncherAction[] launcherActions() {
-        if (!Settings.HOLD_GESTURE_LAUNCHER.get()) return new LauncherAction[0];
-
-        final int count = Utils.clamp(Settings.HOLD_GESTURE_LAUNCHER_SLOT_COUNT.get(),
-                LAUNCHER_FEWEST_SLOTS, LAUNCHER_SLOTS.size());
-        final List<LauncherAction> actions = new ArrayList<>(count);
-        for (EnumSetting<LauncherAction> slot : LAUNCHER_SLOTS.subList(0, count)) {
-            final LauncherAction action = slot.get();
-            if (action.isAvailable() && !actions.contains(action)) {
-                actions.add(action);
-            }
-        }
-        return actions.toArray(new LauncherAction[0]);
+    private static List<LauncherAction> launcherActions() {
+        return Settings.HOLD_GESTURE_LAUNCHER.get() ? LauncherAction.fromSettings() : List.of();
     }
 
     private void runLauncherAction(LauncherAction action) {
@@ -663,7 +621,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
 
     @Override
     public void flashShutter() {
-        final HoldLauncherView launcher = launcherRef.get();
+        HoldLauncherView launcher = launcherRef.get();
         if (launcher != null) {
             launcher.flash();
         }
@@ -671,7 +629,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
 
     @Override
     public void lockScreen() {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         // The way out of the lock is a button on the player.
         if (screenLocked || overlay == null || !overlay.isAttachedToWindow()
                 || !PlayerType.getCurrent().isMaximizedOrFullscreen()) {
@@ -710,7 +668,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
         Logger.printDebug(() -> "Screen unlocked");
         screenLocked = false;
         unlockPressed = false;
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             overlay.hideUnlock();
         }
@@ -722,7 +680,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
      * Every touch on a locked screen shows the button that unlocks it. A tap on that button unlocks.
      */
     private void handleLockedTouch(MotionEvent event) {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay == null || !overlay.isAttachedToWindow()) {
             // Without the player there is no button to get out with.
             unlockScreen();
@@ -747,7 +705,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     }
 
     private void onBackWhileLocked() {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             overlay.showUnlock();
         }
@@ -757,18 +715,10 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
      * Keeps the back gesture from the app on Android versions where it does not come as a key.
      */
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    private static final class BackBlocker {
-        private final OnBackInvokedDispatcher dispatcher;
-        private final OnBackInvokedCallback callback;
-
-        private BackBlocker(OnBackInvokedDispatcher dispatcher, OnBackInvokedCallback callback) {
-            this.dispatcher = dispatcher;
-            this.callback = callback;
-        }
-
+    private record BackBlocker(OnBackInvokedDispatcher dispatcher, OnBackInvokedCallback callback) {
         static Object block(Activity activity, Runnable onBack) {
-            final OnBackInvokedDispatcher dispatcher = activity.getOnBackInvokedDispatcher();
-            final OnBackInvokedCallback callback = onBack::run;
+            OnBackInvokedDispatcher dispatcher = activity.getOnBackInvokedDispatcher();
+            OnBackInvokedCallback callback = onBack::run;
             dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback);
             return new BackBlocker(dispatcher, callback);
         }
@@ -850,7 +800,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     }
 
     private void playerTypeChanged(PlayerType type) {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             overlay.setFullscreen(type == PlayerType.WATCH_WHILE_FULLSCREEN);
         }
@@ -871,7 +821,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
         flashIsUnlock = unlock;
         flashSpeed = speed;
         flashUntil = SystemClock.uptimeMillis() + duration;
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             overlay.postDelayed(this::updateBadge, duration);
         }
@@ -879,10 +829,10 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     }
 
     private void updateBadge() {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay == null) return;
 
-        final PlayerControlsVisibility controls = PlayerControlsVisibility.getCurrent();
+        PlayerControlsVisibility controls = PlayerControlsVisibility.getCurrent();
         final boolean controlsShown = controls == PlayerControlsVisibility.PLAYER_CONTROLS_VISIBILITY_SHOWN
                 || controls == PlayerControlsVisibility.PLAYER_CONTROLS_VISIBILITY_WILL_SHOW;
         final boolean flashing = SystemClock.uptimeMillis() < flashUntil;
@@ -903,7 +853,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     private void haptic(int constant) {
         if (!Settings.HOLD_GESTURE_HAPTIC_FEEDBACK.get()) return;
 
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         if (overlay != null) {
             overlay.performHapticFeedback(constant, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
         }
@@ -918,7 +868,7 @@ public final class HoldGestureController implements HoldGesture.Listener, Launch
     // endregion
 
     private float density() {
-        final HoldGestureOverlayView overlay = overlayRef.get();
+        HoldGestureOverlayView overlay = overlayRef.get();
         return overlay == null ? 1 : overlay.getResources().getDisplayMetrics().density;
     }
 }

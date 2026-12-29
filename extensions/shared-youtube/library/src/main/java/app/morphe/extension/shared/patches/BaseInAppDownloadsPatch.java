@@ -11,9 +11,13 @@ package app.morphe.extension.shared.patches;
 
 import static app.morphe.extension.shared.patches.AppCheckPatch.IS_YOUTUBE_MUSIC;
 
+import android.media.MediaCodecList;
+import android.media.MediaFormat;
+
 import androidx.annotation.Nullable;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.MessageLite;
 
 import java.util.ArrayList;
@@ -77,16 +81,27 @@ public class BaseInAppDownloadsPatch {
 
     /**
      * Clients that answer with stream urls, which the app can save.
-     * The visionOS streams need no JavaScript challenge, whose unsolved streams the server sends slowly.
+     * visionOS is not used: without attestation the server sends only about the first minute
+     * of its streams, then answers with an attestation required status (403 without UMP),
+     * and the transfer of a longer video never gets past 0%.
      */
-    protected static final List<ClientType> DOWNLOAD_CLIENTS = List.of(
-            ClientType.VISIONOS_1_03,
-            ClientType.VISIONOS_1_02,
-            ClientType.ANDROID_VR_DASH,
+    public static final List<ClientType> DOWNLOAD_CLIENTS = List.of(
             ClientType.TV_DASH,
+            ClientType.ANDROID_VR_DASH,
             ClientType.ANDROID_CREATOR,
             ClientType.TV_SIMPLY
     );
+
+    /**
+     * Fetches the streams of the download clients. Blocks the calling thread.
+     *
+     * @return The streams, or null if no client answered with streams.
+     */
+    @Nullable
+    public static StreamingDataRequest.StreamData fetchDownloadStreams(String videoId) {
+        return StreamingDataRequest.fetchRequestForDownload(videoId, DOWNLOAD_CLIENTS, DOWNLOAD_CLIENTS.get(0))
+                .getStream();
+    }
 
     /**
      * How long a saved video stays valid before the app asks the server about it again.
@@ -136,7 +151,8 @@ public class BaseInAppDownloadsPatch {
             ResourceType.STRING, "morphe_offline_video_quality_2160p");
 
     /**
-     * Height of the highest quality that every device is given, if it has the stream.
+     * Height of the highest quality that every device is given, if it has the stream and the device
+     * can decode it.
      */
     private static final int FULL_HD_HEIGHT = 1080;
 
@@ -149,9 +165,14 @@ public class BaseInAppDownloadsPatch {
 
     /**
      * Codecs of the stream a quality is forced to, in the order they are tried after the codec
-     * the app picked for the other qualities.
+     * the app picked for the other qualities. AV1 is last, as the fewest devices can decode it.
      */
-    private static final String[] FORCED_STREAM_CODECS = {"vp9", "vp09", "av01", "avc1"};
+    private static final String[] FORCED_STREAM_CODECS = {"vp9", "vp09", "avc1", "av01"};
+
+    /**
+     * Same as MediaFormat.MIMETYPE_VIDEO_AV1, which is only available with Android 10 and newer.
+     */
+    private static final String MIMETYPE_VIDEO_AV1 = "video/av01";
 
     protected static boolean isInAppDownloadMode() {
         return SharedYouTubeSettings.DOWNLOAD_MODE.get() == DownloadMode.IN_APP;
@@ -282,7 +303,8 @@ public class BaseInAppDownloadsPatch {
      * Injection point.
      * <p>
      * Called when a download starts, for the audio stream it saves with the video stream.
-     * The app can pair a WebM video stream, such as VP9, with an MP4 audio stream (AAC).
+     * The audio track of the preferred download language is saved if the video has one.
+     * The app can also pair a WebM video stream, such as VP9, with an MP4 audio stream (AAC).
      * Android has no muxer for a file with both, so the export of the download would be two files.
      * The audio stream is then replaced with the stream of the same audio track in the
      * container of the video stream, with about the same bitrate.
@@ -296,21 +318,21 @@ public class BaseInAppDownloadsPatch {
     public static FormatStreamInterface selectDownloadAudioStream(@Nullable FormatStreamInterface audioStream,
                                                                   @Nullable FormatStreamInterface videoStream,
                                                                   StreamingDataInterface streamingData) {
+        if (audioStream == null || !isInAppDownloadMode()) {
+            return audioStream;
+        }
+        FormatStreamInterface languageStream = selectLanguageAudioStream(audioStream, streamingData);
         try {
-            if (audioStream == null || videoStream == null || !isInAppDownloadMode()) {
-                return audioStream;
+            if (videoStream == null || isWebm(languageStream) == isWebm(videoStream)) {
+                return languageStream;
             }
 
-            if (isWebm(audioStream) == isWebm(videoStream)) {
-                return audioStream;
-            }
-
-            String xtags = audioStream.patch_getXtags();
+            String xtags = languageStream.patch_getXtags();
             List<FormatStreamInterface> streams = streamingData.patch_getFormatStreams();
-            for (int itag : otherContainerAudioItags(audioStream.patch_getItag())) {
+            for (int itag : otherContainerAudioItags(languageStream.patch_getItag())) {
                 for (FormatStreamInterface stream : streams) {
                     if (stream.patch_getItag() == itag && Objects.equals(xtags, stream.patch_getXtags())) {
-                        Logger.printDebug(() -> "Replacing audio itag " + audioStream.patch_getItag()
+                        Logger.printDebug(() -> "Replacing audio itag " + languageStream.patch_getItag()
                                 + " with itag " + itag + " to match the container of video " + describe(videoStream));
                         return stream;
                     }
@@ -318,11 +340,65 @@ public class BaseInAppDownloadsPatch {
             }
 
             Logger.printDebug(() -> "No audio stream matches the container of video " + describe(videoStream)
-                    + ", audio itag " + audioStream.patch_getItag() + " is saved");
-            return audioStream;
+                    + ", audio itag " + languageStream.patch_getItag() + " is saved");
+            return languageStream;
         } catch (Exception ex) {
             Logger.printException(() -> "selectDownloadAudioStream failure", ex);
-            return audioStream;
+            return languageStream;
+        }
+    }
+
+    /**
+     * The app saves the default audio track, which is usually the original or a dub in the language
+     * of the account. A video can have more tracks, such as dubs in other languages.
+     *
+     * @return A stream of the audio track of the preferred download language, or the stream the app
+     *         picked if no language is set or the video has no track of it. Of the tracks of the language,
+     *         the original is preferred, then a human dub, then an automatic dub. Of the streams of the track,
+     *         the one most like the stream the app picked: the same stable volume, itag and container.
+     */
+    private static FormatStreamInterface selectLanguageAudioStream(FormatStreamInterface picked,
+                                                                   StreamingDataInterface streamingData) {
+        String language = SharedYouTubeSettings.DOWNLOAD_AUDIO_LANGUAGE.get().trim();
+        if (language.isEmpty()) {
+            return picked;
+        }
+        try {
+            AudioTrackTags pickedTags = AudioTrackTags.parse(picked.patch_getXtags());
+            FormatStreamInterface languageStream = null;
+            int bestScore = -1;
+            for (FormatStreamInterface stream : streamingData.patch_getFormatStreams()) {
+                if (!isAudio(stream)) {
+                    continue;
+                }
+                AudioTrackTags tags = AudioTrackTags.parse(stream.patch_getXtags());
+                if (!tags.isLanguage(language)) {
+                    continue;
+                }
+                // Each check outweighs all the checks after it.
+                final int score = (tags.getContentRank() << 3)
+                        | (tags.isStableVolume() == pickedTags.isStableVolume() ? 4 : 0)
+                        | (stream.patch_getItag() == picked.patch_getItag() ? 2 : 0)
+                        | (isWebm(stream) == isWebm(picked) ? 1 : 0);
+                if (score > bestScore) {
+                    bestScore = score;
+                    languageStream = stream;
+                }
+            }
+
+            if (languageStream == null) {
+                Logger.printDebug(() -> "No audio track of language " + language + ", saving audio itag "
+                        + picked.patch_getItag() + " " + pickedTags);
+                return picked;
+            }
+            FormatStreamInterface chosen = languageStream;
+            Logger.printDebug(() -> "Saving audio itag " + chosen.patch_getItag() + " "
+                    + AudioTrackTags.parse(chosen.patch_getXtags()) + ", the app picked itag "
+                    + picked.patch_getItag() + " " + pickedTags);
+            return chosen;
+        } catch (Exception ex) {
+            Logger.printException(() -> "selectLanguageAudioStream failure", ex);
+            return picked;
         }
     }
 
@@ -350,7 +426,7 @@ public class BaseInAppDownloadsPatch {
 
     /**
      * @param stream Video stream the app picked, or null.
-     * @return A stream of the quality if the app picked none, and higher qualities are forced,
+     * @return A stream of the quality if the app picked none, and the quality is forced,
      *         otherwise the stream the app picked.
      */
     @Nullable
@@ -385,11 +461,26 @@ public class BaseInAppDownloadsPatch {
                     + " are ruled out by the device or server checks. The app picked " + picked;
         });
 
-        if (!SharedYouTubeSettings.DOWNLOAD_FORCE_4K.get() || quality <= FULL_HD_HEIGHT || quality > maxHeight) {
+        final boolean isFullHd = quality == FULL_HD_HEIGHT;
+        final boolean isForced = isFullHd
+                ? SharedYouTubeSettings.DOWNLOAD_FORCE_1080P.get()
+                : quality > FULL_HD_HEIGHT && SharedYouTubeSettings.DOWNLOAD_FORCE_4K.get();
+        if (!isForced || quality > maxHeight) {
             return stream;
         }
 
-        FormatStreamInterface forcedStream = preferredStream(qualityStreams, stream);
+        if (isFullHd) {
+            // The app checks the decoder of only one codec, such as an AV1 decoder that stops at 720p,
+            // while the device can decode 1080p with another codec.
+            qualityStreams.removeIf(formatStream -> !canDecode(formatStream));
+            if (qualityStreams.isEmpty()) {
+                Logger.printDebug(() -> "The device cannot decode any " + quality + "p stream");
+                return stream;
+            }
+        }
+
+        // The codec the app picked is the one that is ruled out for 1080p.
+        FormatStreamInterface forcedStream = preferredStream(qualityStreams, isFullHd ? null : stream);
         Logger.printDebug(() -> "Forcing " + quality + "p stream: " + describe(forcedStream));
         return forcedStream;
     }
@@ -397,6 +488,11 @@ public class BaseInAppDownloadsPatch {
     private static boolean isVideo(FormatStreamInterface stream) {
         String mimeType = stream.patch_getMimeType();
         return mimeType != null && mimeType.startsWith("video/");
+    }
+
+    private static boolean isAudio(FormatStreamInterface stream) {
+        String mimeType = stream.patch_getMimeType();
+        return mimeType != null && mimeType.startsWith("audio/");
     }
 
     /**
@@ -432,13 +528,13 @@ public class BaseInAppDownloadsPatch {
     /**
      * @return If the codec is a 10-bit HDR codec, which more devices cannot decode.
      */
-    private static boolean isHdrCodec(String codec) {
+    public static boolean isHdrCodec(String codec) {
         return codec.startsWith("vp9.2") || codec.startsWith("vp09.02")
                 || (codec.startsWith("av01") && codec.contains(".10"));
     }
 
     /**
-     * @param pickedStream Stream the app picked, whose codec is tried first.
+     * @param pickedStream Stream the app picked, whose codec is tried first, or null.
      * @return The stream with the codec the app picked, or else the first codec of
      *         {@link #FORCED_STREAM_CODECS}. Streams that are not HDR come first.
      */
@@ -463,6 +559,28 @@ public class BaseInAppDownloadsPatch {
             }
         }
         return streams.get(0);
+    }
+
+    /**
+     * @return If the stream is not HDR, and a decoder of the device supports its codec and size.
+     */
+    private static boolean canDecode(FormatStreamInterface stream) {
+        String codec = codecOf(stream);
+        String mimeType;
+        if (isHdrCodec(codec)) {
+            return false;
+        } else if (codec.startsWith("vp9") || codec.startsWith("vp09")) {
+            mimeType = MediaFormat.MIMETYPE_VIDEO_VP9;
+        } else if (codec.startsWith("avc1")) {
+            mimeType = MediaFormat.MIMETYPE_VIDEO_AVC;
+        } else if (codec.startsWith("av01")) {
+            mimeType = MIMETYPE_VIDEO_AV1;
+        } else {
+            return false;
+        }
+        return new MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(
+                MediaFormat.createVideoFormat(mimeType, stream.patch_getWidth(), stream.patch_getHeight())
+        ) != null;
     }
 
     private static String describe(FormatStreamInterface stream) {
@@ -610,8 +728,7 @@ public class BaseInAppDownloadsPatch {
                 return null;
             }
 
-            StreamingDataRequest.StreamData streams = StreamingDataRequest.fetchRequestForDownload(
-                    videoId, DOWNLOAD_CLIENTS, DOWNLOAD_CLIENTS.get(0)).getStream();
+            StreamingDataRequest.StreamData streams = fetchDownloadStreams(videoId);
             if (streams == null) {
                 Logger.printDebug(() -> "No streams to save the video with: " + videoId);
                 return null;
@@ -627,6 +744,7 @@ public class BaseInAppDownloadsPatch {
             // The video details of other clients lack the music video type, and YouTube Music
             // then shows a black player background instead of the colors of the album artwork.
             // The video details of the app's own response are kept, including the fields the proto does not declare.
+            // YouTube Music declines with only the video id, and fills in the rest of the video details itself.
             VideoDetails details = original.getVideoDetails();
             final int replacementLength = builder.getVideoDetails().getLengthSeconds();
             if (details.getLengthSeconds() <= 0 && replacementLength > 0) {
@@ -683,6 +801,8 @@ public class BaseInAppDownloadsPatch {
      * refreshes its saved videos, which the server schedules about every 12 hours.
      * The server disables saved videos that need Premium to be saved, such as music videos,
      * and the app then shows an error instead of playing them.
+     * The server can also accept a saved video with a lifetime that expires before the app
+     * refreshes it again, and then the app shows the video as unavailable.
      *
      * @param offlineState New offline state of a saved video.
      * @return An offline state that keeps the video playable, or null to keep the original.
@@ -695,16 +815,34 @@ public class BaseInAppDownloadsPatch {
             }
 
             OfflineState state = OfflineState.parseFrom(offlineState.toByteArray());
-            if (state.getAction() != OfflineStateAction.OFFLINE_STATE_ACTION_DISABLE) {
+            if (!needsPlayableState(state)) {
                 return null;
             }
 
-            Logger.printDebug(() -> "Replacing disabled offline state with reason: " + state.getDisabledReason());
-            return playableOfflineState(state.getToken()).toByteArray();
+            String token = state.getToken();
+            if (token.isEmpty()) {
+                // A state without a token would break the saved video instead of keeping it playable.
+                Logger.printDebug(() -> "Offline state without a token, action: " + state.getAction());
+                return null;
+            }
+
+            Logger.printDebug(() -> "Replacing offline state with action: " + state.getAction()
+                    + " lifetime seconds: " + state.getPolicyLifetimeSeconds()
+                    + " disabled reason: " + state.getDisabledReason());
+            return playableOfflineState(token).toByteArray();
         } catch (Exception ex) {
             Logger.printException(() -> "replaceDisabledOfflineState failure", ex);
             return null;
         }
+    }
+
+    /**
+     * @return If the state can make the app show the saved video as unavailable: a non-OK action,
+     *         or an OK action with a lifetime shorter than {@link #OFFLINE_POLICY_LIFETIME_SECONDS}.
+     */
+    private static boolean needsPlayableState(OfflineState state) {
+        return state.getAction() != OfflineStateAction.OFFLINE_STATE_ACTION_OK
+                || state.getPolicyLifetimeSeconds() < OFFLINE_POLICY_LIFETIME_SECONDS;
     }
 
     /**
@@ -727,11 +865,38 @@ public class BaseInAppDownloadsPatch {
      */
     @Nullable
     private static ByteString fetchStoryboards(String videoId, ClientType savedClient) {
-        for (ClientType client : DOWNLOAD_CLIENTS) {
-            if (client == savedClient) {
-                continue;
-            }
+        return fetchFromNextClients(videoId, savedClient, "storyboards", playerResponse -> {
+            OfflinePlayerResponse response = OfflinePlayerResponse.parseFrom(playerResponse);
+            return response.hasStoryboards() ? response.getStoryboards() : null;
+        });
+    }
 
+    /**
+     * Reads a part of a player response.
+     */
+    interface PlayerResponseReader<T> {
+        /**
+         * @return The part, or null if the player response does not have it.
+         */
+        @Nullable
+        T read(byte[] playerResponse) throws InvalidProtocolBufferException;
+    }
+
+    /**
+     * Fetches a part of the player response that the client of the streams answers without.
+     * The clients before it are not asked, because they already failed to answer with streams.
+     * Blocks the calling thread.
+     *
+     * @param streamsClient Client of {@link #fetchDownloadStreams(String)}.
+     * @param partName      Name of the part in the log.
+     * @return The part of the first client that answers with it, or null if none does.
+     */
+    @Nullable
+    static <T> T fetchFromNextClients(String videoId, ClientType streamsClient, String partName,
+                                      PlayerResponseReader<T> reader) {
+        List<ClientType> nextClients = DOWNLOAD_CLIENTS.subList(
+                DOWNLOAD_CLIENTS.indexOf(streamsClient) + 1, DOWNLOAD_CLIENTS.size());
+        for (ClientType client : nextClients) {
             try {
                 StreamingDataRequest.StreamData streams = StreamingDataRequest.fetchRequestForDownload(
                         videoId, List.of(client), client).getStream();
@@ -739,17 +904,17 @@ public class BaseInAppDownloadsPatch {
                     continue;
                 }
 
-                OfflinePlayerResponse response = OfflinePlayerResponse.parseFrom(streams.streamingData());
-                if (response.hasStoryboards()) {
-                    Logger.printDebug(() -> "Using the storyboards of: " + client + " for: " + videoId);
-                    return response.getStoryboards();
+                T part = reader.read(streams.streamingData());
+                if (part != null) {
+                    Logger.printDebug(() -> "Using the " + partName + " of: " + client + " for: " + videoId);
+                    return part;
                 }
             } catch (Exception ex) {
-                Logger.printException(() -> "fetchStoryboards failure: " + client, ex);
+                Logger.printException(() -> "fetchFromNextClients failure: " + partName + " of: " + client, ex);
             }
         }
 
-        Logger.printDebug(() -> "No storyboards for: " + videoId);
+        Logger.printDebug(() -> "No client has the " + partName + " of: " + videoId);
         return null;
     }
 

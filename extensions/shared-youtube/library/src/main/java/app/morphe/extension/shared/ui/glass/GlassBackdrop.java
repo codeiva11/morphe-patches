@@ -7,30 +7,41 @@
 
 package app.morphe.extension.shared.ui.glass;
 
+import android.annotation.SuppressLint;
+import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Rect;
 import android.graphics.RecordingCanvas;
 import android.graphics.RenderEffect;
 import android.graphics.RenderNode;
 import android.graphics.Shader;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
+import android.view.SurfaceView;
+import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 
 import androidx.annotation.ColorInt;
+import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
+import java.util.Arrays;
 import java.util.List;
+
+import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.ui.ViewParents;
 
 /**
  * The content behind a glass capsule, recorded again for each frame into a blurred render node.
  * The node only refers to the drawings of the views, so it is fast. Drawn by
  * {@link GlassCapsuleDrawable.Host#drawBackdrop(Canvas)} on a hardware accelerated canvas.
- * <p>
- * Used only on Android 14 and later: on Android 12 and 13 a blur render effect redrawn
- * while the player moves can crash the app.
+ * Videos are left out, see {@link #drawWithoutSurfaceViews(Canvas, View)}.
  */
-@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+@RequiresApi(Build.VERSION_CODES.S)
 @SuppressWarnings("unused")
 public final class GlassBackdrop {
 
@@ -53,10 +64,26 @@ public final class GlassBackdrop {
         return colors;
     }
 
+    /**
+     * Android 12.0 can keep showing the old blurred content after a node is recorded again,
+     * until the node is given a new render effect.
+     */
+    public static final boolean RENEW_BLUR_AFTER_RECORDING = Build.VERSION.SDK_INT == Build.VERSION_CODES.S;
+
+    private static final Rect CLIP_BOUNDS = new Rect();
+    private static final float[] MATRIX_VALUES = new float[9];
+
+    /**
+     * How many views are being drawn into a blurred backdrop. A backdrop drawn inside another one is
+     * not recorded again, as the views behind a glass view can hold another glass view.
+     */
+    private static int recordingDepth;
+
     private final RenderNode node;
     private final int[] targetLocation = new int[2];
     private final int[] sourceLocation = new int[2];
     private float blurRadius;
+    private boolean recording;
 
     public GlassBackdrop(String name, float blurRadius) {
         node = new RenderNode(name);
@@ -69,9 +96,304 @@ public final class GlassBackdrop {
     public void setBlurRadius(float blurRadius) {
         if (blurRadius == this.blurRadius) return;
         this.blurRadius = blurRadius;
+        setRenderEffect();
+    }
+
+    private void setRenderEffect() {
         node.setRenderEffect(RenderEffect.createChainEffect(
                 RenderEffect.createColorFilterEffect(new ColorMatrixColorFilter(FROSTED_GLASS_COLORS)),
                 RenderEffect.createBlurEffect(blurRadius, blurRadius, Shader.TileMode.CLAMP)));
+    }
+
+    /**
+     * @return If views are being drawn into a blurred backdrop.
+     */
+    public static boolean isRecording() {
+        return recordingDepth > 0;
+    }
+
+    private static boolean isSurfaceView(View view) {
+        return view instanceof SurfaceView || view instanceof TextureView;
+    }
+
+    private static boolean holdsSurfaceView(ViewGroup group) {
+        for (int i = 0, count = group.getChildCount(); i < count; i++) {
+            View child = group.getChildAt(i);
+            if (isSurfaceView(child) || (child instanceof ViewGroup childGroup && holdsSurfaceView(childGroup))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isDrawn(View child) {
+        return !isSurfaceView(child) && child.getVisibility() == View.VISIBLE && child.getAlpha() > 0;
+    }
+
+    /**
+     * Draws a view like {@link View#draw(Canvas)}, without the {@link SurfaceView}s and {@link TextureView}s in it.
+     * A surface view moves its surface to where it is drawn, so a video drawn here too would be moved, and
+     * Android 12 and 13 crash when the surface is moved from two places at once. Texture views share their
+     * layer with every place they are drawn in.
+     * <p>
+     * Only the groups that hold such a view are drawn here view by view, so their own drawing and the positions of
+     * their children are copied. The other views are drawn from their render nodes and stay up to date by
+     * themselves. {@link #copiedStateHash(View)} changes when the copied part changes.
+     */
+    public static void drawWithoutSurfaceViews(Canvas canvas, View view) {
+        recordingDepth++;
+        try {
+            drawSkippingSurfaceViews(canvas, view);
+        } finally {
+            recordingDepth--;
+        }
+    }
+
+    private static void drawSkippingSurfaceViews(Canvas canvas, View view) {
+        if (!(view instanceof ViewGroup group) || !holdsSurfaceView(group)) {
+            view.draw(canvas);
+            return;
+        }
+
+        final int groupSaveCount = canvas.save();
+        drawBackgroundAndClip(canvas, group);
+        for (int i = 0, count = group.getChildCount(); i < count; i++) {
+            View child = group.getChildAt(i);
+            if (!isDrawn(child)) continue;
+
+            final int saveCount = canvas.save();
+            moveToChild(canvas, child, group.getClipChildren());
+            canvas.translate(-child.getScrollX(), -child.getScrollY());
+            drawSkippingSurfaceViews(canvas, child);
+            canvas.restoreToCount(saveCount);
+        }
+        canvas.restoreToCount(groupSaveCount);
+    }
+
+    /**
+     * Draws the background of a group on a canvas that is already moved by the scroll of the group, as in
+     * View#updateDisplayListIfDirty, and clips the canvas for the children of the group.
+     */
+    private static void drawBackgroundAndClip(Canvas canvas, ViewGroup group) {
+        final int scrollX = group.getScrollX();
+        final int scrollY = group.getScrollY();
+        Drawable background = group.getBackground();
+        if (background != null) {
+            // The background does not scroll, as in View#drawBackground.
+            canvas.translate(scrollX, scrollY);
+            background.draw(canvas);
+            canvas.translate(-scrollX, -scrollY);
+        }
+        if (group.getClipToPadding()) {
+            canvas.clipRect(scrollX + group.getPaddingLeft(), scrollY + group.getPaddingTop(),
+                    scrollX + group.getWidth() - group.getPaddingRight(),
+                    scrollY + group.getHeight() - group.getPaddingBottom());
+        }
+    }
+
+    /**
+     * Moves the canvas from the parent of a view to the view, with its transformation, clip and alpha.
+     *
+     * @param clip If the parent clips its children.
+     */
+    private static void moveToChild(Canvas canvas, View child, boolean clip) {
+        final int width = child.getWidth();
+        final int height = child.getHeight();
+        canvas.translate(child.getLeft(), child.getTop());
+        canvas.concat(child.getMatrix());
+        if (clip) canvas.clipRect(0, 0, width, height);
+        if (child.getClipBounds(CLIP_BOUNDS)) canvas.clipRect(CLIP_BOUNDS);
+        final float alpha = child.getAlpha();
+        if (alpha < 1) canvas.saveLayerAlpha(0, 0, width, height, Math.round(255 * alpha));
+    }
+
+    /**
+     * Draws something where a surface view is.
+     */
+    public interface SurfaceDrawer {
+        /**
+         * @param canvas A canvas that starts where the surface view starts.
+         */
+        void drawSurface(Canvas canvas, View surfaceView);
+    }
+
+    /**
+     * Draws a view as {@link #drawWithoutSurfaceViews(Canvas, View)} does, with as little copied as possible. A view
+     * that holds no surface view is drawn from its own render node, so also its place, its size, its alpha and its
+     * own drawing stay up to date by themselves. Only the groups that hold a surface view are copied, see
+     * {@link #liveStateHash(View)}.
+     *
+     * @param canvas   A canvas that starts where the parent of the view starts, moved by the scroll of the parent.
+     * @param surfaces Draws in place of the surface views, or null.
+     */
+    public static void drawLive(Canvas canvas, View view, @Nullable SurfaceDrawer surfaces) {
+        recordingDepth++;
+        try {
+            drawLiveChild(canvas, view, !(view.getParent() instanceof ViewGroup parent) || parent.getClipChildren(),
+                    surfaces);
+        } finally {
+            recordingDepth--;
+        }
+    }
+
+    private static void drawLiveChild(Canvas canvas, View view, boolean clip, @Nullable SurfaceDrawer surfaces) {
+        final boolean surface = isSurfaceView(view);
+        if (surface ? surfaces == null || view.getVisibility() != View.VISIBLE || view.getAlpha() <= 0 : !isDrawn(view)) {
+            return;
+        }
+        if (!surface && !(view instanceof ViewGroup viewGroup && holdsSurfaceView(viewGroup))) {
+            RenderNodeDrawer.draw(canvas, view);
+            return;
+        }
+
+        final int saveCount = canvas.save();
+        moveToChild(canvas, view, clip);
+        if (surface) {
+            surfaces.drawSurface(canvas, view);
+        } else {
+            canvas.translate(-view.getScrollX(), -view.getScrollY());
+            ViewGroup group = (ViewGroup) view;
+            drawBackgroundAndClip(canvas, group);
+            final boolean clipChildren = group.getClipChildren();
+            for (int i = 0, count = group.getChildCount(); i < count; i++) {
+                drawLiveChild(canvas, group.getChildAt(i), clipChildren, surfaces);
+            }
+        }
+        canvas.restoreToCount(saveCount);
+    }
+
+    /**
+     * Draws any view from its render node, as its parent does.
+     */
+    @SuppressLint("ViewConstructor")
+    private static final class RenderNodeDrawer extends ViewGroup {
+        @SuppressLint("StaticFieldLeak") // Holds the context of the app.
+        private static final RenderNodeDrawer INSTANCE = new RenderNodeDrawer(Utils.getContext().getApplicationContext());
+
+        private RenderNodeDrawer(Context context) {
+            super(context);
+            // A view outside the canvas is drawn too, as it can move without being drawn again.
+            setClipChildren(false);
+        }
+
+        static void draw(Canvas canvas, View view) {
+            INSTANCE.drawChild(canvas, view, view.getDrawingTime());
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+            // Has no children.
+        }
+    }
+
+    /**
+     * A hash of what {@link #drawLive(Canvas, View, SurfaceDrawer)} copies of a view: the groups that hold a surface
+     * view, with their place, transformation, alpha, background and scroll, and which children they draw.
+     *
+     * @return The hash, or 0 if nothing is copied.
+     */
+    public static int liveStateHash(View view) {
+        if (!(view instanceof ViewGroup group)) return 0;
+
+        boolean holdsSurfaceView = false;
+        int hash = 1;
+        for (int i = 0, count = group.getChildCount(); i < count; i++) {
+            View child = group.getChildAt(i);
+            final boolean surface = isSurfaceView(child);
+            final int childHash = surface ? 0 : liveStateHash(child);
+            holdsSurfaceView |= surface || childHash != 0;
+            if (isDrawn(child)) {
+                hash = 31 * hash + System.identityHashCode(child);
+                hash = 31 * hash + childHash;
+            }
+        }
+        if (!holdsSurfaceView) return 0;
+
+        group.getMatrix().getValues(MATRIX_VALUES);
+        hash = 31 * hash + System.identityHashCode(group.getBackground());
+        hash = 31 * hash + group.getScrollX();
+        hash = 31 * hash + group.getScrollY();
+        hash = 31 * hash + group.getLeft();
+        hash = 31 * hash + group.getTop();
+        hash = 31 * hash + group.getWidth();
+        hash = 31 * hash + group.getHeight();
+        hash = 31 * hash + Arrays.hashCode(MATRIX_VALUES);
+        hash = 31 * hash + Float.floatToIntBits(group.getAlpha());
+        return hash == 0 ? 1 : hash;
+    }
+
+    /**
+     * Finds the views drawn before the target, which are behind it, in the order they are drawn.
+     *
+     * @param excluded A view that is left out, or null. Of a view that holds it, only what is drawn before it is added.
+     */
+    public static void collectViewsBehind(View target, @Nullable View excluded, List<View> out) {
+        View child = target;
+        for (ViewParent parent = target.getParent(); parent instanceof ViewGroup group; parent = group.getParent()) {
+            // The views before this group are drawn before the views already found.
+            addShownChildren(group, group.indexOfChild(child), excluded, out, 0);
+            child = group;
+        }
+    }
+
+    /**
+     * @param end   The index of the first child that is not added.
+     * @param index Where the children are added.
+     * @return The index after the added children.
+     */
+    private static int addShownChildren(ViewGroup group, int end, @Nullable View excluded, List<View> out, int index) {
+        for (int i = 0; i < end; i++) {
+            View view = group.getChildAt(i);
+            if (view.getVisibility() != View.VISIBLE || view.getWidth() <= 0 || view.getHeight() <= 0
+                    || view.getAlpha() <= 0) {
+                continue;
+            }
+            if (!ViewParents.isInside(excluded, view)) {
+                out.add(index++, view);
+            } else if (view != excluded && view instanceof ViewGroup holder) {
+                index = addShownChildren(holder, indexOfBranch(holder, excluded), excluded, out, index);
+            }
+        }
+        return index;
+    }
+
+    /**
+     * @return The index of the child that is or holds the view.
+     */
+    private static int indexOfBranch(ViewGroup group, View view) {
+        View branch = view;
+        while (branch.getParent() != group) {
+            branch = (View) branch.getParent();
+        }
+        return group.indexOfChild(branch);
+    }
+
+    /**
+     * A hash of what {@link #drawWithoutSurfaceViews(Canvas, View)} copies of a view: the backgrounds and scroll of
+     * the groups that hold a surface view, and which children they draw, with their place, size, transformation
+     * and alpha. A blurred copy is drawn again when the hash changes.
+     */
+    public static int copiedStateHash(View view) {
+        if (!(view instanceof ViewGroup group) || !holdsSurfaceView(group)) return 0;
+
+        int hash = System.identityHashCode(group.getBackground());
+        hash = 31 * hash + group.getScrollX();
+        hash = 31 * hash + group.getScrollY();
+        for (int i = 0, count = group.getChildCount(); i < count; i++) {
+            View child = group.getChildAt(i);
+            if (!isDrawn(child)) continue;
+
+            child.getMatrix().getValues(MATRIX_VALUES);
+            hash = 31 * hash + System.identityHashCode(child);
+            hash = 31 * hash + child.getLeft();
+            hash = 31 * hash + child.getTop();
+            hash = 31 * hash + child.getWidth();
+            hash = 31 * hash + child.getHeight();
+            hash = 31 * hash + Arrays.hashCode(MATRIX_VALUES);
+            hash = 31 * hash + Float.floatToIntBits(child.getAlpha());
+            hash = 31 * hash + copiedStateHash(child);
+        }
+        return hash;
     }
 
     /**
@@ -83,20 +405,12 @@ public final class GlassBackdrop {
      *                   Without it, blurred text would be mostly clear and the sharp text would show.
      */
     public void draw(Canvas canvas, View target, View source, @ColorInt int background) {
-        final int width = target.getWidth();
-        final int height = target.getHeight();
-        if (width <= 0 || height <= 0) return;
-
-        target.getLocationInWindow(targetLocation);
-        source.getLocationInWindow(sourceLocation);
-        node.setPosition(0, 0, width, height);
-        RecordingCanvas recording = node.beginRecording(width, height);
+        RecordingCanvas recording = beginRecording(canvas, target, background);
+        if (recording == null) return;
         try {
-            recording.drawColor(background);
-            recording.translate(sourceLocation[0] - targetLocation[0], sourceLocation[1] - targetLocation[1]);
-            source.draw(recording);
+            drawSource(recording, source);
         } finally {
-            node.endRecording();
+            endRecording();
         }
         canvas.drawRenderNode(node);
     }
@@ -107,25 +421,63 @@ public final class GlassBackdrop {
      * @param sources The views behind the target, in the order they are drawn. None may hold the target.
      */
     public void draw(Canvas canvas, View target, List<View> sources, @ColorInt int background) {
+        RecordingCanvas recording = beginRecording(canvas, target, background);
+        if (recording == null) return;
+        try {
+            for (View source : sources) {
+                drawSource(recording, source);
+            }
+        } finally {
+            endRecording();
+        }
+        canvas.drawRenderNode(node);
+    }
+
+    /**
+     * @return The canvas to draw the sources on, or null if nothing is recorded.
+     */
+    @Nullable
+    private RecordingCanvas beginRecording(Canvas canvas, View target, @ColorInt int background) {
         final int width = target.getWidth();
         final int height = target.getHeight();
-        if (width <= 0 || height <= 0) return;
+        if (width <= 0 || height <= 0) return null;
+        if (isRecording()) {
+            // Another backdrop is drawing this view (such as a glass menu blurring the activity).
+            // Reuse the last recorded blur instead of drawing a solid fill, because drawing a dirty
+            // view on a hardware canvas updates its live RenderNode and would make it flicker solid.
+            if (!recording && node.hasDisplayList()
+                    && node.getWidth() == width && node.getHeight() == height) {
+                canvas.drawRenderNode(node);
+            } else {
+                canvas.drawColor(background);
+                if (!recording) {
+                    target.postInvalidateOnAnimation();
+                }
+            }
+            return null;
+        }
 
         target.getLocationInWindow(targetLocation);
         node.setPosition(0, 0, width, height);
-        RecordingCanvas recording = node.beginRecording(width, height);
-        try {
-            recording.drawColor(background);
-            for (View source : sources) {
-                source.getLocationInWindow(sourceLocation);
-                final int saveCount = recording.save();
-                recording.translate(sourceLocation[0] - targetLocation[0], sourceLocation[1] - targetLocation[1]);
-                source.draw(recording);
-                recording.restoreToCount(saveCount);
-            }
-        } finally {
-            node.endRecording();
-        }
-        canvas.drawRenderNode(node);
+        RecordingCanvas recordingCanvas = node.beginRecording(width, height);
+        recordingCanvas.drawColor(background);
+        recording = true;
+        recordingDepth++;
+        return recordingCanvas;
+    }
+
+    private void endRecording() {
+        recording = false;
+        recordingDepth--;
+        node.endRecording();
+        if (RENEW_BLUR_AFTER_RECORDING) setRenderEffect();
+    }
+
+    private void drawSource(RecordingCanvas recording, View source) {
+        source.getLocationInWindow(sourceLocation);
+        final int saveCount = recording.save();
+        recording.translate(sourceLocation[0] - targetLocation[0], sourceLocation[1] - targetLocation[1]);
+        drawSkippingSurfaceViews(recording, source);
+        recording.restoreToCount(saveCount);
     }
 }

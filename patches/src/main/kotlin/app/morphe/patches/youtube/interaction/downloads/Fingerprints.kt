@@ -34,7 +34,7 @@ internal object YouTubeOfflineVideoEndpointFingerprint : Fingerprint(
         "Ljava/util/Map;",
         "L",
         "Ljava/lang/String", // Video ID
-        "L",
+        "L", // Action
     ),
     filters = listOf(
         anyInstruction(
@@ -77,7 +77,11 @@ internal object PlaybackStartDescriptorIdsFingerprint : Fingerprint(
             parameters = listOf(),
             location = MatchAfterImmediately()
         ),
-        string("PlaybackStartDescriptor:", comparison = StringComparisonType.STARTS_WITH)
+        // 21.49+ adds the embedded player mode at the end.
+        string(
+            "PlaybackStartDescriptor:\n  VideoId:%s\n  PlaylistId:%s\n  Index:%d\n  VideoIds:%s",
+            StringComparisonType.STARTS_WITH
+        )
     )
 )
 
@@ -87,12 +91,16 @@ internal object PlaybackStartDescriptorIdsFingerprint : Fingerprint(
  * Runnable of the worker that loads the saved player response of a saved video
  * and returns it to the callback.
  */
-internal fun offlinePlaybackWorkerRunnableFingerprint(descriptorType: String) = Fingerprint(
+internal object OfflinePlaybackWorkerRunnableFingerprint : Fingerprint(
     name = "run",
     returnType = "V",
     parameters = listOf(),
     filters = listOf(
-        fieldAccess(opcode = Opcode.IGET_OBJECT, definingClass = "this", type = descriptorType),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = "this",
+            type = { PlaybackStartDescriptorIdsFingerprint.originalClassDef.type }
+        ),
         // Returns the Downloads entry of a video ID from the store of the current account.
         methodCall(parameters = listOf("Ljava/lang/String;"), returnType = "L"),
         // Callback with the player response, after which the method returns.
@@ -110,7 +118,7 @@ internal fun offlinePlaybackWorkerRunnableFingerprint(descriptorType: String) = 
  * 21.46+
  *
  * Reads the worker of its Runnable.
- * Must be matched against the method of [offlinePlaybackWorkerRunnableFingerprint].
+ * Must be matched against the method of [OfflinePlaybackWorkerRunnableFingerprint].
  */
 internal fun offlinePlaybackRunnableWorkerFingerprint(workerType: String) = Fingerprint(
     filters = listOf(
@@ -123,10 +131,10 @@ internal fun offlinePlaybackRunnableWorkerFingerprint(workerType: String) = Fing
  *
  * Loads the saved player response of a saved video and returns it to the callback.
  */
-internal fun offlinePlaybackWorkerLegacyFingerprint(descriptorType: String) = Fingerprint(
+internal object OfflinePlaybackWorkerLegacyFingerprint : Fingerprint(
     accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
     returnType = "V",
-    parameters = listOf(descriptorType, "L"),
+    parameters = { listOf(PlaybackStartDescriptorIdsFingerprint.originalClassDef.type, "L") },
     filters = listOf(
         // Callback with the player response, after which the method returns.
         methodCall(
@@ -234,11 +242,16 @@ internal fun localDirectorLoadPlayerFingerprint(loadTargetType: String, playerRe
 
 /**
  * Matched against the method that loads the player response,
- * for the start time setter and the call that starts playback.
+ * for the first write of the start time and the call that starts playback.
  */
 internal fun localDirectorStartPlaybackFingerprint(playerType: String) = Fingerprint(
     filters = listOf(
-        methodCall(opcode = Opcode.INVOKE_STATIC, parameters = listOf(playerType, "J"), returnType = "V"),
+        anyInstruction(
+            // Start time setter.
+            methodCall(opcode = Opcode.INVOKE_STATIC, parameters = listOf(playerType, "J"), returnType = "V"),
+            // The setter inlined, such as in 21.49.
+            fieldAccess(opcode = Opcode.IPUT_WIDE, type = "J")
+        ),
         methodCall(definingClass = "this", parameters = listOf("Z", "I", playerType), returnType = "V")
     )
 )
@@ -259,6 +272,163 @@ internal object YouTubeOfflinePlaylistEndpointFingerprint : Fingerprint(
         anyInstruction(
             string("Unsupported Offline Playlist Action: "), // 20.x
             string("Unsupported Offline Playlist Action: %d") // 21.x
+        )
+    )
+)
+
+/**
+ * Matches the offline playlist endpoint method, to find the call that saves a playlist with its offlineability
+ * renderer. The quality picker of the playlist is shown by the called method.
+ */
+internal object SaveOfflinePlaylistCallFingerprint : Fingerprint(
+    classFingerprint = YouTubeOfflinePlaylistEndpointFingerprint,
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf(
+        "L",
+        "Ljava/util/Map;",
+        "Ljava/lang/String;",
+        "L",
+    ),
+    filters = listOf(
+        methodCall(
+            parameters = listOf(
+                "Ljava/lang/String;", // Playlist ID
+                "L", // Offlineability renderer
+                "L",
+                "L"
+            ),
+            returnType = "V"
+        )
+    )
+)
+
+/**
+ * Matches the action that adds a playlist to Downloads. It ends without adding videos if the playlist is already saved.
+ */
+internal object AddOfflinePlaylistActionFingerprint : Fingerprint(
+    interfaces = listOf("Ljava/util/concurrent/Callable;"),
+    returnType = "Ljava/lang/Object;",
+    parameters = listOf(),
+    filters = listOf(
+        // The saved playlist, or null.
+        methodCall(
+            opcode = Opcode.INVOKE_VIRTUAL,
+            parameters = listOf("Ljava/lang/String;"),
+            returnType = "L"
+        ),
+        opcode(Opcode.MOVE_RESULT_OBJECT, MatchAfterImmediately()),
+        opcode(Opcode.IF_EQZ, MatchAfterImmediately()),
+        opcode(Opcode.RETURN_OBJECT, MatchAfterWithin(20)),
+        string("[Offline] Failed inserting playlist ", StringComparisonType.STARTS_WITH)
+    )
+)
+
+/**
+ * Matches the method that adds the videos to saved playlists that were added to the playlists since,
+ * and removes the videos that were removed.
+ */
+internal object RefreshOfflinePlaylistsFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "L",
+    parameters = listOf(
+        "L", // Account
+        "Ljava/util/List;", // Playlist IDs
+        "Ljava/util/Map;",
+        "Ljava/util/Map;",
+        "Z",
+        "Z" // If the server is not asked which playlists changed
+    ),
+    filters = listOf(
+        string("[Offline] Playlist size doesn't match number of playlist videos")
+    )
+)
+
+/**
+ * Filters of the code that decides if a sync saves the videos that were added to a saved playlist since.
+ * It does not save them if the saved playlist already has a video that is not saved.
+ */
+private val syncOfflinePlaylistFilters = listOf(
+    methodCall(smali = "Ljava/util/Map;->get(Ljava/lang/Object;)Ljava/lang/Object;"),
+    opcode(Opcode.MOVE_RESULT_OBJECT, MatchAfterImmediately()),
+    checkCast("Ljava/lang/Integer;", MatchAfterImmediately()),
+    opcode(Opcode.IF_EQZ, MatchAfterWithin(1)),
+    methodCall(smali = "Ljava/lang/Integer;->intValue()I", location = MatchAfterImmediately()),
+    opcode(Opcode.IF_EQ, MatchAfterWithin(4)),
+    // Number of videos of the playlist that are not saved.
+    methodCall(
+        opcode = Opcode.INVOKE_VIRTUAL,
+        parameters = listOf("Ljava/lang/String;"),
+        returnType = "I",
+        location = MatchAfterImmediately()
+    ),
+    opcode(Opcode.MOVE_RESULT, MatchAfterImmediately()),
+    opcode(Opcode.IF_LEZ, MatchAfterImmediately())
+)
+
+/**
+ * Same method as [RefreshOfflinePlaylistsFingerprint].
+ */
+internal object SyncOfflinePlaylistsFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "L",
+    parameters = listOf("L", "Ljava/util/List;", "Ljava/util/Map;", "Ljava/util/Map;", "Z", "Z"),
+    filters = syncOfflinePlaylistFilters
+)
+
+/**
+ * Matches the sync that the app runs without the actions of Downloads.
+ */
+internal object SyncOfflinePlaylistsRunnableFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    name = "run",
+    returnType = "V",
+    parameters = listOf(),
+    filters = syncOfflinePlaylistFilters
+)
+
+/**
+ * Asks the server now which saved playlists changed, and syncs the changed playlists.
+ * Matches both schedulers of the app, which a server flag picks from.
+ */
+internal object CheckOfflinePlaylistsNowFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf("Ljava/lang/String;"), // Identity of the account
+    filters = listOf(
+        string("forceSync"),
+        string("offline_pas", StringComparisonType.STARTS_WITH)
+    )
+)
+
+/**
+ * Checks the saved playlists, and syncs the playlists that changed for the server, or all playlists.
+ */
+internal object SyncOfflinePlaylistsCheckFingerprint : Fingerprint(
+    returnType = "I",
+    parameters = listOf(
+        "Ljava/lang/String;", // Identity of the account
+        "L",
+        "Z" // If all playlists are synced
+    ),
+    filters = listOf(
+        string("[Offline] PlaylistSyncCheckRequest failed")
+    )
+)
+
+/**
+ * Schedules the next check of the saved playlists with the interval of the server,
+ * when the saved videos of an account are loaded. Matches both schedulers of the app.
+ */
+internal object ScheduleOfflinePlaylistsCheckFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
+    returnType = "V",
+    parameters = listOf("Ljava/lang/String;"), // Identity of the account
+    filters = listOf(
+        string("offline_pas", StringComparisonType.STARTS_WITH),
+        methodCall(
+            parameters = listOf("Ljava/lang/String;"),
+            returnType = "J"
         )
     )
 )
@@ -327,6 +497,7 @@ internal object OfflineUpsellResponseFingerprint : Fingerprint(
  * 21.47+ can also share a fetch that is in progress, and then caches a compressed copy.
  */
 internal object OfflinePlayerResponseFingerprint : Fingerprint(
+    classFingerprint = FetchContentLengthFingerprint,
     accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
     returnType = "L",
     parameters = listOf("L"),
@@ -439,11 +610,12 @@ internal object DownloadQualityPickerCommandFingerprint : Fingerprint(
 )
 
 /**
- * Creates the offline setting category from the setting category of the server.
+ * Creates the offline setting category of [OfflineSettingCategoryToStringFingerprint]
+ * from the setting category of the server.
  */
-internal fun offlineSettingCategoryFromProtoFingerprint(offlineSettingCategoryType: String) = Fingerprint(
+internal object OfflineSettingCategoryFromProtoFingerprint : Fingerprint(
     accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.STATIC),
-    returnType = offlineSettingCategoryType,
+    returnType = { OfflineSettingCategoryToStringFingerprint.originalClassDef.type },
     parameters = listOf("L")
 )
 

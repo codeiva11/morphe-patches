@@ -11,15 +11,16 @@ import androidx.annotation.Nullable;
 
 import com.reddit.domain.model.Link;
 
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import app.morphe.extension.reddit.settings.Settings;
+import app.morphe.extension.reddit.utils.ListFilters;
+import app.morphe.extension.reddit.utils.PostIds;
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.Utils;
 
 /**
  * Hides interactive posts, such as games and polls made with the Reddit Developer Platform (Devvit).
@@ -53,8 +54,6 @@ public final class HideInteractivePostsPatch {
         boolean patch_isDevPlatformCustomPost();
     }
 
-    private static final String POST_ID_PREFIX = "t3_";
-
     /**
      * Names of the feed types that keep interactive posts.
      */
@@ -80,12 +79,7 @@ public final class HideInteractivePostsPatch {
      * Link ids of the most recently created interactive posts, and if a feed shows the post.
      */
     private static final Map<String, Boolean> CUSTOM_POSTS = Collections.synchronizedMap(
-            new LinkedHashMap<>(MAX_POSTS, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-                    return size() > MAX_POSTS;
-                }
-            });
+            Utils.createSizeRestrictedMap(MAX_POSTS, true));
 
     private HideInteractivePostsPatch() {
     }
@@ -98,10 +92,6 @@ public final class HideInteractivePostsPatch {
         return false;  // Modified during patching.
     }
 
-    private static String getFullId(String linkId) {
-        return linkId.startsWith(POST_ID_PREFIX) ? linkId : POST_ID_PREFIX + linkId;
-    }
-
     /**
      * Injection point. Called when Reddit creates the custom post element of a feed post.
      */
@@ -110,7 +100,7 @@ public final class HideInteractivePostsPatch {
             String linkId = element.getLinkId();
             if (linkId == null) return;
 
-            String fullId = getFullId(linkId);
+            String fullId = PostIds.withPrefix(linkId);
             CUSTOM_POSTS.putIfAbsent(fullId, Boolean.FALSE);
         } catch (Exception ex) {
             Logger.printException(() -> "setCustomPost failure", ex);
@@ -132,37 +122,22 @@ public final class HideInteractivePostsPatch {
             if (CUSTOM_POSTS.isEmpty()) return elements;
 
             final boolean hide = isHiddenIn(feedType);
-            List<Object> filtered = null;
-
-            for (int i = 0, size = elements.size(); i < size; i++) {
-                Object element = elements.get(i);
-                boolean remove = false;
-
+            return ListFilters.removeIf(elements, element -> {
                 if (element instanceof FeedElement feedElement) {
                     String linkId = feedElement.getLinkId();
                     if (linkId != null) {
-                        String fullId = getFullId(linkId);
+                        String fullId = PostIds.withPrefix(linkId);
                         if (CUSTOM_POSTS.containsKey(fullId)) {
                             if (hide) {
                                 Logger.printDebug(() -> "Hiding interactive post: " + fullId);
-                                remove = true;
-                            } else {
-                                CUSTOM_POSTS.put(fullId, Boolean.TRUE);
+                                return true;
                             }
+                            CUSTOM_POSTS.put(fullId, Boolean.TRUE);
                         }
                     }
                 }
-
-                if (remove) {
-                    if (filtered == null) {
-                        filtered = new ArrayList<>(elements.subList(0, i));
-                    }
-                } else if (filtered != null) {
-                    filtered.add(element);
-                }
-            }
-
-            return filtered == null ? elements : filtered;
+                return false;
+            });
         } catch (Exception ex) {
             Logger.printException(() -> "filterFeedElements failure", ex);
             return elements;
@@ -180,23 +155,15 @@ public final class HideInteractivePostsPatch {
             // A single post is the post that is opened, such as from a link or a notification.
             if (links.size() <= 1 || !Settings.HIDE_INTERACTIVE_POSTS.get()) return links;
 
-            List<Object> filtered = null;
-
-            for (int i = 0, size = links.size(); i < size; i++) {
-                Object item = links.get(i);
+            return ListFilters.removeIf(links, item -> {
                 if (item instanceof CustomPostLink link
                         && link.patch_isDevPlatformCustomPost()
                         && !isShown(link.getKindWithId())) {
                     Logger.printDebug(() -> "Hiding interactive post: " + link.getKindWithId());
-                    if (filtered == null) {
-                        filtered = new ArrayList<>(links.subList(0, i));
-                    }
-                } else if (filtered != null) {
-                    filtered.add(item);
+                    return true;
                 }
-            }
-
-            return filtered == null ? links : filtered;
+                return false;
+            });
         } catch (Exception ex) {
             Logger.printException(() -> "filterLinks failure", ex);
             return links;
@@ -206,6 +173,6 @@ public final class HideInteractivePostsPatch {
     private static boolean isShown(@Nullable String linkId) {
         if (linkId == null) return false;
 
-        return Boolean.TRUE.equals(CUSTOM_POSTS.get(getFullId(linkId)));
+        return Boolean.TRUE.equals(CUSTOM_POSTS.get(PostIds.withPrefix(linkId)));
     }
 }

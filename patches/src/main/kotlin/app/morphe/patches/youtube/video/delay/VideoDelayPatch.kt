@@ -11,8 +11,8 @@ import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.patch.patch
-import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreference
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
+import app.morphe.patches.shared.misc.settings.preference.seekBarPreference
 import app.morphe.patches.youtube.layout.buttons.overlay.addPlayerOverlayPreferences
 import app.morphe.patches.youtube.layout.buttons.overlay.playerOverlayButtonsSettingsPatch
 import app.morphe.patches.youtube.layout.flyout.flyoutPatch
@@ -21,9 +21,6 @@ import app.morphe.patches.youtube.layout.hide.player.flyoutmenu.playerFlyoutPref
 import app.morphe.patches.youtube.layout.player.buttons.addPlayerBottomButton
 import app.morphe.patches.youtube.layout.player.buttons.playerOverlayButtonsHookPatch
 import app.morphe.patches.youtube.misc.extension.sharedExtensionPatch
-import app.morphe.patches.youtube.misc.playercontrols.addLegacyBottomControl
-import app.morphe.patches.youtube.misc.playercontrols.initializeLegacyBottomControl
-import app.morphe.patches.youtube.misc.playercontrols.legacyPlayerControlsPatch
 import app.morphe.patches.youtube.misc.settings.PreferenceScreen
 import app.morphe.patches.youtube.misc.settings.settingsPatch
 import app.morphe.patches.youtube.shared.Constants.COMPATIBILITY_YOUTUBE
@@ -41,12 +38,22 @@ private const val RECEIVER_CLASS_NAME =
 private const val EXTENSION_BUTTON =
     "Lapp/morphe/extension/youtube/videoplayer/VideoDelayDialogButton;"
 
-private val videoDelayResourcePatch = patch {
-    dependsOn(legacyPlayerControlsPatch)
+val videoDelayPatch = patch(
+    name = "Video delay",
+    description = "Adds an option to delay the video, to keep it in sync with laggy Bluetooth audio."
+) {
+    dependsOn(
+        sharedExtensionPatch,
+        settingsPatch,
+        playerOverlayButtonsSettingsPatch,
+        playerOverlayButtonsHookPatch,
+        playerFlyoutPreferences,
+        flyoutPatch,
+    )
+
+    compatibleWith(COMPATIBILITY_YOUTUBE)
 
     execute {
-        addLegacyBottomControl("videodelaybutton")
-
         copyResources(
             "videodelaybutton",
             ResourceGroup("drawable", "morphe_ic_video_delay.xml")
@@ -63,32 +70,9 @@ private val videoDelayResourcePatch = patch {
                 }
             }
         }
-    }
-}
 
-val videoDelayPatch = patch(
-    name = "Video delay",
-    description = "Adds an option to delay the video, to keep it in sync with laggy Bluetooth audio."
-) {
-    dependsOn(
-        sharedExtensionPatch,
-        settingsPatch,
-        playerOverlayButtonsSettingsPatch,
-        playerOverlayButtonsHookPatch,
-        legacyPlayerControlsPatch,
-        playerFlyoutPreferences,
-        flyoutPatch,
-        videoDelayResourcePatch
-    )
-
-    compatibleWith(COMPATIBILITY_YOUTUBE)
-
-    execute {
-        PreferenceScreen.VIDEO.addPreferences(
-            NonInteractivePreference(
-                key = "morphe_video_delay",
-                tag = "app.morphe.extension.shared.settings.preference.SeekBarPreference"
-            ),
+        PreferenceScreen.VIDEO_AUDIO.addPreferences(
+            seekBarPreference("morphe_video_delay"),
             SwitchPreference("morphe_video_delay_bluetooth_only", summary = true)
         )
 
@@ -100,12 +84,11 @@ val videoDelayPatch = patch(
         )
 
         addPlayerBottomButton(EXTENSION_BUTTON)
-        initializeLegacyBottomControl(EXTENSION_BUTTON)
 
         setExtensionIsPatchIncluded(EXTENSION_CLASS_DESCRIPTOR)
 
-        // Video frames are released when the audio clock reaches their timestamp,
-        // so reporting an earlier audio position holds every frame back by the same amount.
+        // Video frames are released against the audio clock; an earlier reported position
+        // holds them back, while a later position advances video relative to audio.
         // Both audio renderers are hooked, as the player uses either depending on the audio codec.
         listOf(
             MediaCodecAudioRendererPositionFingerprint,

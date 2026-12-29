@@ -23,7 +23,6 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import com.google.protobuf.MessageLite;
@@ -35,11 +34,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
+import app.morphe.extension.music.patches.components.LayoutComponentsFilter;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.theme.ThemeUtils;
+import app.morphe.extension.shared.ui.AfterAttached;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
 
@@ -126,7 +127,7 @@ public final class PlaylistTagsPatch {
      *         items, or null if the item holds no proto, such as a header.
      */
     @Nullable
-    private static byte[] serialize(@Nullable Object item) {
+    static byte[] serialize(@Nullable Object item) {
         if (item instanceof MessageWrapper wrapper) {
             item = wrapper.patch_getMessage();
         }
@@ -194,25 +195,25 @@ public final class PlaylistTagsPatch {
      * Injection point.
      *
      * @param items Items a grid presenter built from a renderer.
-     * @return The items without the playlists hidden by the tag filter.
+     * @return The items filtered by {@link #filterLibraryItems(List)}.
      */
     public static List<Object> filterGridItems(List<Object> items) {
-        if (!isEnabled()) return items;
-
-        try {
-            Object presenter = buildingGridPresenter.get();
-            if (presenter != null) {
-                synchronized (gridItems) {
-                    GridItems kept = getGridItems(presenter);
-                    if (kept.resetPending) {
-                        kept.items.clear();
-                        kept.resetPending = false;
+        if (isEnabled()) {
+            try {
+                Object presenter = buildingGridPresenter.get();
+                if (presenter != null) {
+                    synchronized (gridItems) {
+                        GridItems kept = getGridItems(presenter);
+                        if (kept.resetPending) {
+                            kept.items.clear();
+                            kept.resetPending = false;
+                        }
+                        kept.items.addAll(items);
                     }
-                    kept.items.addAll(items);
                 }
+            } catch (Exception ex) {
+                Logger.printException(() -> "filterGridItems failure", ex);
             }
-        } catch (Exception ex) {
-            Logger.printException(() -> "filterGridItems failure", ex);
         }
         return filterLibraryItems(items);
     }
@@ -221,37 +222,55 @@ public final class PlaylistTagsPatch {
      * Injection point.
      *
      * @param items Library grid items, such as playlists, artists and podcasts.
-     * @return The items without the playlists hidden by the tag filter. While only one tag
-     *         is shown, items that are not playlists, such as mixes and artists, are removed too.
+     * @return The items without the playlists hidden by the tag filter, and without the items
+     *         hidden by the Library options of Hide layout components. While only one tag is shown,
+     *         items that are not playlists, such as mixes and artists, are removed too.
      */
     @Nullable
     public static List<Object> filterLibraryItems(@Nullable List<Object> items) {
         // The items restored from a saved state can be null.
-        if (!isEnabled() || items == null) return items;
+        if (items == null) return null;
+        final boolean filterTags = isEnabled();
+        final boolean hideItems = LayoutComponentsFilter.isHideLibraryItemsEnabled();
+        if (!filterTags && !hideItems) return items;
 
         try {
             List<Object> filtered = new ArrayList<>(items.size());
             Map<String, String> seenPlaylists = new LinkedHashMap<>();
-            boolean showOnlyTag = !PlaylistTagsStore.getOnlyTag().isEmpty();
+            boolean showOnlyTag = filterTags && !PlaylistTagsStore.getOnlyTag().isEmpty();
             for (Object item : items) {
                 byte[] bytes = serialize(item);
-                PlaylistTagsProto.GridItem playlist = bytes == null ? null : PlaylistTagsProto.readGridItem(bytes);
-
-                if (playlist != null) {
-                    seenPlaylists.put(playlist.playlistId(), playlist.title());
-                    if (PlaylistTagsStore.isPlaylistHidden(playlist.playlistId())) {
-                        Logger.printDebug(() -> "Hiding playlist: " + playlist.title()
-                                + " (" + playlist.playlistId() + ")");
-                        continue;
-                    }
-                } else if (showOnlyTag && bytes != null) {
-                    // Mixes, albums, artists and profiles can't be tagged. Items that are not
-                    // a proto, such as headers, are kept.
+                if (bytes == null) {
+                    // Items that are not a proto, such as headers.
+                    filtered.add(item);
                     continue;
                 }
+
+                if (hideItems && LayoutComponentsFilter.hideLibraryItem(
+                        PlaylistTagsProto.readGridItemBrowseId(bytes))) {
+                    continue;
+                }
+
+                if (filterTags) {
+                    PlaylistTagsProto.GridItem playlist = PlaylistTagsProto.readGridItem(bytes);
+                    if (playlist != null) {
+                        seenPlaylists.put(playlist.playlistId(), playlist.title());
+                        if (PlaylistTagsStore.isPlaylistHidden(playlist.playlistId())) {
+                            Logger.printDebug(() -> "Hiding playlist: " + playlist.title()
+                                    + " (" + playlist.playlistId() + ")");
+                            continue;
+                        }
+                    } else if (showOnlyTag) {
+                        // Mixes, albums, artists and profiles can't be tagged.
+                        continue;
+                    }
+                }
+
                 filtered.add(item);
             }
-            PlaylistTagsStore.rememberPlaylists(seenPlaylists);
+            if (filterTags) {
+                PlaylistTagsStore.rememberPlaylists(seenPlaylists);
+            }
             return filtered;
         } catch (Exception ex) {
             Logger.printException(() -> "filterLibraryItems failure", ex);
@@ -364,10 +383,10 @@ public final class PlaylistTagsPatch {
             row.setForeground(context.getDrawable(
                     ThemeUtils.getThemeResourceId(context, android.R.attr.selectableItemBackground)));
 
-            row.addView(PlaylistTagsDialogs.createLineText(context,
-                    str("morphe_music_playlist_tags_menu_item"), 16));
-            row.addView(PlaylistTagsDialogs.createSummaryText(context,
-                    PlaylistTagsDialogs.describeTags(PlaylistTagsStore.getPlaylistTags(playlistId)), 13));
+            row.addView(CustomDialog.toSingleLine(CustomDialog.createText(context,
+                    str("morphe_music_tags"), 16)));
+            row.addView(CustomDialog.toSingleLine(CustomDialog.createSecondaryText(context,
+                    PlaylistTagsDialogs.describeTags(PlaylistTagsStore.getPlaylistTags(playlistId)), 13)));
 
             row.setOnClickListener(v -> {
                 Context dialogContext = getDialogContext(context);
@@ -412,17 +431,10 @@ public final class PlaylistTagsPatch {
             button.setOnClickListener(v -> PlaylistTagsDialogs.showFilterDialog(
                     getDialogContext(context), PlaylistTagsPatch::reloadLibrary));
             // The button may be reused after the filter changed on another screen.
-            button.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override
-                public void onViewAttachedToWindow(@NonNull View view) {
-                    // The same sort button class is used for the dropdown title of the toolbar.
-                    view.setVisibility(isInsideList(view) ? View.VISIBLE : View.GONE);
-                    updateFilterButtonText((TextView) view);
-                }
-
-                @Override
-                public void onViewDetachedFromWindow(@NonNull View view) {
-                }
+            button.addOnAttachStateChangeListener((AfterAttached) view -> {
+                // The same sort button class is used for the dropdown title of the toolbar.
+                view.setVisibility(isInsideList(view) ? View.VISIBLE : View.GONE);
+                updateFilterButtonText((TextView) view);
             });
             updateFilterButtonText(button);
 
@@ -475,7 +487,7 @@ public final class PlaylistTagsPatch {
         } else if (hiddenCount > 0) {
             button.setText(str("morphe_music_playlist_tags_filter_button_hidden", hiddenCount));
         } else {
-            button.setText(str("morphe_music_playlist_tags_filter_button"));
+            button.setText(str("morphe_music_tags"));
         }
     }
 

@@ -14,10 +14,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -27,6 +24,7 @@ import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.LithoRelayoutPatch;
 import app.morphe.extension.shared.requests.NetworkReconnect;
 import app.morphe.extension.shared.requests.Requester;
+import app.morphe.extension.shared.requests.UrlEncoding;
 import app.morphe.extension.youtube.patches.dearrow.DeArrowBrandingRequest;
 import app.morphe.extension.youtube.patches.dearrow.DeArrowBrandingRequest.DeArrowTitle;
 import app.morphe.extension.youtube.patches.dearrow.DeArrowPatch;
@@ -59,16 +57,29 @@ final class OriginalTitleRequest {
     private static final int CONNECTION_TIMEOUT_MILLISECONDS = 5000;
 
     /**
-     * Time before a title that failed to fetch because of network errors is fetched again.
+     * Time before an original title that failed to fetch because of network errors is fetched again.
+     * The title is shown as loading meanwhile, so the time is short.
      */
-    private static final long FAILED_FETCH_RETRY_MILLISECONDS = 30_000;
+    private static final long FAILED_FETCH_RETRY_MILLISECONDS = 5000;
+
+    /**
+     * Time before a DeArrow title that failed to fetch is fetched again. The title fetched before
+     * or the original title is shown meanwhile, so the DeArrow server is not requested again at once.
+     */
+    private static final long DEARROW_FAILED_FETCH_RETRY_MILLISECONDS = 10_000;
 
     /**
      * Maximum number of times an original title that failed to fetch because of network errors or temporary
      * errors of the server is fetched again while the title is shown as loading. After that, the translated
-     * title is shown, so a failing network does not keep loading, and the title is fetched again when loaded again.
+     * title is shown, so a failing network does not keep loading, and the title is fetched again less often.
      */
-    private static final int MAX_FAILED_FETCH_RETRIES = 3;
+    private static final int MAX_FAILED_FETCH_RETRIES = 5;
+
+    /**
+     * Time before an original title is fetched again after the maximum number of retries.
+     * The translated title is shown meanwhile.
+     */
+    private static final long FAILED_TITLE_RETRY_MILLISECONDS = 30_000;
 
     /**
      * Titles that can replace the title of a video.
@@ -187,7 +198,7 @@ final class OriginalTitleRequest {
                         } catch (DeArrowBrandingRequest.DeArrowException ex) {
                             // The DeArrow title is fetched again later,
                             // and the titles fetched before are used meanwhile.
-                            retryTimes.put(videoId, System.currentTimeMillis() + FAILED_FETCH_RETRY_MILLISECONDS);
+                            retryTimes.put(videoId, System.currentTimeMillis() + DEARROW_FAILED_FETCH_RETRY_MILLISECONDS);
                             NetworkReconnect.runWhenOnline(RestoreOriginalTitlesPatch.RETRY_FAILED_TITLES);
                         }
                     });
@@ -207,7 +218,7 @@ final class OriginalTitleRequest {
                             deArrowTitle = deArrow.titleFor(videoId, originalTitle);
                         } catch (DeArrowBrandingRequest.DeArrowException ex) {
                             // The DeArrow title is fetched again later, and the original title is used meanwhile.
-                            retryTimes.put(videoId, System.currentTimeMillis() + FAILED_FETCH_RETRY_MILLISECONDS);
+                            retryTimes.put(videoId, System.currentTimeMillis() + DEARROW_FAILED_FETCH_RETRY_MILLISECONDS);
                             NetworkReconnect.runWhenOnline(RestoreOriginalTitlesPatch.RETRY_FAILED_TITLES);
                         }
                     }
@@ -332,6 +343,13 @@ final class OriginalTitleRequest {
     }
 
     /**
+     * @return If the last request of the original title failed, so it can be fetched again later.
+     */
+    static boolean isFailed(String videoId) {
+        return failedFetchCounts.containsKey(videoId);
+    }
+
+    /**
      * Makes the titles that failed to fetch fetchable again now, such as when the device is online again.
      */
     static void retryFailedTitlesNow() {
@@ -349,24 +367,31 @@ final class OriginalTitleRequest {
 
     /**
      * The original title is fetched again after the requests to the server are no longer paused.
-     * The loading texts are laid out again then, which fetches the title again only for the texts
+     * The texts are laid out again then, which fetches the title again only for the texts
      * that are still loaded, such as the elements that are not scrolled away.
+     * While the requests are paused for longer than a retry, such as after too many requests,
+     * or after the maximum number of retries, the title is not shown as loading for the whole time:
+     * the translated title is shown, until the title is fetched again.
      */
     private static void originalTitleFailed(String videoId) {
-        final long delay = Math.max(FAILED_FETCH_RETRY_MILLISECONDS, RequestBackoff.pauseRemainingMilliseconds());
+        final long pause = RequestBackoff.pauseRemainingMilliseconds();
+        final int failures = pause > FAILED_FETCH_RETRY_MILLISECONDS
+                ? MAX_FAILED_FETCH_RETRIES + 1
+                : failedFetchCounts.getOrDefault(videoId, 0) + 1;
+        final long delay = Math.max(pause, failures > MAX_FAILED_FETCH_RETRIES
+                ? FAILED_TITLE_RETRY_MILLISECONDS
+                : FAILED_FETCH_RETRY_MILLISECONDS);
+        failedFetchCounts.put(videoId, failures);
         retryTimes.put(videoId, System.currentTimeMillis() + delay);
         NetworkReconnect.runWhenOnline(RestoreOriginalTitlesPatch.RETRY_FAILED_TITLES);
-        if (failedFetchCounts.merge(videoId, 1, Integer::sum) <= MAX_FAILED_FETCH_RETRIES) {
-            Utils.runOnMainThreadDelayed(LithoRelayoutPatch::relayoutOutdatedTexts, delay);
-        }
+        Utils.runOnMainThreadDelayed(LithoRelayoutPatch::relayoutOutdatedTexts, delay);
     }
 
     @Nullable
     private static String fetchOriginalTitle(String videoId) {
         try {
-            //noinspection CharsetObjectCanBeUsed
             String url = "https://www.youtube.com/oembed?format=json&url="
-                    + URLEncoder.encode("https://www.youtube.com/watch?v=" + videoId, StandardCharsets.UTF_8.name());
+                    + UrlEncoding.encode("https://www.youtube.com/watch?v=" + videoId);
 
             HttpURLConnection connection = Requester.openConnection(url);
             connection.setConnectTimeout(CONNECTION_TIMEOUT_MILLISECONDS);
@@ -385,8 +410,20 @@ final class OriginalTitleRequest {
 
             // oEmbed does not return the title of some videos,
             // such as the videos whose embedding is disabled by the uploader (code 401).
-            return fetchPlayerTitle(videoId);
-        } catch (IOException ex) {
+            String title = fetchPlayerTitle(videoId);
+            if (title == null && retryRemainingMilliseconds(videoId) == 0) {
+                if (RequestBackoff.isTemporaryError(responseCode)) {
+                    // The player endpoint can return no title while the server limits the requests.
+                    RequestBackoff.onTemporaryError(connection, responseCode);
+                    originalTitleFailed(videoId);
+                } else {
+                    // The video has no available title, so it's not fetched again.
+                    failedFetchCounts.remove(videoId);
+                }
+            }
+            return title;
+        } catch (IOException | JSONException ex) {
+            // The response is not JSON if it's of another server, such as the login page of a public network.
             Logger.printInfo(() -> "Could not fetch original title of: " + videoId, ex);
             originalTitleFailed(videoId);
         } catch (Exception ex) {
@@ -407,10 +444,7 @@ final class OriginalTitleRequest {
         }
         byte[] requestBody = ChannelIdRoutes.createBody(videoId);
         HttpURLConnection connection = ChannelIdRoutes.getConnection(ChannelIdRoutes.GET_TITLE);
-        connection.setFixedLengthStreamingMode(requestBody.length);
-        try (OutputStream output = connection.getOutputStream()) {
-            output.write(requestBody);
-        }
+        Requester.writeBody(connection, requestBody);
 
         final int responseCode = connection.getResponseCode();
         if (responseCode != Requester.HTTP_STATUS_CODE_SUCCESS) {

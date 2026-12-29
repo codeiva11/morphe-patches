@@ -64,15 +64,33 @@ public final class RememberPlaybackSpeedPatch {
      */
     private static volatile float shortsSelectedPlaybackSpeed = -2.0f;
 
+    /**
+     * The regular video that was loaded when the Shorts player opened, or an empty string if none,
+     * and the speed it played at.
+     */
+    private static String videoIdBeforeShorts = "";
+    private static float playbackSpeedBeforeShorts;
+
     static {
         // The Shorts player does not set a playback speed when a Short starts,
         // so the Shorts speed is set once when the Shorts player opens.
         ShortsPlayerState.getOnChange().addObserver((Boolean isOpen) -> {
             speedmasterActive = false;
             if (isOpen) {
+                // Before the Shorts speed replaces it.
+                videoIdBeforeShorts = VideoInformation.getRegularPlayerVideoId();
+                playbackSpeedBeforeShorts = VideoInformation.getPlaybackSpeed();
                 applyShortsPlaybackSpeed(true);
             } else {
                 shortsSelectedPlaybackSpeed = -2.0f;
+                // A regular video that is resumed is not a new video, and would keep the speed of the last Short.
+                // A video opened from a Short has its own speed.
+                final float speed = playbackSpeedBeforeShorts;
+                if (!videoIdBeforeShorts.isEmpty() && speed != VideoInformation.getPlaybackSpeed()
+                        && videoIdBeforeShorts.equals(VideoInformation.getRegularPlayerVideoId())) {
+                    Logger.printDebug(() -> "Shorts closed, restoring video speed " + speed);
+                    VideoInformation.changePlaybackSpeed(speed);
+                }
             }
         });
 
@@ -187,6 +205,51 @@ public final class RememberPlaybackSpeedPatch {
     }
 
     /**
+     * Called when the channel of the playing video is added to or removed from the playback
+     * speed whitelist, so the video plays at the speed the whitelist gives right away
+     * instead of from the next video.
+     */
+    public static void onCurrentChannelWhitelistChanged(boolean isWhitelisted) {
+        Utils.runOnMainThreadNowOrLater(() -> {
+            try {
+                if (ShortsPlayerState.isOpen()) {
+                    applyShortsPlaybackSpeed(false);
+                    return;
+                }
+
+                if (isWhitelisted) {
+                    Logger.printDebug(() -> "Channel whitelisted, changing video speed to 1.0x");
+                    VideoInformation.changePlaybackSpeed(1.0f);
+                    return;
+                }
+
+                // Restore the default speed, unless the user changed the speed
+                // after the channel was added.
+                final float defaultSpeed = Settings.PLAYBACK_SPEED_DEFAULT.get();
+                if (defaultSpeed > 0 && VideoInformation.getPlaybackSpeed() == 1.0f
+                        && !isMusicVideo(VideoInformation.getVideoId())) {
+                    Logger.printDebug(() -> "Channel removed from whitelist, restoring video speed " + defaultSpeed);
+                    VideoInformation.changePlaybackSpeed(defaultSpeed);
+                }
+            } catch (Exception ex) {
+                Logger.printException(() -> "onCurrentChannelWhitelistChanged failure", ex);
+            }
+        });
+    }
+
+    /**
+     * @return If music videos play at 1.0x and the video is known to be music.
+     *         Does not wait for a fetch that is not done.
+     */
+    private static boolean isMusicVideo(String videoId) {
+        if (!DISABLE_PLAYBACK_SPEED_MUSIC) {
+            return false;
+        }
+        GetMixPlaylistRequest request = GetMixPlaylistRequest.getRequestForVideoId(videoId);
+        return request != null && Boolean.TRUE.equals(request.getResult());
+    }
+
+    /**
      * Injection point.
      */
     public static void newVideoStarted(VideoInformation.PlaybackController ignoredPlayerController) {
@@ -210,7 +273,7 @@ public final class RememberPlaybackSpeedPatch {
         try {
             // Speed changes in the Shorts player are remembered separately.
             final boolean isShorts = ShortsPlayerState.isOpen();
-            final BooleanSetting rememberSetting = isShorts
+            BooleanSetting rememberSetting = isShorts
                     ? Settings.SHORTS_REMEMBER_PLAYBACK_SPEED
                     : Settings.REMEMBER_PLAYBACK_SPEED_LAST_SELECTED;
             if (!rememberSetting.get()) {
@@ -221,7 +284,7 @@ public final class RememberPlaybackSpeedPatch {
             // still capped to 8.0x.
             playbackSpeed = Math.min(playbackSpeed, VideoInformation.PLAYBACK_SPEED_MAXIMUM);
 
-            final FloatSetting defaultSpeedSetting = isShorts
+            FloatSetting defaultSpeedSetting = isShorts
                     ? Settings.SHORTS_PLAYBACK_SPEED_DEFAULT
                     : Settings.PLAYBACK_SPEED_DEFAULT;
 
@@ -372,12 +435,14 @@ public final class RememberPlaybackSpeedPatch {
                 } else if (DISABLE_PLAYBACK_SPEED_MUSIC) {
                     String videoId = VideoInformation.getVideoId();
                     GetMixPlaylistRequest request = GetMixPlaylistRequest.getRequestForVideoId(videoId);
-                    if (request == null && !VideoInformation.lastPlayerResponseIsShort()) {
-                        // A downloaded video plays without a player request, so it was not prefetched.
-                        setMusicVideoSpeedOnceFetched(videoId, defaultSpeed);
-                    } else if (request != null && Boolean.TRUE.equals(request.getResult())) {
+                    // Null if the prefetch is not done, because the main thread does not wait for it.
+                    Boolean isMusic = request != null ? request.getResult() : null;
+                    if (Boolean.TRUE.equals(isMusic)) {
                         Logger.printDebug(() -> "Overriding music video speed to 1.0x: " + videoId);
                         defaultSpeed = 1.0f;
+                    } else if (isMusic == null && (request != null || !VideoInformation.lastPlayerResponseIsShort())) {
+                        // A downloaded video plays without a player request, so it was not prefetched.
+                        setMusicVideoSpeedOnceFetched(videoId, defaultSpeed);
                     }
                 }
             }
@@ -393,7 +458,7 @@ public final class RememberPlaybackSpeedPatch {
      * if the video still plays at the default speed.
      */
     private static void setMusicVideoSpeedOnceFetched(String videoId, float defaultSpeed) {
-        Logger.printDebug(() -> "Fetching music video status of a video without a prefetch: " + videoId);
+        Logger.printDebug(() -> "Setting the music video speed once its status is fetched: " + videoId);
         GetMixPlaylistRequest request = GetMixPlaylistRequest.fetchRequestIfNeeded(
                 videoId, Collections.emptyMap());
         Utils.runOnBackgroundThread(() -> {
@@ -427,16 +492,10 @@ public final class RememberPlaybackSpeedPatch {
                     Logger.printDebug(() -> "Overriding whitelisted channel audio pitch to 1.0x");
                     return 1.0f;
                 }
-                if (DISABLE_PLAYBACK_SPEED_MUSIC) {
-                    String videoId = VideoInformation.getVideoId();
-
-                    // duplicate request, needs refactor along with getPlaybackSpeedOverride
-                    GetMixPlaylistRequest request = GetMixPlaylistRequest.getRequestForVideoId(videoId);
-                    final boolean isMusic = request != null && Boolean.TRUE.equals(request.getResult());
-                    if (isMusic) {
-                        Logger.printDebug(() -> "Overriding music audio pitch to 1.0x: " + videoId);
-                        return 1.0f;
-                    }
+                String videoId = VideoInformation.getVideoId();
+                if (isMusicVideo(videoId)) {
+                    Logger.printDebug(() -> "Overriding music audio pitch to 1.0x: " + videoId);
+                    return 1.0f;
                 }
             }
 

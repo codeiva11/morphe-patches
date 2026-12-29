@@ -9,11 +9,14 @@ package app.morphe.patches.reddit.layout.flair
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
+import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.instanceOf
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.newInstance
 import app.morphe.patcher.opcode
+import app.morphe.patcher.string
+import app.morphe.patches.reddit.shared.feedElementFieldFilters
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 
@@ -61,6 +64,17 @@ internal object PostFlairsElementToStringFingerprint : Fingerprint(
         "PostFlairsElement(linkId=",
         ", uniqueId="
     )
+)
+
+/**
+ * The public link id method of the base class of all feed elements,
+ * which is the superclass of [PostFlairsElementToStringFingerprint].
+ */
+internal object FeedElementGetLinkIdFingerprint : Fingerprint(
+    definingClass = { PostFlairsElementToStringFingerprint.originalClassDef.superclass!! },
+    name = "getLinkId",
+    returnType = { "Ljava/lang/String;" },
+    parameters = { emptyList() }
 )
 
 internal object PostFlairsSectionToStringFingerprint : Fingerprint(
@@ -122,32 +136,7 @@ internal object PostPreviewFeedElementToStringFingerprint : Fingerprint(
 internal object PostPreviewFeedElementConstructorFingerprint : Fingerprint(
     classFingerprint = PostPreviewFeedElementToStringFingerprint,
     name = "<init>",
-    filters = listOf(
-        // Link id.
-        fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            definingClass = "this",
-            type = "Ljava/lang/String;"
-        ),
-        // Unique id.
-        fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            definingClass = "this",
-            type = "Ljava/lang/String;",
-            location = MatchAfterImmediately()
-        ),
-        // Promoted.
-        fieldAccess(
-            opcode = Opcode.IPUT_BOOLEAN,
-            definingClass = "this",
-            location = MatchAfterImmediately()
-        ),
-        // Identifier.
-        fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            definingClass = "this",
-            location = MatchAfterImmediately()
-        ),
+    filters = feedElementFieldFilters() + listOf(
         // Child elements, converted to an immutable list.
         methodCall(
             opcode = Opcode.INVOKE_STATIC,
@@ -158,6 +147,19 @@ internal object PostPreviewFeedElementConstructorFingerprint : Fingerprint(
             opcode = Opcode.IPUT_OBJECT,
             definingClass = "this",
             location = MatchAfterImmediately()
+        )
+    )
+)
+
+internal object PostPreviewFeedElementClassicPostFingerprint : Fingerprint(
+    classFingerprint = PostPreviewFeedElementToStringFingerprint,
+    name = "<init>",
+    filters = listOf(
+        // Classic post element.
+        fieldAccess(
+            opcode = Opcode.IPUT_OBJECT,
+            definingClass = "this",
+            type = { ClassicPostElementToStringFingerprint.originalClassDef.type }
         )
     )
 )
@@ -177,6 +179,73 @@ internal object PostPreviewFeedElementCopyFingerprint : Fingerprint(
             opcode = Opcode.IGET_OBJECT,
             definingClass = { PostPreviewFeedElementToStringFingerprint.originalClassDef.type },
             type = { PostFlairsElementToStringFingerprint.originalClassDef.type },
+            location = MatchAfterImmediately()
+        )
+    )
+)
+
+/**
+ * Card layout implementation holding header, optional flairs, and body elements (2026.51.0+).
+ */
+internal object PostPreviewCardLayoutToStringFingerprint : Fingerprint(
+    name = "toString",
+    parameters = listOf(),
+    returnType = "Ljava/lang/String;",
+    filters = listOf(
+        string("Card(metadataHeaderElement="),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = "this",
+            location = MatchAfterWithin(5)
+        ),
+        string(", postFlairsElement="),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = "this",
+            location = MatchAfterWithin(5)
+        ),
+        string(", body="),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = "this",
+            location = MatchAfterWithin(5)
+        )
+    )
+)
+
+/**
+ * Classic layout implementation wrapping the classic post element (2026.51.0+).
+ */
+internal object PostPreviewClassicLayoutToStringFingerprint : Fingerprint(
+    name = "toString",
+    parameters = listOf(),
+    returnType = "Ljava/lang/String;",
+    filters = listOf(
+        string("Classic(classicPostElement="),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = "this",
+            location = MatchAfterWithin(5)
+        )
+    )
+)
+
+/**
+ * Kotlin data class copy method with a default value bit mask (2026.51.0+),
+ * matching the layout field read guarded by its default value bit.
+ */
+internal object PostPreviewFeedElementCopyLayoutFingerprint : Fingerprint(
+    definingClass = { PostPreviewFeedElementToStringFingerprint.originalClassDef.type },
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.STATIC),
+    returnType = { PostPreviewFeedElementToStringFingerprint.originalClassDef.type },
+    filters = listOf(
+        // Layout default value bit.
+        opcode(Opcode.AND_INT_LIT16),
+        opcode(Opcode.IF_EQZ, MatchAfterImmediately()),
+        fieldAccess(
+            opcode = Opcode.IGET_OBJECT,
+            definingClass = { PostPreviewFeedElementToStringFingerprint.originalClassDef.type },
+            type = { PostPreviewCardLayoutToStringFingerprint.originalClassDef.interfaces.first() },
             location = MatchAfterImmediately()
         )
     )
@@ -362,32 +431,7 @@ internal object PostFlairFeedPresentationModelConstructorFingerprint : Fingerpri
 internal object PostFlairsElementConstructorFingerprint : Fingerprint(
     classFingerprint = PostFlairsElementToStringFingerprint,
     name = "<init>",
-    filters = listOf(
-        // Link id.
-        fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            definingClass = "this",
-            type = "Ljava/lang/String;"
-        ),
-        // Unique id.
-        fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            definingClass = "this",
-            type = "Ljava/lang/String;",
-            location = MatchAfterImmediately()
-        ),
-        // Promoted.
-        fieldAccess(
-            opcode = Opcode.IPUT_BOOLEAN,
-            definingClass = "this",
-            location = MatchAfterImmediately()
-        ),
-        // Identifier.
-        fieldAccess(
-            opcode = Opcode.IPUT_OBJECT,
-            definingClass = "this",
-            location = MatchAfterImmediately()
-        ),
+    filters = feedElementFieldFilters() + listOf(
         // Flairs.
         fieldAccess(
             opcode = Opcode.IPUT_OBJECT,

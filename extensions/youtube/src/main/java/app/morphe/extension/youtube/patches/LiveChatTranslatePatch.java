@@ -1,6 +1,7 @@
 /*
  * Copyright 2026 Morphe.
  * https://github.com/MorpheApp/morphe-patches/pull/4222
+ * https://github.com/MorpheApp/morphe-patches/pull/6375
  *
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
  */
@@ -32,16 +33,19 @@ import androidx.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import app.morphe.extension.shared.Logger;
@@ -49,11 +53,11 @@ import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.LithoRelayoutPatch;
 import app.morphe.extension.shared.patches.components.ContextInterface;
-import app.morphe.extension.shared.requests.Requester;
-import app.morphe.extension.shared.settings.Setting;
-import app.morphe.extension.shared.translation.DeepLClient;
+import app.morphe.extension.shared.settings.StringSetting;
+import app.morphe.extension.shared.settings.preference.ColorListPreference;
 import app.morphe.extension.shared.translation.TextTranslator;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.ViewParents;
 import app.morphe.extension.youtube.settings.Settings;
 
 /**
@@ -69,25 +73,6 @@ import app.morphe.extension.youtube.settings.Settings;
 @SuppressWarnings("unused")
 public final class LiveChatTranslatePatch {
 
-    public enum TranslationProvider {
-        GOOGLE,
-        /** Needs an API key of the user. Google is used if it fails. */
-        DEEPL,
-    }
-
-    public static final class DeepLAvailability implements Setting.Availability {
-        @Override
-        public boolean isAvailable() {
-            return Settings.LIVE_CHAT_TRANSLATE.get()
-                    && Settings.LIVE_CHAT_TRANSLATE_PROVIDER.get() == TranslationProvider.DEEPL;
-        }
-
-        @Override
-        public List<Setting<?>> getParentSettings() {
-            return List.of(Settings.LIVE_CHAT_TRANSLATE, Settings.LIVE_CHAT_TRANSLATE_PROVIDER);
-        }
-    }
-
     public enum TranslationStyle {
         /** Only the translation is shown. */
         TRANSLATED_ONLY,
@@ -96,6 +81,11 @@ public final class LiveChatTranslatePatch {
         /** The translation in parentheses, then the original: {@code (translated) original}. */
         TRANSLATED_AND_ORIGINAL,
     }
+
+    /** The translated text keeps the color of the message. */
+    public static final String TEXT_COLOR_MESSAGE = "none";
+    /** The translated text has the custom color of the settings. */
+    public static final String TEXT_COLOR_CUSTOM = ColorListPreference.CUSTOM_COLOR;
 
     /** Included in the start of the component path of every chat row. */
     private static final String LIVE_CHAT = "live_chat";
@@ -118,7 +108,7 @@ public final class LiveChatTranslatePatch {
             "dialog",
             "overlay",
             "button_inner",
-            "avatar.eml",
+            "avatar.e",
             "emoji_picker",
             "super_chat_item_header_subtext",
     };
@@ -127,7 +117,7 @@ public final class LiveChatTranslatePatch {
      * Inside a Super Chat card {@link #ATTRIBUTED_TEXT} holds the author name, and the message is
      * the text of the card itself.
      */
-    private static final String SUPER_CHAT_ITEM = "super_chat_item.eml";
+    private static final String SUPER_CHAT_ITEM = "super_chat_item.e";
     private static final String ATTRIBUTED_TEXT = "live_chat_attributed_text";
 
     private static final int MIN_TEXT_LENGTH = 2;
@@ -149,19 +139,18 @@ public final class LiveChatTranslatePatch {
     private static final int MAX_BATCH_MESSAGES = 50;
     private static final long WORKER_KEEP_ALIVE_SECONDS = 30;
     /**
-     * Minimum time between the requests to DeepL and to the gtx endpoint the shared translator
-     * falls back to, which answers 429 above about one request per second. The endpoint of the
-     * website translator answers bursts of requests, so its requests are not paced.
+     * A request usually takes less than a second. A request that takes longer than this, such as on a slow
+     * connection that waits for the timeout, does not keep the rows that arrive meanwhile from being translated,
+     * so another request is made for them.
      */
-    private static final long MIN_REQUEST_INTERVAL_MILLISECONDS = 700;
+    private static final long SLOW_REQUEST_MILLISECONDS = 2_000;
+    /** Requests made at the same time, the slow requests and the request made after them. */
+    private static final int MAX_REQUESTS_IN_FLIGHT = 2;
     /**
      * A row is shown about a second after its text is loaded. A row loaded longer ago than this that is
      * still not translated is only translated while it's on screen.
      */
     private static final long LOADED_ROW_MAX_AGE_MILLISECONDS = 3_000;
-    /** Doubles per failure, and resets after a success. */
-    private static final long MIN_BACKOFF_MILLISECONDS = 5_000;
-    private static final long MAX_BACKOFF_MILLISECONDS = 120_000;
     /**
      * The rows loaded or mounted at about the same time, such as in one frame, are scanned together.
      */
@@ -192,18 +181,17 @@ public final class LiveChatTranslatePatch {
     private static final ThreadPoolExecutor executor = createExecutor();
 
     /**
-     * If a request is queued or being fetched. Only one request is made at a time,
-     * and the rows that arrive meanwhile are translated by the next one.
+     * Requests queued or being fetched. One request is made at a time, and the rows that arrive meanwhile
+     * are translated by the next one, unless the request is slow (see {@link #SLOW_REQUEST_MILLISECONDS}).
      */
-    private static final AtomicBoolean requestInFlight = new AtomicBoolean();
+    private static final AtomicInteger requestsInFlight = new AtomicInteger();
+    /** Start time of the last request. */
+    private static volatile long lastRequestStartTime;
+    /** Message keys of the requests in flight, which are not requested again meanwhile. */
+    private static final Set<String> requestedKeys = Collections.synchronizedSet(new HashSet<>());
 
     private static final AtomicBoolean visibleScanScheduled = new AtomicBoolean();
 
-    private static final Object requestLock = new Object();
-    /** Guarded by {@link #requestLock}. */
-    private static long nextRequestTime;
-    private static volatile long retryAfterFailureTime;
-    private static volatile long backoffMilliseconds = MIN_BACKOFF_MILLISECONDS;
 
     /** Resource id -> if its name is a live chat view. Used only on the main thread. */
     private static final Map<Integer, Boolean> liveChatIds = new HashMap<>();
@@ -219,8 +207,8 @@ public final class LiveChatTranslatePatch {
 
     private static ThreadPoolExecutor createExecutor() {
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
-                1,
-                1,
+                MAX_REQUESTS_IN_FLIGHT,
+                MAX_REQUESTS_IN_FLIGHT,
                 WORKER_KEEP_ALIVE_SECONDS,
                 TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>());
@@ -249,6 +237,20 @@ public final class LiveChatTranslatePatch {
         @Override
         public boolean canRelayoutHost(View host) {
             return host.isShown() && isInLiveChat(host);
+        }
+
+        /**
+         * RenderNext does not load the text of a row again, so the row is built here.
+         */
+        @Nullable
+        @Override
+        public CharSequence getUpdatedText(Spanned text) {
+            try {
+                return loadRow(text, configHash());
+            } catch (Exception ex) {
+                Logger.printException(() -> "getUpdatedText failure", ex);
+                return null;
+            }
         }
     }
 
@@ -330,12 +332,12 @@ public final class LiveChatTranslatePatch {
 
     private static int configHash() {
         return Objects.hash(
-                Settings.LIVE_CHAT_TRANSLATE_LANGUAGE.get(),
-                Settings.LIVE_CHAT_TRANSLATE_EXCLUDE.get(),
+                Settings.TRANSLATE_LANGUAGE.get(),
+                Settings.TRANSLATE_EXCLUDE.get(),
                 Settings.LIVE_CHAT_TRANSLATE_COPY_BUTTON.get(),
                 Settings.LIVE_CHAT_TRANSLATE_STYLE.get(),
                 Settings.LIVE_CHAT_TRANSLATE_BOLD.get(),
-                Settings.LIVE_CHAT_TRANSLATE_USE_COLOR.get(),
+                Settings.LIVE_CHAT_TRANSLATE_TEXT_COLOR.get(),
                 Settings.LIVE_CHAT_TRANSLATE_COLOR.get(),
                 Settings.LIVE_CHAT_TRANSLATE_MAX_LENGTH.get()
         );
@@ -346,9 +348,9 @@ public final class LiveChatTranslatePatch {
     /**
      * Injection point.
      * <p>
-     * Called for every Litho text when it is created and when it is reused.
+     * Called for every Litho and RenderNext text when it is created and when it is reused.
+     * The path of a RenderNext text is the identifier of its element, such as 'live_chat_text_message.eml-fe|'.
      */
-    @SuppressWarnings("ConstantValue")
     public static CharSequence onLithoTextLoaded(@Nullable ContextInterface contextInterface,
                                                  @Nullable CharSequence text) {
         if (!Settings.LIVE_CHAT_TRANSLATE.get() || contextInterface == null
@@ -416,9 +418,9 @@ public final class LiveChatTranslatePatch {
             }
         }
 
-        final CharSequence originalText;
+        CharSequence originalText;
         final int messageStart;
-        final String message;
+        String message;
         if (rowSpan == null) {
             originalText = text;
             messageStart = text instanceof Spanned spanned ? findMessageStart(spanned) : 0;
@@ -438,9 +440,9 @@ public final class LiveChatTranslatePatch {
             message = rowSpan.message;
         }
 
-        final String language = TextTranslator.resolveLanguage(Settings.LIVE_CHAT_TRANSLATE_LANGUAGE.get());
-        final String key = language + ':' + message;
-        final String translation = translations.get(key);
+        String language = TextTranslator.resolveLanguage(Settings.TRANSLATE_LANGUAGE.get());
+        String key = language + ':' + message;
+        String translation = translations.get(key);
         if (translation == null) {
             if (rowSpan instanceof PendingChatSpan pendingSpan && pendingSpan.key.equals(key)) {
                 return text;
@@ -502,7 +504,7 @@ public final class LiveChatTranslatePatch {
         for (TypefaceSpan typeface : row.getSpans(0, length, TypefaceSpan.class)) {
             final int start = row.getSpanStart(typeface);
             final int end = row.getSpanEnd(typeface);
-            final String family = typeface.getFamily();
+            String family = typeface.getFamily();
             final boolean isRegular = family != null && family.contains("regular");
             // Rows with custom emojis use the plain font family instead of the regular one.
             final boolean isPlain = "sans-serif".equals(family);
@@ -558,7 +560,7 @@ public final class LiveChatTranslatePatch {
 
     private static int skipLeadingDecorations(Spanned row, int start) {
         final int length = row.length();
-        final ReplacementSpan[] decorations = row.getSpans(0, length, ReplacementSpan.class);
+        ReplacementSpan[] decorations = row.getSpans(0, length, ReplacementSpan.class);
         int position = start;
         while (position < length) {
             final int decorationEnd = findReplacementEnd(row, decorations, position);
@@ -591,13 +593,13 @@ public final class LiveChatTranslatePatch {
      *         {@link ReplacementSpan}s, emote shortcodes and Unicode emojis.
      */
     private static String extractMessage(CharSequence row, int messageStart) {
-        final String message = row.subSequence(messageStart, row.length()).toString();
+        String message = row.subSequence(messageStart, row.length()).toString();
         if (!(row instanceof Spanned spanned)) {
             return stripEmojis(message);
         }
 
         final int length = row.length();
-        final ReplacementSpan[] emojis = spanned.getSpans(messageStart, length, ReplacementSpan.class);
+        ReplacementSpan[] emojis = spanned.getSpans(messageStart, length, ReplacementSpan.class);
         if (emojis.length == 0) {
             return stripEmojis(message);
         }
@@ -614,7 +616,7 @@ public final class LiveChatTranslatePatch {
                 words.append(row.charAt(i++));
             }
         }
-        final String stripped = stripEmojis(words.toString());
+        String stripped = stripEmojis(words.toString());
         // Emoji spans can cover more than the emoji. If they cover everything, the words are in the text.
         return hasLetter(stripped) ? stripped : stripEmojis(message);
     }
@@ -656,9 +658,9 @@ public final class LiveChatTranslatePatch {
      */
     private static CharSequence buildTranslatedRow(CharSequence originalText, int messageStart, String message,
                                                    String translation, int configHash) {
-        final String original = originalText.toString();
+        String original = originalText.toString();
         final int length = original.length();
-        final TranslationStyle style = Settings.LIVE_CHAT_TRANSLATE_STYLE.get();
+        TranslationStyle style = Settings.LIVE_CHAT_TRANSLATE_STYLE.get();
 
         SpannableStringBuilder row = new SpannableStringBuilder();
         final int translationStart;
@@ -716,8 +718,9 @@ public final class LiveChatTranslatePatch {
     }
 
     private static void applyTranslationStyle(SpannableStringBuilder row, int start, int end) {
-        if (Settings.LIVE_CHAT_TRANSLATE_USE_COLOR.get()) {
-            row.setSpan(new ForegroundColorSpan(getTranslationColor()), start, end,
+        String textColor = Settings.LIVE_CHAT_TRANSLATE_TEXT_COLOR.get();
+        if (!TEXT_COLOR_MESSAGE.equals(textColor)) {
+            row.setSpan(new ForegroundColorSpan(getTranslationColor(textColor)), start, end,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         if (Settings.LIVE_CHAT_TRANSLATE_BOLD.get()) {
@@ -726,12 +729,18 @@ public final class LiveChatTranslatePatch {
         }
     }
 
-    private static int getTranslationColor() {
+    /**
+     * @param textColor A preset hex color, or {@link #TEXT_COLOR_CUSTOM}.
+     */
+    private static int getTranslationColor(String textColor) {
+        StringSetting setting = TEXT_COLOR_CUSTOM.equals(textColor)
+                ? Settings.LIVE_CHAT_TRANSLATE_COLOR
+                : Settings.LIVE_CHAT_TRANSLATE_TEXT_COLOR;
         try {
-            return Color.parseColor(Settings.LIVE_CHAT_TRANSLATE_COLOR.get());
+            return Color.parseColor(setting.get());
         } catch (IllegalArgumentException ex) {
             Logger.printException(() -> "Invalid translation color", ex);
-            Settings.LIVE_CHAT_TRANSLATE_COLOR.resetToDefault();
+            setting.resetToDefault();
             return Color.parseColor(Settings.LIVE_CHAT_TRANSLATE_COLOR.defaultValue);
         }
     }
@@ -780,7 +789,7 @@ public final class LiveChatTranslatePatch {
             if (isLiveChatId(current)) {
                 return true;
             }
-            current = current.getParent() instanceof View parent ? parent : null;
+            current = ViewParents.parentOf(current);
         }
         return false;
     }
@@ -824,13 +833,15 @@ public final class LiveChatTranslatePatch {
     /**
      * Translates the rows waiting with one request: the rows on screen first, and then the rows loaded
      * a moment ago, which are about to be shown. Rows that arrive while a request is made are translated
-     * by the next request, which starts when this one is done.
+     * by the next request, which starts when this one is done, or now if this one is slow.
      */
     private static void runVisibleScan() {
         visibleScanScheduled.set(false);
         try {
-            if (requestInFlight.get()) {
-                // Scanned again when the request is done.
+            final int inFlight = requestsInFlight.get();
+            if (inFlight >= MAX_REQUESTS_IN_FLIGHT || (inFlight > 0
+                    && System.currentTimeMillis() - lastRequestStartTime < SLOW_REQUEST_MILLISECONDS)) {
+                // Scanned again when a request is done, or when a row arrives after the request is slow.
                 return;
             }
 
@@ -861,20 +872,23 @@ public final class LiveChatTranslatePatch {
                     addToRequest(messages, language, characters, entry.getKey(), row.message(), row.language());
                 }
             }
-            if (!rowsWaiting) {
+            if (!rowsWaiting || messages.isEmpty()) {
+                // The rows waiting are all in the requests in flight.
                 return;
             }
 
             // A request that failed is retried by a later scan, so the rows recover on their own
             // after the backoff instead of staying untranslated for the rest of the session.
-            final long backoffRemaining = retryAfterFailureTime - now;
+            final long backoffRemaining = ChatTranslator.getBackoffRemaining(now);
             if (backoffRemaining > 0) {
                 scheduleVisibleScan(backoffRemaining);
                 return;
             }
 
-            requestInFlight.set(true);
-            final String requestLanguage = language[0];
+            requestedKeys.addAll(messages.keySet());
+            requestsInFlight.incrementAndGet();
+            lastRequestStartTime = now;
+            String requestLanguage = language[0];
             executor.execute(() -> fetchTranslations(requestLanguage, messages));
         } catch (Exception ex) {
             Logger.printException(() -> "runVisibleScan failure", ex);
@@ -892,7 +906,7 @@ public final class LiveChatTranslatePatch {
         if (language[0] == null) {
             language[0] = messageLanguage;
         }
-        if (!messageLanguage.equals(language[0]) || messages.containsKey(key)
+        if (!messageLanguage.equals(language[0]) || messages.containsKey(key) || requestedKeys.contains(key)
                 || messages.size() >= MAX_BATCH_MESSAGES
                 || (!messages.isEmpty() && characters[0] + message.length() > TextTranslator.MAXIMUM_BATCH_CHARACTERS)) {
             return;
@@ -910,95 +924,28 @@ public final class LiveChatTranslatePatch {
         try {
             List<String> keys = new ArrayList<>(messages.keySet());
             List<String> texts = new ArrayList<>(messages.values());
-            final List<TextTranslator.Translation> results = translate(texts, language);
+            List<TextTranslator.Translation> results = ChatTranslator.translate(texts, language);
+            String excludedLanguages = Settings.TRANSLATE_EXCLUDE.get();
             for (int i = 0, size = keys.size(); i < size; i++) {
-                final String message = texts.get(i);
-                final TextTranslator.Translation result = results.get(i);
-                final String translation = result.text().trim();
-                final String detected = result.detectedLanguage();
-                final boolean isTranslated = !translation.isEmpty() && !translation.equalsIgnoreCase(message)
-                        && (detected == null || !(detected.equalsIgnoreCase(language) || isExcludedLanguage(detected)));
-                translations.put(keys.get(i), isTranslated ? translation : NOT_TRANSLATED);
+                String message = texts.get(i);
+                TextTranslator.Translation result = results.get(i);
+                translations.put(keys.get(i),
+                        ChatTranslator.isTranslated(message, result, language, excludedLanguages)
+                                ? result.text().trim()
+                                : NOT_TRANSLATED);
             }
-            backoffMilliseconds = MIN_BACKOFF_MILLISECONDS;
             LithoRelayoutPatch.relayoutOutdatedTexts();
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             Logger.printInfo(() -> "Translation was interrupted", ex);
         } catch (Exception ex) {
-            // The shared translator retries on its own, which suits a patch that asks once.
-            // This one keeps asking, so a rate limit backs off for longer.
-            final boolean rateLimited = isRateLimited(ex);
-            final long now = System.currentTimeMillis();
-            synchronized (requestLock) {
-                if (now >= retryAfterFailureTime) {
-                    backoffMilliseconds = Math.min(
-                            rateLimited ? backoffMilliseconds * 2 : backoffMilliseconds,
-                            MAX_BACKOFF_MILLISECONDS);
-                    retryAfterFailureTime = now + backoffMilliseconds;
-                }
-            }
-
             Logger.printInfo(() -> "Could not translate the chat messages to: " + language, ex);
         } finally {
-            requestInFlight.set(false);
+            requestedKeys.removeAll(messages.keySet());
+            requestsInFlight.decrementAndGet();
             // The rows that arrived meanwhile.
             scheduleVisibleScan();
         }
-    }
-
-    /** @return If the failure was a rate limit. */
-    private static boolean isRateLimited(@Nullable Throwable throwable) {
-        for (Throwable t = throwable; t != null; t = t.getCause()) {
-            if (t instanceof TextTranslator.TranslationHttpException httpException
-                    && httpException.statusCode == Requester.HTTP_STATUS_CODE_TOO_MANY_REQUESTS) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static List<TextTranslator.Translation> translate(List<String> messages, String language) throws Exception {
-        if (Settings.LIVE_CHAT_TRANSLATE_PROVIDER.get() == TranslationProvider.DEEPL) {
-            final String apiKey = Settings.LIVE_CHAT_TRANSLATE_DEEPL_API_KEY.get().trim();
-            if (!apiKey.isEmpty()) {
-                waitForRequestSlot();
-                try {
-                    return DeepLClient.translateTexts(messages, language, apiKey);
-                } catch (Exception ex) {
-                    // Such as the monthly character limit of the key being used up.
-                    Logger.printInfo(() -> "DeepL failed, using Google", ex);
-                }
-            }
-        }
-        try {
-            return TextTranslator.translateTexts(messages, language);
-        } catch (Exception ex) {
-            Logger.printDebug(() -> "Website translator endpoint failed, using gtx", ex);
-        }
-        waitForRequestSlot();
-        return TextTranslator.translateTextsWithGtx(messages, language);
-    }
-
-    private static void waitForRequestSlot() throws InterruptedException {
-        final long now = System.currentTimeMillis();
-        final long requestTime;
-        synchronized (requestLock) {
-            requestTime = Math.max(now, nextRequestTime);
-            nextRequestTime = requestTime + MIN_REQUEST_INTERVAL_MILLISECONDS;
-        }
-        if (requestTime > now) {
-            Thread.sleep(requestTime - now);
-        }
-    }
-
-    private static boolean isExcludedLanguage(String language) {
-        for (String excluded : Settings.LIVE_CHAT_TRANSLATE_EXCLUDE.get().split(",")) {
-            if (excluded.trim().equalsIgnoreCase(language)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     // endregion

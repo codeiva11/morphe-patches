@@ -24,7 +24,7 @@ public class PinyinRomanizerTest {
         LyricsTestEnv.bootstrap();
     }
 
-    // ── known WORDS fallback entries ──
+    // -- known WORDS fallback entries --
 
     @Test
     public void romanizeKnownWordYiGeRen() {
@@ -36,7 +36,7 @@ public class PinyinRomanizerTest {
         assertEquals("chóng xīn kāi shǐ", PinyinRomanizer.romanize("重新开始"));
     }
 
-    // ── other Han passes through ──
+    // -- other Han passes through --
 
     @Test
     public void romanizeOtherHanPassesThrough() {
@@ -50,7 +50,7 @@ public class PinyinRomanizerTest {
         assertEquals("人", PinyinRomanizer.romanize("人"));
     }
 
-    // ── empty and Latin ──
+    // -- empty and Latin --
 
     @Test
     public void romanizeEmpty() {
@@ -67,7 +67,7 @@ public class PinyinRomanizerTest {
         assertEquals("!!!", PinyinRomanizer.romanize("!!!"));
     }
 
-    // ── mixed scripts ──
+    // -- mixed scripts --
 
     @Test
     public void romanizeMixedWordAndLatin() {
@@ -113,7 +113,7 @@ public class PinyinRomanizerTest {
 
     @Test
     public void wordGroupsAlsoWorkWithRime() {
-        final String before = Settings.LYRICS_ROMANIZE_LANGUAGE.get();
+        String before = Settings.LYRICS_ROMANIZE_LANGUAGE.get();
         try {
             Settings.LYRICS_ROMANIZE_LANGUAGE.save("yue");
             assertArrayEquals(new int[]{0, 0, 0}, PinyinRomanizer.wordGroups("一个人"));

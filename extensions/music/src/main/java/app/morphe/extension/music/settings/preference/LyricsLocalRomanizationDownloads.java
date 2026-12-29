@@ -9,17 +9,14 @@ package app.morphe.extension.music.settings.preference;
 
 import static app.morphe.extension.shared.StringRef.str;
 
-import java.util.Locale;
+import java.util.EnumMap;
+import java.util.Map;
+import java.util.Set;
 
 import androidx.annotation.Nullable;
 
-import app.morphe.extension.music.patches.lyrics.romanizers.CldrTransformsStore;
-import app.morphe.extension.music.patches.lyrics.romanizers.JapaneseDictionaryStore;
-import app.morphe.extension.music.patches.lyrics.romanizers.JiebaSegmentStore;
-import app.morphe.extension.music.patches.lyrics.romanizers.KuromojiDictStore;
-import app.morphe.extension.music.patches.lyrics.romanizers.PinyinDictionaryStore;
+import app.morphe.extension.music.patches.lyrics.romanizers.LocalDictionary;
 import app.morphe.extension.music.patches.lyrics.romanizers.RomanizationDictionary;
-import app.morphe.extension.music.patches.lyrics.romanizers.UniDictionaryStore;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Utils;
 
@@ -29,23 +26,16 @@ import app.morphe.extension.shared.Utils;
 @SuppressWarnings("unused")
 public final class LyricsLocalRomanizationDownloads {
 
-    /** The providers, in the order the settings store them. Each is one download and one
-     * deletion unit; only {@link #UNIDICT} writes two files, the character tables the Mandarin
-     * and the Cantonese word tables both build on, and {@link #CLDR} writes the transliteration
-     * rules every script read by rule draws on. */
-    public static final int SUDACHI = 0;
-    public static final int UNIDICT = 1;
-    public static final int PINYIN = 2;
-    public static final int CLDR = 3;
-    public static final int KUROMOJI = 4;
-    public static final int JIEBA = 5;
     /** Receives progress text while a dialog is open; a closed dialog sees no further updates. */
     public interface ProgressSink {
         void onHint(CharSequence hint);
     }
 
-    private static final Progress[] progress = {new Progress(), new Progress(), new Progress(),
-            new Progress(), new Progress(), new Progress()};
+    private static final Map<LocalDictionary, Progress> progress = new EnumMap<>(LocalDictionary.class);
+
+    static {
+        resetProgress();
+    }
 
     private static boolean started;
     private static boolean failed;
@@ -66,154 +56,77 @@ public final class LyricsLocalRomanizationDownloads {
     private LyricsLocalRomanizationDownloads() {
     }
 
-    /** A saved choice of none, told apart from never having chosen. */
-    private static final String NONE = "none";
+    private static void resetProgress() {
+        for (LocalDictionary dictionary : LocalDictionary.values()) {
+            progress.put(dictionary, new Progress());
+        }
+    }
 
     /**
      * The dialog is the only place a dictionary is chosen, so nothing is inferred from the
      * romanization language.
      */
-    public static boolean[] chosen() {
-        final String stored = Settings.LYRICS_LOCAL_DICTIONARIES.get();
-        if (!stored.isBlank()) {
-            final boolean[] picked = new boolean[6];
-            for (String token : stored.split(",")) {
-                switch (token.trim().toLowerCase(Locale.ROOT)) {
-                    case "kuromoji" -> picked[KUROMOJI] = true;
-                    case "sudachi" -> picked[SUDACHI] = true;
-                    case "unidict" -> picked[UNIDICT] = true;
-                    case "pinyin" -> picked[PINYIN] = true;
-                    case "cldr" -> picked[CLDR] = true;
-                    case "jieba" -> picked[JIEBA] = true;
-                    // A dev build stored the languages this provider split covers. The Cantonese
-                    // word table became the Rime Wordlist provider, which fetches the character
-                    // tables it needs itself, so "yue" is no longer a choice here either.
-                    case "ja" -> picked[SUDACHI] = true;
-                    case "zh" -> {
-                        picked[UNIDICT] = true;
-                        picked[PINYIN] = true;
-                    }
-                    default -> {
-                    }
-                }
-            }
-            return picked;
-        }
-        return new boolean[6];
+    public static Set<LocalDictionary> chosen() {
+        return LocalDictionary.parse(Settings.LYRICS_LOCAL_DICTIONARIES.get());
     }
 
     /** A copy that never chose gets an empty checklist rather than one inferred for it. */
     public static boolean hasChoice() {
-        final String stored = Settings.LYRICS_LOCAL_DICTIONARIES.get();
-        return !stored.isBlank();
+        return !Settings.LYRICS_LOCAL_DICTIONARIES.get().isBlank();
     }
 
     /** Stores the choice, deletes what was turned off, and keeps word tables with their readers. */
-    static void saveChoice(boolean kuromoji, boolean sudachi, boolean unidict,
-                           boolean pinyin, boolean cldr, boolean jieba) {
-        if (jieba) {
-            pinyin = true;
+    static void saveChoice(Set<LocalDictionary> choice) {
+        Set<LocalDictionary> dictionaries = LocalDictionary.withRequired(choice);
+        for (LocalDictionary dictionary : chosen()) {
+            if (!dictionaries.contains(dictionary)) {
+                dictionary.delete();
+            }
         }
-        if (pinyin) {
-            unidict = true;
-        }
-        final boolean[] before = chosen();
-        if (!kuromoji && before[KUROMOJI]) {
-            KuromojiDictStore.delete();
-        }
-        if (!sudachi && before[SUDACHI]) {
-            JapaneseDictionaryStore.delete();
-        }
-        if (!unidict && before[UNIDICT]) {
-            UniDictionaryStore.delete();
-        }
-        if (!pinyin && before[PINYIN]) {
-            PinyinDictionaryStore.delete();
-        }
-        if (!cldr && before[CLDR]) {
-            CldrTransformsStore.delete();
-        }
-        if (!jieba && before[JIEBA]) {
-            JiebaSegmentStore.delete();
-        }
+
+        final boolean kuromoji = dictionaries.contains(LocalDictionary.KUROMOJI);
+        final boolean sudachi = dictionaries.contains(LocalDictionary.SUDACHI);
         if (kuromoji && !sudachi) {
             Settings.LYRICS_JAPANESE_DICT_ENGINE.save("kuromoji");
         } else if (sudachi && !kuromoji) {
             Settings.LYRICS_JAPANESE_DICT_ENGINE.save("sudachi");
         }
-        final StringBuilder value = new StringBuilder();
-        if (kuromoji) {
-            value.append("kuromoji");
-        }
-        if (sudachi) {
-            if (Utils.isNotEmpty(value)) value.append(',');
-            value.append("sudachi");
-        }
-        if (unidict) {
-            if (Utils.isNotEmpty(value)) value.append(',');
-            value.append("unidict");
-        }
-        if (pinyin) {
-            if (Utils.isNotEmpty(value)) value.append(',');
-            value.append("pinyin");
-        }
-        if (cldr) {
-            if (Utils.isNotEmpty(value)) value.append(',');
-            value.append("cldr");
-        }
-        if (jieba) {
-            if (Utils.isNotEmpty(value)) value.append(',');
-            value.append("jieba");
-        }
-        // Kept distinct from blank, which is a copy that never chose.
-        Settings.LYRICS_LOCAL_DICTIONARIES.save(Utils.isEmpty(value) ? NONE : value.toString());
+        Settings.LYRICS_LOCAL_DICTIONARIES.save(LocalDictionary.serialize(dictionaries));
     }
 
     /** Starts only the providers the choice needs. */
     public static synchronized void ensure() {
-        final boolean[] picked = chosen();
-        final boolean needsKuromoji = picked[KUROMOJI];
-        final boolean needsSudachi = picked[SUDACHI];
-        final boolean needsUniDict = picked[UNIDICT];
-        final boolean needsPinyin = picked[PINYIN];
-        final boolean needsCldr = picked[CLDR];
-        final boolean needsJieba = picked[JIEBA];
-
-        if (!needsKuromoji && !needsSudachi && !needsUniDict && !needsPinyin && !needsCldr
-                && !needsJieba) {
+        Set<LocalDictionary> picked = chosen();
+        if (picked.isEmpty()) {
             return;
         }
         if (!started) {
-            if ((!needsKuromoji || KuromojiDictStore.isReady())
-                    && (!needsSudachi || JapaneseDictionaryStore.isReady())
-                    && (!needsUniDict || UniDictionaryStore.isReady())
-                    && (!needsPinyin || PinyinDictionaryStore.isComplete())
-                    && (!needsCldr || CldrTransformsStore.isReady())
-                    && (!needsJieba || JiebaSegmentStore.isReady())) {
+            if (allReady(picked)) {
                 return;
             }
-            start(needsKuromoji, needsSudachi, needsUniDict, needsPinyin, needsCldr, needsJieba);
-            return;
+            started = true;
+            if (!startAnnounced) {
+                startAnnounced = true;
+                Utils.runOnMainThread(() -> Utils.showToastShort(
+                        str("morphe_music_lyrics_local_romanization_download_started")));
+            }
+            progress.forEach((dictionary, slot) -> {
+                if (!picked.contains(dictionary)) slot.done = true;
+            });
         }
-        // Reattach in case runtime setup replaced the settings listeners.
-        if (needsKuromoji) {
-            KuromojiDictStore.ensure(listener(KUROMOJI));
+        // If already started, this attaches again in case runtime setup replaced the settings listeners.
+        for (LocalDictionary dictionary : picked) {
+            dictionary.ensure(listener(dictionary));
         }
-        if (needsUniDict) {
-            UniDictionaryStore.ensure(listener(UNIDICT));
+    }
+
+    private static boolean allReady(Set<LocalDictionary> dictionaries) {
+        for (LocalDictionary dictionary : dictionaries) {
+            if (!dictionary.isReady()) {
+                return false;
+            }
         }
-        if (needsPinyin) {
-            PinyinDictionaryStore.ensure(listener(PINYIN));
-        }
-        if (needsSudachi) {
-            JapaneseDictionaryStore.ensure(listener(SUDACHI));
-        }
-        if (needsJieba) {
-            JiebaSegmentStore.ensure(listener(JIEBA));
-        }
-        if (needsCldr) {
-            CldrTransformsStore.ensure(listener(CLDR));
-        }
+        return true;
     }
 
     /**
@@ -225,33 +138,12 @@ public final class LyricsLocalRomanizationDownloads {
         announced = false;
         started = false;
         startAnnounced = false;
-        progress[SUDACHI] = new Progress();
-        progress[UNIDICT] = new Progress();
-        progress[PINYIN] = new Progress();
-        progress[CLDR] = new Progress();
-        progress[KUROMOJI] = new Progress();
-        progress[JIEBA] = new Progress();
+        resetProgress();
     }
 
     /** Whether every provider the choice needs is ready. */
     public static boolean isReady() {
-        final boolean[] picked = chosen();
-        if (picked[KUROMOJI] && !KuromojiDictStore.isReady()) {
-            return false;
-        }
-        if (picked[SUDACHI] && !JapaneseDictionaryStore.isReady()) {
-            return false;
-        }
-        if (picked[UNIDICT] && !UniDictionaryStore.isReady()) {
-            return false;
-        }
-        if (picked[PINYIN] && !PinyinDictionaryStore.isComplete()) {
-            return false;
-        }
-        if (picked[JIEBA] && !JiebaSegmentStore.isReady()) {
-            return false;
-        }
-        return !picked[CLDR] || CldrTransformsStore.isReady();
+        return allReady(chosen());
     }
 
     /** Whether a fetch the user asked for is running and not finished yet. */
@@ -262,7 +154,7 @@ public final class LyricsLocalRomanizationDownloads {
     /** Text a dialog shows while a download runs; null once everything is ready. */
     @Nullable
     public static CharSequence progressHint() {
-        final Progress slot = busy();
+        Progress slot = busy();
         if (slot == null || slot.label == null) {
             return null;
         }
@@ -274,7 +166,7 @@ public final class LyricsLocalRomanizationDownloads {
 
     @Nullable
     private static Progress busy() {
-        for (Progress p : progress) {
+        for (Progress p : progress.values()) {
             if (!p.done && p.label != null) {
                 return p;
             }
@@ -292,48 +184,8 @@ public final class LyricsLocalRomanizationDownloads {
         }
     }
 
-    private static void start(boolean kuromoji, boolean sudachi, boolean unidict,
-                              boolean pinyin, boolean cldr, boolean jieba) {
-        started = true;
-        if (!startAnnounced) {
-            startAnnounced = true;
-            Utils.runOnMainThread(() -> Utils.showToastShort(
-                    str("morphe_music_lyrics_local_romanization_download_started")));
-        }
-        if (kuromoji) {
-            KuromojiDictStore.ensure(listener(KUROMOJI));
-        } else {
-            progress[KUROMOJI].done = true;
-        }
-        if (unidict) {
-            UniDictionaryStore.ensure(listener(UNIDICT));
-        } else {
-            progress[UNIDICT].done = true;
-        }
-        if (pinyin) {
-            PinyinDictionaryStore.ensure(listener(PINYIN));
-        } else {
-            progress[PINYIN].done = true;
-        }
-        if (sudachi) {
-            JapaneseDictionaryStore.ensure(listener(SUDACHI));
-        } else {
-            progress[SUDACHI].done = true;
-        }
-        if (cldr) {
-            CldrTransformsStore.ensure(listener(CLDR));
-        } else {
-            progress[CLDR].done = true;
-        }
-        if (jieba) {
-            JiebaSegmentStore.ensure(listener(JIEBA));
-        } else {
-            progress[JIEBA].done = true;
-        }
-    }
-
-    private static RomanizationDictionary.Listener listener(int which) {
-        final Progress slot = progress[which];
+    private static RomanizationDictionary.Listener listener(LocalDictionary dictionary) {
+        Progress slot = progress.get(dictionary);
         return new RomanizationDictionary.Listener() {
             @Override
             public void onDownload(String fileName, int percent) {
@@ -368,11 +220,11 @@ public final class LyricsLocalRomanizationDownloads {
 
     /** Only a dialog that is still open is told about progress; a closed one gets the toast. */
     private static void hint() {
-        final ProgressSink target = sink;
+        ProgressSink target = sink;
         if (target == null) {
             return;
         }
-        final CharSequence text = progressHint();
+        CharSequence text = progressHint();
         if (text != null) {
             Utils.runOnMainThread(() -> target.onHint(text));
         }
@@ -388,13 +240,13 @@ public final class LyricsLocalRomanizationDownloads {
                     str("morphe_music_lyrics_local_romanization_dict_failed")));
             return;
         }
-        if (!progress[KUROMOJI].done || !progress[SUDACHI].done || !progress[UNIDICT].done
-                || !progress[PINYIN].done || !progress[CLDR].done) {
-            return;
+        for (Progress slot : progress.values()) {
+            if (!slot.done) return;
         }
         announced = true;
-        final int total = progress[KUROMOJI].entries + progress[SUDACHI].entries
-                + progress[UNIDICT].entries + progress[PINYIN].entries + progress[CLDR].entries;
+        int count = 0;
+        for (Progress slot : progress.values()) count += slot.entries;
+        final int total = count;
         Utils.runOnMainThread(() -> Utils.showToastShort(
                 str("morphe_music_lyrics_local_romanization_dict_ready", total)));
     }

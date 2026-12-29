@@ -15,14 +15,12 @@ import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.requests.FutureUtils;
 import app.morphe.extension.youtube.patches.utils.requests.ChannelSearchRoutes;
 
 /**
@@ -90,21 +88,17 @@ public final class LiveStatusRequest {
 
     @Nullable
     private Boolean getResult(long timeoutMilliseconds) {
-        try {
-            return future.get(timeoutMilliseconds, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException ex) {
-            Logger.printInfo(() -> "Live status request timed out", ex);
-        } catch (InterruptedException ex) {
-            Logger.printException(() -> "Live status request interrupted", ex);
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException ex) {
-            Logger.printException(() -> "Live status request failure", ex);
-        }
-        return null;
+        return FutureUtils.getOrNull(future, timeoutMilliseconds, "Live status request");
     }
 
+    /**
+     * Fetches the live status without using the cache, such as for a video that was live earlier.
+     * Must be called off the main thread.
+     *
+     * @return If the video is live, or null if the status could not be fetched.
+     */
     @Nullable
-    private static Boolean fetch(String videoId) {
+    public static Boolean fetch(String videoId) {
         final long startTime = System.currentTimeMillis();
         JSONObject response = ChannelSearchRoutes.fetch(ChannelSearchRoutes.GET_LIVE_STATUS,
                 ChannelSearchRoutes.createWebVideoBody(videoId, Locale.getDefault()));

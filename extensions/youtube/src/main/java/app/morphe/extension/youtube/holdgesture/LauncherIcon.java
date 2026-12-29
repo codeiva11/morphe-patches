@@ -7,6 +7,8 @@
 
 package app.morphe.extension.youtube.holdgesture;
 
+import static app.morphe.extension.shared.ui.ColorAlpha.scaleAlpha;
+
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
 import android.graphics.Paint;
@@ -43,10 +45,10 @@ final class LauncherIcon extends Drawable {
 
     @Override
     public void draw(@NonNull Canvas canvas) {
-        final Rect bounds = getBounds();
+        Rect bounds = getBounds();
         if (bounds.isEmpty() || alpha == 0) return;
 
-        final int inked = Blend.withAlpha(color, alpha / 255f);
+        final int inked = scaleAlpha(color, alpha / 255f);
         stroke.setColor(inked);
         stroke.setStrokeWidth(LINE);
         fill.setColor(inked);
@@ -116,6 +118,19 @@ final class LauncherIcon extends Drawable {
                 path.lineTo(14, 16);
                 path.moveTo(8.5f, 12);
                 path.lineTo(15.5f, 12);
+                canvas.drawPath(path, stroke);
+            }
+            case TRANSCRIPT_SEARCH -> {
+                // A magnifying glass beside transcript lines.
+                canvas.drawCircle(10.2f, 10.2f, 5.4f, stroke);
+                path.moveTo(14.1f, 14.1f);
+                path.lineTo(19.5f, 19.5f);
+                path.moveTo(3.5f, 18.2f);
+                path.lineTo(10.5f, 18.2f);
+                path.moveTo(17.2f, 6.8f);
+                path.lineTo(20.5f, 6.8f);
+                path.moveTo(17.8f, 10.5f);
+                path.lineTo(20.5f, 10.5f);
                 canvas.drawPath(path, stroke);
             }
         }

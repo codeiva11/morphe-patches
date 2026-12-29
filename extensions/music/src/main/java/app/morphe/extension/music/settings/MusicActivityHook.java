@@ -10,7 +10,6 @@
 
 package app.morphe.extension.music.settings;
 
-import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -20,18 +19,20 @@ import android.graphics.PorterDuff;
 import android.graphics.drawable.Drawable;
 import android.net.Uri;
 import android.os.Build;
-import android.preference.PreferenceFragment;
 import android.view.View;
-import android.widget.Toolbar;
 
+import androidx.annotation.Nullable;
+
+import app.morphe.extension.music.settings.assistant.MusicSettingsAssistantHost;
 import app.morphe.extension.music.settings.preference.MusicPreferenceFragment;
-import app.morphe.extension.music.settings.search.MusicSearchViewController;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceType;
 import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.BaseActivityHook;
 import app.morphe.extension.shared.settings.preference.AbstractPreferenceFragment;
+import app.morphe.extension.shared.settings.preference.ToolbarPreferenceFragment;
+import app.morphe.extension.shared.settings.search.BaseSearchViewController;
 import app.morphe.extension.shared.spoof.SpoofAppVersionPatch;
 import app.morphe.extension.shared.theme.ThemeUtils;
 
@@ -50,9 +51,6 @@ public class MusicActivityHook extends BaseActivityHook {
             "com.google.android.apps.youtube.music.settings.fragment.SettingsHeadersFragment";
     private static final String EXTRA_SHOW_FRAGMENT = ":android:show_fragment";
     private static final String EXTRA_NO_HEADERS = ":android:no_headers";
-
-    @SuppressLint("StaticFieldLeak")
-    public static MusicSearchViewController searchViewController;
 
     private static final boolean USE_BOLD_ICONS = Settings.SETTINGS_INITIALIZED.get()
             && !SpoofAppVersionPatch.isSpoofingToLessThan("8.40.00");
@@ -98,10 +96,17 @@ public class MusicActivityHook extends BaseActivityHook {
      * Opens the Morphe settings.
      */
     public static void openSettings(Context context) {
+        openSettings(context, null);
+    }
+
+    public static void openSettings(Context context, @Nullable String preferenceKey) {
         try {
             Intent intent = new Intent(Intent.ACTION_MAIN);
             intent.setData(Uri.parse(MORPHE_SETTINGS_INTENT));
             intent.setClassName(context, GOOGLE_API_ACTIVITY_CLASS);
+            if (preferenceKey != null) {
+                MusicPreferenceFragment.requestPreferenceNavigation(preferenceKey);
+            }
             context.startActivity(intent);
         } catch (Exception ex) {
             Logger.printException(() -> "Failed to open Morphe settings", ex);
@@ -172,26 +177,16 @@ public class MusicActivityHook extends BaseActivityHook {
         };
     }
 
-    /**
-     * Adds search view components to the toolbar for {@link MusicPreferenceFragment}.
-     *
-     * @param activity The activity hosting the toolbar.
-     * @param toolbar  The configured toolbar.
-     * @param fragment The PreferenceFragment associated with the activity.
-     */
     @Override
-    protected void onPostToolbarSetup(Activity activity, Toolbar toolbar, PreferenceFragment fragment) {
-        if (fragment instanceof MusicPreferenceFragment) {
-            searchViewController = MusicSearchViewController.addSearchViewComponents(
-                    activity, toolbar, (MusicPreferenceFragment) fragment);
-        }
+    protected void attachSettingsAssistant(Activity activity, BaseSearchViewController controller) {
+        MusicSettingsAssistantHost.attach(activity, controller);
     }
 
     /**
      * Creates a new {@link MusicPreferenceFragment} for the activity.
      */
     @Override
-    protected PreferenceFragment createPreferenceFragment() {
+    protected ToolbarPreferenceFragment createPreferenceFragment() {
         return new MusicPreferenceFragment();
     }
 
@@ -204,8 +199,11 @@ public class MusicActivityHook extends BaseActivityHook {
      */
     @SuppressWarnings("unused")
     public static boolean handleFinish(Activity activity) {
-        return MusicSearchViewController.handleFinish(searchViewController)
-                || AbstractPreferenceFragment.showRestartDialogIfNeeded(activity);
+        if (searchViewController != null && searchViewController.isSearchActive()) {
+            searchViewController.closeSearch();
+            return true;
+        }
+        return AbstractPreferenceFragment.showRestartDialogIfNeeded(activity);
     }
 
     /**

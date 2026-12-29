@@ -9,10 +9,8 @@ package app.morphe.extension.youtube.ambientlight;
 
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ColorFilter;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
@@ -32,12 +30,16 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
 import app.morphe.extension.shared.ResourceType;
 import app.morphe.extension.shared.ResourceUtils;
+import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.ui.TranslucentDrawable;
+import app.morphe.extension.shared.ui.ViewParents;
 
 /**
  * Makes the watch page transparent, so the light surface underneath the window shows through.
@@ -63,7 +65,7 @@ final class SeeThroughPage {
      * Holds the content of the page below the player. While it fades in, as it does when the
      * player leaves fullscreen, YouTube draws black under it.
      */
-    private static final int PAGE_CONTENT_ID = ResourceUtils.getIdentifier(ResourceType.ID, "video_metadata_layout");
+    static final int PAGE_CONTENT_ID = ResourceUtils.getIdentifier(ResourceType.ID, "video_metadata_layout");
     /**
      * Holds what is below the player in the first column of a tablet, where the content of the
      * page is the second column only. YouTube draws black under it in the same way.
@@ -93,6 +95,8 @@ final class SeeThroughPage {
             ResourceUtils.getIdentifier(ResourceType.ID, "fullscreen_engagement_panel_holder");
     /** The bar at the bottom of the page that opens the playlist. It lies over the list of the page. */
     private static final int PLAYLIST_BAR_ID = ResourceUtils.getIdentifier(ResourceType.ID, "playlist_entry_point_bar");
+    /** A row of the playlist panel. */
+    private static final int PLAYLIST_ROW_ID = ResourceUtils.getIdentifier(ResourceType.ID, "playlist_panel_video_item");
     /**
      * The poll of a live chat. It lies over the list of the chat, and over the message that is
      * pinned below the list.
@@ -108,6 +112,9 @@ final class SeeThroughPage {
     }
 
     private record Saved(Drawable drawable, int alpha) {
+        void restore() {
+            drawable.setAlpha(alpha);
+        }
     }
 
     private static final IdentityHashMap<View, Saved> cleared = new IdentityHashMap<>();
@@ -121,6 +128,8 @@ final class SeeThroughPage {
     private static List<View> listItemsBefore = new ArrayList<>();
     /** The color the page was last cleared for. */
     private static int pageColor;
+    /** The page color of the app itself, see {@link AmbientLightMath#seeThroughColor}. */
+    private static int appPageColor;
     private static WeakReference<View> pageContentRef = new WeakReference<>(null);
     @Nullable
     private static Drawable pageContentBackground;
@@ -161,21 +170,43 @@ final class SeeThroughPage {
     private static final Rect contentLightBounds = new Rect();
     private static final Rect backdropBounds = new Rect();
     private static final Rect listClipBounds = new Rect();
+    private static final Rect listClipScratch = new Rect();
 
     /**
      * Clears the page around {@code player}. Run again when the page has changed.
      */
-    static void apply(View page, View player, int pageColor) {
-        if (hostRef.get() != page) {
+    static void apply(View page, View player, int pageColor, int appPageColor) {
+        // A new color of the theme clears the page again, as what was cleared was chosen for the old color.
+        if (hostRef.get() != page || pageColor != SeeThroughPage.pageColor
+                || appPageColor != SeeThroughPage.appPageColor) {
             restore();
             hostRef = new WeakReference<>(page);
             hostBackground = page.getBackground();
             page.setBackground(new LightDrawable(page));
         }
-        cleared.keySet().removeIf(view -> !view.isAttachedToWindow());
-        panelBackgrounds.keySet().removeIf(view -> !view.isAttachedToWindow());
+        // Views can detach when a panel moves between the watch page and fullscreen, and reattach
+        // later. Restoring their drawables before dropping them lets them be lit again if they return.
+        for (Iterator<Map.Entry<View, Saved>> iterator = cleared.entrySet().iterator(); iterator.hasNext(); ) {
+            Map.Entry<View, Saved> entry = iterator.next();
+            if (!entry.getKey().isAttachedToWindow()) {
+                entry.getValue().restore();
+                iterator.remove();
+            }
+        }
+        for (Iterator<Map.Entry<View, Drawable>> iterator = panelBackgrounds.entrySet().iterator(); iterator.hasNext(); ) {
+            Map.Entry<View, Drawable> entry = iterator.next();
+            View view = entry.getKey();
+            if (!view.isAttachedToWindow()) {
+                Drawable background = view.getBackground();
+                if (background instanceof PanelLight || background instanceof RoundLight) {
+                    view.setBackground(entry.getValue());
+                }
+                iterator.remove();
+            }
+        }
         panelRowLights.keySet().removeIf(view -> !view.isAttachedToWindow());
         SeeThroughPage.pageColor = pageColor;
+        SeeThroughPage.appPageColor = appPageColor;
         playerRef = new WeakReference<>(player);
         ViewGroup panelWrapper = panelWrapperRef.get();
         if (PANEL_WRAPPER_ID != 0 && (panelWrapper == null || !panelWrapper.isAttachedToWindow())) {
@@ -355,12 +386,38 @@ final class SeeThroughPage {
      */
     static int panelWidth(@Nullable View view) {
         ViewGroup wrapper = panelWrapperRef.get();
-        for (int depth = 0; wrapper != null && view != null && depth <= MAX_DEPTH; depth++) {
+        ViewGroup playerPanelHolder = playerPanelHolderRef.get();
+        for (int depth = 0; (wrapper != null || playerPanelHolder != null) && view != null && depth <= MAX_DEPTH; depth++) {
             ViewParent parent = view.getParent();
-            if (parent == wrapper) return view.getWidth();
+            if (parent != null && (parent == wrapper || parent == playerPanelHolder)) return view.getWidth();
             view = parent instanceof View parentView ? parentView : null;
         }
         return 0;
+    }
+
+    /**
+     * Main thread.
+     *
+     * @return If a RenderNext background in {@code view} lies over a panel list without a lit
+     *         drawable behind it, such as a live chat poll without its own gradient drawable or
+     *         a playlist row being dragged over other rows.
+     */
+    static boolean keepsRenderNextBackground(@Nullable View view) {
+        if (!panelShown) return false;
+        ViewGroup wrapper = panelWrapperRef.get();
+        ViewGroup playerPanelHolder = playerPanelHolderRef.get();
+        for (int depth = 0; view != null && depth <= MAX_DEPTH; depth++) {
+            if (LIVE_CHAT_POLL_ID != 0 && view.getId() == LIVE_CHAT_POLL_ID) {
+                return !(view.getBackground() instanceof RoundLight);
+            }
+            ViewParent parent = view.getParent();
+            if (parent == wrapper || parent == playerPanelHolder) return false;
+            if (parent instanceof RecyclerView && (view.getTranslationY() != 0f || view.getTranslationZ() > 0f)) {
+                return true;
+            }
+            view = parent instanceof View parentView ? parentView : null;
+        }
+        return false;
     }
 
     /**
@@ -426,6 +483,9 @@ final class SeeThroughPage {
 
         Drawable fill = background instanceof LayerDrawable layers && layers.getNumberOfLayers() > 0
                 ? layers.getDrawable(0) : background;
+        // The row of the video that plays has a color of the video over nearly all of the light.
+        // Only as much of it stays as on the other things that show as their own over the light.
+        int rowColor = 0;
         if (!panelRowFills.containsKey(fill)) {
             final int color;
             if (fill instanceof ColorDrawable colorDrawable) {
@@ -435,14 +495,20 @@ final class SeeThroughPage {
             } else {
                 return false;
             }
-            if (!isOpaquePageColor(color)) return false;
+            if (!isOpaquePageColor(color)) {
+                if (fill != background || PLAYLIST_ROW_ID == 0 || view.getId() != PLAYLIST_ROW_ID
+                        || Color.alpha(color) <= ROUND_LIGHT_ALPHA) {
+                    return false;
+                }
+                rowColor = Utils.withAlpha(color, ROUND_LIGHT_ALPHA);
+            }
         }
         ViewGroup wrapper = panelWrapperRef.get();
         ViewGroup playerPanelHolder = playerPanelHolderRef.get();
         View panel = view;
         for (int depth = 0; panel != null && panel.getParent() != wrapper && panel.getParent() != playerPanelHolder;
              depth++) {
-            panel = depth < MAX_DEPTH && panel.getParent() instanceof View parent ? parent : null;
+            panel = depth < MAX_DEPTH ? ViewParents.parentOf(panel) : null;
         }
         if (panel == null || !(panel.getBackground() instanceof PanelLight) || view.getWidth() < panel.getWidth() / 3) {
             return false;
@@ -456,6 +522,7 @@ final class SeeThroughPage {
         canvas.save();
         canvas.clipRect(background.getBounds());
         light.draw(canvas);
+        if (rowColor != 0) canvas.drawColor(rowColor);
         canvas.restore();
         if (fill != background) {
             // The ripple is drawn without its color.
@@ -517,7 +584,7 @@ final class SeeThroughPage {
      */
     private static boolean hasPageColor(GradientDrawable gradient) {
         if (gradient.getColor() != null) {
-            return AmbientLightMath.seeThroughColor(gradient.getColor().getDefaultColor(), pageColor) == 0;
+            return AmbientLightMath.seeThroughColor(gradient.getColor().getDefaultColor(), pageColor, appPageColor) == 0;
         }
         int[] colors = gradient.getColors();
         if (colors == null) return false;
@@ -525,7 +592,7 @@ final class SeeThroughPage {
         boolean found = false;
         for (int color : colors) {
             if (Color.alpha(color) == 0) continue;
-            if (AmbientLightMath.seeThroughColor(color | 0xFF000000, pageColor) != 0) return false;
+            if (AmbientLightMath.seeThroughColor(color | 0xFF000000, pageColor, appPageColor) != 0) return false;
             found = true;
         }
         return found;
@@ -577,7 +644,7 @@ final class SeeThroughPage {
      * @return If a background of this color hides what is under it, and is see-through on the page.
      */
     private static boolean isOpaquePageColor(int color) {
-        return Color.alpha(color) != 0 && AmbientLightMath.seeThroughColor(color, pageColor) == 0;
+        return Color.alpha(color) != 0 && AmbientLightMath.seeThroughColor(color, pageColor, appPageColor) == 0;
     }
 
     private static void restorePanels() {
@@ -693,7 +760,7 @@ final class SeeThroughPage {
                 return false;
             }
             expectedAlpha = 1f;
-            current = current.getParent() instanceof View parent ? parent : null;
+            current = ViewParents.parentOf(current);
         }
         return true;
     }
@@ -785,10 +852,24 @@ final class SeeThroughPage {
             pageLightAlpha = alpha;
             AmbientLightController.invalidateWindowLight();
         }
-        for (Map.Entry<View, Saved> entry : cleared.entrySet()) {
-            Drawable drawable = entry.getValue().drawable;
-            if (entry.getKey().getBackground() == drawable && drawable.getAlpha() != 0) {
-                drawable.setAlpha(0);
+        View page = hostRef.get();
+        final int minPageWidth = page == null ? 0 : page.getWidth() / 3;
+        for (Iterator<Map.Entry<View, Saved>> iterator = cleared.entrySet().iterator(); iterator.hasNext(); ) {
+            Map.Entry<View, Saved> entry = iterator.next();
+            View view = entry.getKey();
+            Saved saved = entry.getValue();
+            Drawable background = view.getBackground();
+            if (background == saved.drawable) {
+                if (background.getAlpha() != 0) background.setAlpha(0);
+                continue;
+            }
+            // The view has another background now. The old one gets its alpha back, as YouTube
+            // can use it again, and the new one is cleared if it has the color of the page.
+            saved.restore();
+            if (page != null && background != null && isPageBackground(view, background, minPageWidth, pageColor)) {
+                entry.setValue(hide(view, background));
+            } else {
+                iterator.remove();
             }
         }
         // A panel opens, and changes what it shows, while the page stays as it is.
@@ -822,7 +903,7 @@ final class SeeThroughPage {
         listItemsBefore = before;
         listItems.clear();
         for (int i = 0; i < list.getChildCount(); i++) {
-            clearIfNew(list.getChildAt(i));
+            clearIfNew(list.getChildAt(i), page, minPageWidth);
         }
 
         final float listTop = list.getY();
@@ -830,7 +911,7 @@ final class SeeThroughPage {
         for (int i = 0; i < container.getChildCount(); i++) {
             View header = container.getChildAt(i);
             if (header == list || header.getVisibility() != View.VISIBLE || header.getHeight() == 0) continue;
-            clearIfNew(header);
+            clearIfNew(header, page, minPageWidth);
             final float top = header.getY();
             // Only a header that sticks to the top covers the list. A header that scrolls
             // with the list is drawn over its own empty item.
@@ -842,18 +923,17 @@ final class SeeThroughPage {
         return contentAppeared;
     }
 
-    private static void clearIfNew(View item) {
+    private static void clearIfNew(View item, @Nullable View page, int minPageWidth) {
         if (item.getVisibility() != View.VISIBLE) return;
 
         listItems.add(item);
-        View page = hostRef.get();
         if (page != null && !listItemsBefore.contains(item)) {
-            clearBackgrounds(item, null, page.getWidth() / 3, pageColor, 0);
+            clearBackgrounds(item, null, minPageWidth, pageColor, 0);
         }
     }
 
     /**
-     * Runs for every frame, so nothing is allocated while the clip stays the same.
+     * Runs for every frame, so nothing is allocated.
      */
     private static void setListClip(@Nullable View list, int top) {
         View clippedList = clippedListRef.get();
@@ -865,7 +945,9 @@ final class SeeThroughPage {
 
         if (!list.getClipBounds(listClipBounds) || listClipBounds.top != top
                 || listClipBounds.right != list.getWidth() || listClipBounds.bottom != list.getHeight()) {
-            list.setClipBounds(new Rect(0, top, list.getWidth(), list.getHeight()));
+            // The view copies the bounds.
+            listClipScratch.set(0, top, list.getWidth(), list.getHeight());
+            list.setClipBounds(listClipScratch);
         }
         if (clippedList != list) {
             clippedListRef = new WeakReference<>(list);
@@ -874,7 +956,7 @@ final class SeeThroughPage {
 
     static void restore() {
         for (Map.Entry<View, Saved> entry : cleared.entrySet()) {
-            entry.getValue().drawable.setAlpha(entry.getValue().alpha);
+            entry.getValue().restore();
             entry.getKey().invalidate();
         }
         cleared.clear();
@@ -926,7 +1008,7 @@ final class SeeThroughPage {
             if (id != 0 && view.getId() == id) return true;
         }
         return view.getWidth() >= minWidth && background instanceof ColorDrawable
-                && AmbientLightMath.seeThroughColor(((ColorDrawable) background).getColor(), pageColor) == 0;
+                && AmbientLightMath.seeThroughColor(((ColorDrawable) background).getColor(), pageColor, appPageColor) == 0;
     }
 
     private static void clear(@Nullable View view) {
@@ -934,12 +1016,20 @@ final class SeeThroughPage {
         if (background == null) return;
 
         Saved saved = cleared.get(view);
-        if (saved != null && saved.drawable == background) return;
+        if (saved != null) {
+            if (saved.drawable == background) return;
+            // The background that was cleared before is no longer shown, and gets its alpha back.
+            saved.restore();
+        }
+        cleared.put(view, hide(view, background));
+    }
 
+    private static Saved hide(View view, Drawable background) {
         Drawable mutable = background.mutate();
-        cleared.put(view, new Saved(mutable, mutable.getAlpha()));
+        Saved saved = new Saved(mutable, mutable.getAlpha());
         mutable.setAlpha(0);
         view.invalidate();
+        return saved;
     }
 
     /**
@@ -1026,7 +1116,7 @@ final class SeeThroughPage {
      * page changes. The backdrop of the page has it over what it draws. The views of a panel
      * have it in place of their backgrounds, also those of the panel of the player.
      */
-    private static final class LightDrawable extends Drawable {
+    private static final class LightDrawable extends TranslucentDrawable {
         private final View view;
         private final boolean inPanel;
         private final int[] location = new int[2];
@@ -1078,20 +1168,6 @@ final class SeeThroughPage {
             if (!AmbientLightController.drawWindowLight(canvas, view, true, alpha, covered, inPanel, false)) {
                 canvas.drawColor(0, PorterDuff.Mode.CLEAR);
             }
-        }
-
-        @Override
-        public void setAlpha(int alpha) {
-        }
-
-        @Override
-        public void setColorFilter(@Nullable ColorFilter colorFilter) {
-        }
-
-        @Deprecated
-        @Override
-        public int getOpacity() {
-            return PixelFormat.TRANSLUCENT;
         }
     }
 }

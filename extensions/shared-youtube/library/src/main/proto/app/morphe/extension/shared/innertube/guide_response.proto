@@ -33,6 +33,8 @@ message ButtonRenderer {
     optional ButtonRendererAccessibilityData buttonRendererAccessibilityData = 10;
     optional RendererAccessibilityData rendererAccessibilityData = 16;
     optional NavigationEndpoint command = 19;
+    // Not a field of YouTube. Marks the buttons added by Morphe.
+    optional bool isMorpheButton = 536870911;
 }
 
 message TopbarButtonRenderer {
@@ -147,7 +149,15 @@ message Runs {
     string text = 2;
 }
 
+// Opens the device's local downloads library, including when offline.
+message DownloadsEndpoint {
+    // Not a field of the app, the app keeps it as an unknown field.
+    // Marks the command of the Downloads navigation button added by Morphe.
+    bool morpheNavigationButton = 536870911;
+}
+
 message NavigationEndpoint {
+    optional DownloadsEndpoint downloadsEndpoint = 167315449;
     optional BrowseEndpoint browseEndpoint = 48687626;
     optional ReelWatchEndpoint reelWatchEndpoint = 139608561;
     optional CreationEntryEndpoint creationEntryEndpoint = 324622913;
@@ -216,6 +226,7 @@ enum CreationMode {
 }
 
 message SearchEndpoint {
+    string params = 2;
 }
 
 message BrowseEndpoint {
@@ -226,11 +237,23 @@ message ReelWatchEndpoint {
     string playlistId = 2;
     string playerParams = 4;
     string params = 11;
-    InputType inputType = 12; // or 15
+    int32 sequenceProvider = 12;
+    InputType inputType = 15;
     int64 pageUiType = 27;
+    // The tab the player is shown as. Without it the player is shown over the page.
     string parentTabIdentifier = 30;
     VideoType videoType = 31;
+    ReelPresentation presentation = 39;
+    ReelExperienceConfig experienceConfig = 50;
     string identifier = 53;
+}
+
+message ReelPresentation {
+    int32 presenterType = 1;
+}
+
+message ReelExperienceConfig {
+    int32 experienceType = 2;
 }
 
 enum VideoType {

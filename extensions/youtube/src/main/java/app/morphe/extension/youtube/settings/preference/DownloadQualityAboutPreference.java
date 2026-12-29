@@ -8,15 +8,11 @@
 package app.morphe.extension.youtube.settings.preference;
 
 import android.content.Context;
-import android.content.SharedPreferences;
-import android.preference.Preference;
-import android.preference.PreferenceManager;
 import android.util.AttributeSet;
 
 import app.morphe.extension.shared.Logger;
-import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.DownloadMode;
-import app.morphe.extension.shared.settings.Setting;
+import app.morphe.extension.shared.settings.preference.SelfUpdatingPreference;
 import app.morphe.extension.youtube.patches.spoof.SpoofDeviceDimensionsPatch;
 import app.morphe.extension.youtube.settings.Settings;
 
@@ -26,44 +22,14 @@ import app.morphe.extension.youtube.settings.Settings;
  * below 1080p that Spoof device dimensions can unlock.
  */
 @SuppressWarnings({"deprecation", "unused"})
-public class DownloadQualityAboutPreference extends Preference {
-
-    private final SharedPreferences.OnSharedPreferenceChangeListener listener = (sharedPreferences, str) -> {
-        // This listener may run before the settings fragment updates Settings,
-        // so update after all other listeners are done.
-        Utils.runOnMainThread(this::updateUI);
-    };
-
-    public DownloadQualityAboutPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-    }
-
-    public DownloadQualityAboutPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-    }
+public class DownloadQualityAboutPreference extends SelfUpdatingPreference {
 
     public DownloadQualityAboutPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
     }
 
-    public DownloadQualityAboutPreference(Context context) {
-        super(context);
-    }
-
     @Override
-    protected void onAttachedToHierarchy(PreferenceManager preferenceManager) {
-        super.onAttachedToHierarchy(preferenceManager);
-        updateUI();
-        Setting.preferences.preferences.registerOnSharedPreferenceChangeListener(listener);
-    }
-
-    @Override
-    protected void onPrepareForRemoval() {
-        super.onPrepareForRemoval();
-        Setting.preferences.preferences.unregisterOnSharedPreferenceChangeListener(listener);
-    }
-
-    private void updateUI() {
+    protected void updateUI() {
         try {
             setEnabled(Settings.DOWNLOAD_MODE.get() == DownloadMode.IN_APP
                     && !Settings.SPOOF_DEVICE_DIMENSIONS.get()

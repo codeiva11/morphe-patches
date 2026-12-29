@@ -10,24 +10,20 @@ package app.morphe.extension.music.patches;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Predicate;
+
+import app.morphe.extension.shared.innertube.BrowseResponseOuterClass.BrowseResponse;
+import app.morphe.extension.shared.innertube.BrowseResponseOuterClass.TabRenderer;
 
 @SuppressWarnings("unused")
 final class AndroidAutoBrowseResponseParser {
     // Protobuf field numbers for YTM's phone Home, Library, and search responses.
-    private static final int BROWSE_CONTENTS = 9;
-    private static final int BROWSE_CONTINUATION = 10;
-    private static final int SINGLE_COLUMN_BROWSE = 58_173_949;
-    private static final int BROWSE_TABS = 1;
-    static final int TAB = 58_174_010;
-    static final int TAB_CONTENTS = 4;
-
-    static final int SECTION_LIST = 49_399_797;
     static final int SECTION_LIST_CONTENTS = 1;
     private static final int SECTION_LIST_CONTINUATIONS = 2;
     private static final int NEXT_CONTINUATION = 52_047_593;
     private static final int CONTINUATION_TOKEN = 1;
 
-    // ItemSectionRenderer wraps child renderers, including rows, cards, and titled groups.
+    // An ItemSectionRenderer groups related items, such as the songs under a single heading.
     static final int ITEM_SECTION = 50_195_462;
     static final int ITEM_SECTION_CONTENTS = 1;
 
@@ -70,6 +66,7 @@ final class AndroidAutoBrowseResponseParser {
     private static final int TOP_RESULT_BUTTON_CONTENT = 2;
     private static final int TOP_RESULT_BUTTON_TAP = 6;
 
+    // The phone displays each grid item as a card with artwork, a title and a subtitle.
     private static final int GRID_ITEM = 1_105;
     private static final int GRID_ITEM_CONTENT = 1;
     private static final int CARD_TITLE = 1;
@@ -80,9 +77,9 @@ final class AndroidAutoBrowseResponseParser {
     private static final int CARD_SHELF_CONTENT = 1;
     private static final int CARD_SHELF_ITEMS = 3;
     private static final int CARD_SHELF_HEADER = 5;
-    private static final int ROW_SHELF = 405_953_475;
+    static final int ROW_SHELF = 405_953_475;
     private static final int ROW_SHELF_HEADER = 5;
-    private static final int ROW_SHELF_ITEMS = 6;
+    static final int ROW_SHELF_ITEMS = 6;
     private static final int SHELF_HEADER_TITLE = 1;
     private static final int SHELF_HEADER_TAP = 5;
 
@@ -104,6 +101,8 @@ final class AndroidAutoBrowseResponseParser {
     private static final int WATCH_PLAYLIST_ID = 2;
     static final int WATCH_PLAYLIST = 52_666_186;
     static final int PLAYLIST_ID = 1;
+    static final String PLAYLIST_BROWSE_ID_PREFIX = "VL";
+    static final String RADIO_PLAYLIST_PREFIX = "RD";
 
     static final int MENU_ENDPOINT = 98_150_882;
     static final int MENU_CONTENT = 1;
@@ -161,7 +160,7 @@ final class AndroidAutoBrowseResponseParser {
     record HomePage(List<BrowseItem> items, String continuation) {}
 
     /** Reads phone Home or Speed dial responses and returns playable items with the next continuation token. */
-    static HomePage homePage(byte[] response) {
+    static HomePage homePage(BrowseResponse response) {
         ProtoMessage sectionList = sectionList(response);
         List<BrowseItem> items = new ArrayList<>();
         for (BrowseItem item : readSections(sectionList)) {
@@ -169,7 +168,7 @@ final class AndroidAutoBrowseResponseParser {
             if (!item.tapStartsPlayback()
                     && !browseId.startsWith("UC")
                     && !browseId.startsWith("MPRE")
-                    && !browseId.startsWith("VL")) {
+                    && !browseId.startsWith(PLAYLIST_BROWSE_ID_PREFIX)) {
                 continue;
             }
             byte[] playCommandBytes = item.tapStartsPlayback() ? item.tapCommandBytes() : item.playCommandBytes();
@@ -189,27 +188,29 @@ final class AndroidAutoBrowseResponseParser {
      * Reads responses for phone Library categories or podcast shows and returns their browse items.
      * The Playlists folder uses YTM's native grid loader instead.
      */
-    static List<BrowseItem> libraryItems(byte[] response) {
+    static List<BrowseItem> libraryItems(BrowseResponse response) {
         return readSections(sectionList(response));
     }
 
     // Response layouts shared by Home and Library.
 
-    private static ProtoMessage sectionList(byte[] response) {
-        ProtoMessage root = new ProtoMessage(response);
-        // Home's later shelves arrive as a section-list continuation, without the initial tab wrapper.
-        ProtoMessage continuedSections = root.messagePath(BROWSE_CONTINUATION, SECTION_LIST);
-        if (!continuedSections.isEmpty()) return continuedSections;
-        ProtoMessage pageContents = root.messageField(BROWSE_CONTENTS);
-        ProtoMessage sectionList = pageContents.messageField(SECTION_LIST);
-        if (sectionList.isEmpty()) {
-            for (ProtoMessage tabWrapper : pageContents.messageField(SINGLE_COLUMN_BROWSE).repeatedMessageField(BROWSE_TABS)) {
-                sectionList = tabWrapper.messagePath(TAB, TAB_CONTENTS, SECTION_LIST);
-                if (!sectionList.isEmpty()) break;
+    private static ProtoMessage sectionList(BrowseResponse response) {
+        // Later Home pages can return more groups of recommendations without repeating the tabs.
+        var contents = response.getContinuationContents();
+        if (!contents.hasSectionListRenderer()) contents = response.getContents();
+        if (!contents.hasSectionListRenderer()) {
+            TabRenderer sectionsTab = null;
+            for (var wrapper : contents.getSingleColumnBrowseResultsRenderer().getTabsList()) {
+                var tab = wrapper.getTabRenderer();
+                if (!tab.getContent().hasSectionListRenderer()) continue;
+                if (sectionsTab == null || (tab.getSelected() && !sectionsTab.getSelected())) {
+                    sectionsTab = tab;
+                }
             }
+            if (sectionsTab == null) throw new IllegalArgumentException("Unrecognized browse contents");
+            contents = sectionsTab.getContent();
         }
-        if (sectionList.isEmpty()) throw new IllegalArgumentException("Unrecognized browse contents");
-        return sectionList;
+        return new ProtoMessage(contents.getSectionListRenderer().toByteArray());
     }
 
     private static List<BrowseItem> readSections(ProtoMessage sectionList) {
@@ -234,7 +235,7 @@ final class AndroidAutoBrowseResponseParser {
                 String shelfBrowseId = model.messagePath(SPEED_DIAL, SPEED_DIAL_CONTENT, SPEED_DIAL_HEADER,
                         SHELF_HEADER_TAP, INNERTUBE_COMMAND, BROWSE).stringField(BROWSE_ID);
                 readSpeedDial(items, model.messagePath(SPEED_DIAL, SPEED_DIAL_CONTENT));
-                // Full collection pages use grid cards rather than Home's compact cards.
+                // On a collection page each item can appear directly in the grid.
                 addGridCard(items, model.messagePath(GRID_ITEM, GRID_ITEM_CONTENT));
                 for (ProtoMessage row : model.messageField(RESULT_ROWS).repeatedMessageField(RESULT_ROWS_ITEMS)) {
                     addBrowseRow(items, row);
@@ -309,7 +310,10 @@ final class AndroidAutoBrowseResponseParser {
         addRenderer(items, renderer, RESULT_TITLE, RESULT_SUBTITLE, RESULT_IMAGE, RESULT_TAP, RESULT_MENU, false);
     }
 
-    /** Grid cards, result rows, and top results differ only in the field numbers of their contents. */
+    /**
+     * The phone uses different protobuf fields for the same title, artwork and actions
+     * depending on whether the item appears in a grid, a list or at the top of the results.
+     */
     private static void addRenderer(List<BrowseItem> items, ProtoMessage renderer, int titleField, int subtitleField,
                                     int imageField, int tapField, int menuField, boolean topResultCard) {
         String title = renderer.stringField(titleField);
@@ -333,7 +337,7 @@ final class AndroidAutoBrowseResponseParser {
     static ProtoMessage playCommand(ProtoMessage tapCommand, ProtoMessage menu, ProtoMessage renderer,
                                     boolean topResultCard) {
         if (isPlayable(tapCommand)) return tapCommand;
-        ProtoMessage command = menuPlayCommand(menu);
+        ProtoMessage command = menuPlayCommand(menu, AndroidAutoBrowseResponseParser::isPlayable);
         if (topResultCard) command = topResultPlayCommand(renderer, command);
         if (!isPlayable(command) && tapCommand.messageField(BROWSE).stringField(BROWSE_ID).startsWith("MPED"))
             command = episodePlayCommand(menu);
@@ -341,7 +345,7 @@ final class AndroidAutoBrowseResponseParser {
     }
 
     static String menuSubtitle(ProtoMessage menu) {
-        // Compact phone cards keep their creator or collection subtitle in the menu header.
+        // The item's menu can show the creator or collection name even when the list omits it.
         for (ProtoMessage menuItem : menu.repeatedMessageField(MENU_ITEMS)) {
             String subtitle = menuItem.messagePath(ELEMENT, NEW_ELEMENT, ELEMENT_TYPE, COMPONENT_TYPE, COMPONENT_MODEL,
                     YOUTUBE_MODEL, VIEW_MODEL, MENU_HEADER_CONTENT, MENU_HEADER_SUBTITLE).stringField(TEXT_CONTENT);
@@ -365,7 +369,9 @@ final class AndroidAutoBrowseResponseParser {
         return url;
     }
 
-    // Top results expose their primary play action separately from the menu.
+    /**
+     * The Play button on the top result can start a different queue than the first action in its menu.
+     */
     static ProtoMessage topResultPlayCommand(ProtoMessage renderer, ProtoMessage fallback) {
         for (ProtoMessage button : renderer.messageField(TOP_RESULT_BUTTONS).repeatedMessageField(TOP_RESULT_BUTTON_ITEMS)) {
             ProtoMessage action = button.messagePath(TOP_RESULT_BUTTON_CONTENT, TOP_RESULT_BUTTON_TAP, INNERTUBE_COMMAND);
@@ -375,7 +381,7 @@ final class AndroidAutoBrowseResponseParser {
     }
 
     static String episodeSubtitle(ProtoMessage renderer, String subtitle) {
-        // Phone episode cards keep localized duration and remaining time outside their subtitle.
+        // The phone shows the duration and remaining time separately from the episode subtitle.
         ProtoMessage progress = renderer.messageField(EPISODE_PROGRESS);
         if (progress.isEmpty()) progress = renderer.messagePath(EPISODE_PROGRESS_CONTAINER, EPISODE_NESTED_PROGRESS);
         String duration = progress.stringField(PROGRESS_DURATION);
@@ -390,22 +396,36 @@ final class AndroidAutoBrowseResponseParser {
                 || browseId.startsWith("FEmusic_library_privately_owned_artist");
     }
 
+    /**
+     * Read only commands that play an entire playlist. A {@code Watch} command can also
+     * include a playlist ID, but rebuilding it from that ID would lose the starting song.
+     */
+    static String watchPlaylistId(ProtoMessage command) {
+        return command.messageField(WATCH_PLAYLIST).stringField(PLAYLIST_ID);
+    }
+
+    static boolean isPlayable(byte[] commandBytes) {
+        return commandBytes.length <= AndroidAutoPatch.MAX_COMMAND_BYTES && isPlayable(new ProtoMessage(commandBytes));
+    }
+
     static boolean isPlayable(ProtoMessage command) {
         ProtoMessage watch = command.messageField(WATCH);
         return !watch.stringField(WATCH_VIDEO_ID).isEmpty() || !watch.stringField(WATCH_PLAYLIST_ID).isEmpty()
-                || !command.messageField(WATCH_PLAYLIST).stringField(PLAYLIST_ID).isEmpty();
+                || !watchPlaylistId(command).isEmpty();
     }
 
-    /** Reads an existing play command from the menu, avoiding a separate request for playback details. */
-    static ProtoMessage menuPlayCommand(ProtoMessage menu) {
+    /**
+     * Artist radio needs "Start mix" even when "Shuffle play" comes first.
+     */
+    static ProtoMessage menuPlayCommand(ProtoMessage menu, Predicate<ProtoMessage> matches) {
         for (ProtoMessage menuItem : menu.repeatedMessageField(MENU_ITEMS)) {
             ProtoMessage command = menuItem.messagePath(MENU_NAVIGATION_ITEM, MENU_NAVIGATION_ENDPOINT);
-            if (isPlayable(command)) return command;
+            if (matches.test(command)) return command;
             for (ProtoMessage button : menuItem.messagePath(ELEMENT, NEW_ELEMENT, ELEMENT_TYPE, COMPONENT_TYPE,
                     COMPONENT_MODEL, MENU_BUTTON_CAROUSEL).repeatedMessageField(MENU_CAROUSEL_BUTTONS)) {
                 for (ProtoMessage action : button.messagePath(MENU_BUTTON_TAP, SERIAL_COMMAND).repeatedMessageField(SERIAL_COMMANDS)) {
                     command = action.messageField(INNERTUBE_COMMAND);
-                    if (isPlayable(command)) return command;
+                    if (matches.test(command)) return command;
                 }
             }
         }
@@ -413,7 +433,7 @@ final class AndroidAutoBrowseResponseParser {
     }
 
     static ProtoMessage episodePlayCommand(ProtoMessage menu) {
-        // Use the Watch command inside Play next or Add to queue to play the episode without adding it to an existing queue.
+        // Reuse the episode's Watch command from "Play next" or "Add to queue" without changing the queue.
         for (ProtoMessage menuItem : menu.repeatedMessageField(MENU_ITEMS)) {
             for (int rendererField : new int[]{MENU_SERVICE_ITEM, MENU_TOGGLE_SERVICE_ITEM}) {
                 for (ProtoMessage queueItem : menuItem.messagePath(rendererField, MENU_SERVICE_ENDPOINT, QUEUE_ADD).repeatedMessageField(QUEUE_ADD_ITEMS)) {

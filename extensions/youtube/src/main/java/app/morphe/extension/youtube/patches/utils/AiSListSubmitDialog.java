@@ -10,19 +10,16 @@ package app.morphe.extension.youtube.patches.utils;
 import static app.morphe.extension.shared.StringRef.str;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.graphics.drawable.Drawable;
-import android.util.Pair;
-import android.widget.LinearLayout;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.preference.BulletPointPreference;
-import app.morphe.extension.shared.spoof.SpoofAppVersionPatch;
 import app.morphe.extension.shared.ui.CustomDialog;
-import app.morphe.extension.youtube.patches.VersionCheckPatch;
+import app.morphe.extension.shared.utils.ActivityUtils;
 import app.morphe.extension.youtube.patches.components.AiSListFilter;
+import app.morphe.extension.youtube.patches.spoof.SpoofAppVersionPatch;
 import app.morphe.extension.youtube.patches.utils.requests.AiSListRequester;
 import app.morphe.extension.youtube.patches.utils.requests.AiSListSubmitRequest;
 import app.morphe.extension.youtube.settings.Settings;
@@ -32,11 +29,8 @@ import app.morphe.extension.youtube.settings.Settings;
  */
 public final class AiSListSubmitDialog {
 
-    private static final boolean USE_EXPERIMENTAL_ICONS = VersionCheckPatch.IS_20_31_OR_GREATER
-            && !SpoofAppVersionPatch.isSpoofingToLessThan("20.31.00");
-
     private static final Drawable aiSListSubmitDrawable = ResourceUtils.getDrawable(
-            USE_EXPERIMENTAL_ICONS
+            SpoofAppVersionPatch.HAS_EXPERIMENTAL_ICONS
                     ? "yt_outline_experimental_flag_vd_theme_24"
                     : "yt_outline_flag_black_24"
     );
@@ -110,25 +104,18 @@ public final class AiSListSubmitDialog {
 
     private static void showConfirmDialog(String videoId, String handle, String username) {
         Activity activity = Utils.getActivity();
-        if (activity == null) {
+        // Finding the channel takes time, and the activity can be closed meanwhile.
+        if (!ActivityUtils.isActive(activity)) {
             return;
         }
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                activity,
-                str("morphe_aislist_submit_title"),
-                BulletPointPreference.formatIntoBulletPoints(
-                        str("morphe_aislist_submit_dialog_message", handle)),
-                null,                                    // No EditText.
-                str("morphe_aislist_submit_dialog_confirm"), // OK button text.
-                () -> submit(videoId, handle, username),         // OK button action.
-                () -> {},                                        // Cancel button action (dismiss only).
-                null,                                            // No Neutral button text.
-                null,                                            // No Neutral button action.
-                false                                            // Do not dismiss dialog when onNeutralClick.
-        );
-
-        Utils.showDialog(activity, dialogPair.first, false, null);
+        new CustomDialog.Builder(activity)
+                .setTitle(str("morphe_aislist_submit_title"))
+                .setMessage(BulletPointPreference.formatIntoBulletPoints(
+                        str("morphe_aislist_submit_dialog_message", handle)))
+                .setOkButton(str("morphe_aislist_submit_dialog_confirm"), () -> submit(videoId, handle, username))
+                .setCancelButton()
+                .show();
     }
 
     private static void submit(String videoId, String handle, String username) {

@@ -12,31 +12,35 @@ package app.morphe.extension.music.settings.preference;
 
 import android.app.Dialog;
 import android.content.Intent;
-import android.preference.PreferenceScreen;
+import android.view.View;
 import android.widget.Toolbar;
+
+import androidx.annotation.Nullable;
 
 import app.morphe.extension.music.settings.MusicActivityHook;
 import app.morphe.extension.shared.Logger;
-import app.morphe.extension.shared.patches.GmsCoreSupportPatch;
-import app.morphe.extension.shared.settings.SharedYouTubeSettings;
-import app.morphe.extension.shared.settings.preference.NewSettingsIndicator;
 import app.morphe.extension.shared.settings.preference.ToolbarPreferenceFragment;
+import app.morphe.extension.shared.theme.ThemeFilterPatch;
 
 /**
  * Preference fragment for Morphe settings.
  */
 @SuppressWarnings("deprecation")
 public class MusicPreferenceFragment extends ToolbarPreferenceFragment {
-    /**
-     * The main PreferenceScreen used to display the current set of preferences.
-     */
-    private PreferenceScreen preferenceScreen;
+    @Nullable
+    private static String pendingPreferenceKey;
+
+    public static void requestPreferenceNavigation(String preferenceKey) {
+        pendingPreferenceKey = preferenceKey;
+    }
 
     @Override
     public void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == LyricsCustomFontPreference.PICK_FONT_REQUEST_CODE) {
             LyricsCustomFontPreference.handleActivityResult(getContext(), resultCode, data);
+        } else if (requestCode == LyricsBackgroundPreference.PICK_BG_PHOTO_REQUEST_CODE) {
+            LyricsBackgroundPreference.handleActivityResult(getContext(), resultCode, data);
         }
     }
 
@@ -48,23 +52,7 @@ public class MusicPreferenceFragment extends ToolbarPreferenceFragment {
         super.initialize();
 
         try {
-            preferenceScreen = getPreferenceScreen();
-            sortPreferenceGroups(preferenceScreen);
-            setPreferenceScreenToolbar(preferenceScreen);
-
-            // Clunky work around until preferences are custom classes that manage themselves.
-            // A mount (root) install has its branding applied while patching and cannot change
-            // it at runtime. But the preferences must be added during patching because of
-            // difficulties detecting during patching if it's a root installation. So instead
-            // the non-functional preferences are removed during runtime.
-            if (GmsCoreSupportPatch.isPackageNameOriginal()) {
-                removePreferences(
-                        SharedYouTubeSettings.CUSTOM_BRANDING_ICON.key,
-                        SharedYouTubeSettings.CUSTOM_BRANDING_NOTIFICATION_ICON.key,
-                        SharedYouTubeSettings.CUSTOM_BRANDING_NAME.key);
-            }
-
-            NewSettingsIndicator.markNewPreferences(preferenceScreen);
+            initializeMainScreen(getPreferenceScreen());
         } catch (Exception ex) {
             Logger.printException(() -> "initialize failure", ex);
         }
@@ -76,23 +64,22 @@ public class MusicPreferenceFragment extends ToolbarPreferenceFragment {
     @Override
     public void onStart() {
         super.onStart();
-        try {
-            // Initialize search controller if needed
-            if (MusicActivityHook.searchViewController != null) {
-                // Trigger search data collection after fragment is ready.
-                MusicActivityHook.searchViewController.initializeSearchData();
-            }
-        } catch (Exception ex) {
-            Logger.printException(() -> "onStart failure", ex);
-        }
+        schedulePendingPreferenceNavigation();
     }
 
-    /**
-     * Sets toolbar for all nested preference screens.
-     */
-    @Override
-    protected void customizeToolbar(Toolbar toolbar) {
-        MusicActivityHook.setToolbarLayoutParams(toolbar);
+    private void schedulePendingPreferenceNavigation() {
+        String preferenceKey = pendingPreferenceKey;
+        if (preferenceKey == null) return;
+        View view = getView();
+        if (view == null) return;
+        pendingPreferenceKey = null;
+        view.post(() -> navigateToPreference(preferenceKey));
+    }
+
+    private void navigateToPreference(String preferenceKey) {
+        if (MusicActivityHook.searchViewController != null) {
+            MusicActivityHook.searchViewController.navigateAndScrollToPreferenceByKey(preferenceKey);
+        }
     }
 
     /**
@@ -100,16 +87,9 @@ public class MusicPreferenceFragment extends ToolbarPreferenceFragment {
      */
     @Override
     protected void onPostToolbarSetup(Toolbar toolbar, Dialog preferenceScreenDialog) {
-        if (MusicActivityHook.searchViewController != null
-                && MusicActivityHook.searchViewController.isSearchActive()) {
-            toolbar.post(() -> MusicActivityHook.searchViewController.closeSearch());
-        }
-    }
+        // The framework shows the dialog of a sub-page, which the patched calls do not reach.
+        ThemeFilterPatch.onDialogShown(preferenceScreenDialog);
 
-    /**
-     * Returns the preference screen for external access by SearchViewController.
-     */
-    public PreferenceScreen getPreferenceScreenForSearch() {
-        return preferenceScreen;
+        super.onPostToolbarSetup(toolbar, preferenceScreenDialog);
     }
 }

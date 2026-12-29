@@ -33,15 +33,10 @@ public class BooleanSettingPreference extends SwitchPreference implements Settin
      */
     private boolean savesSetting;
 
-    public BooleanSettingPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-    }
-    public BooleanSettingPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-    }
     public BooleanSettingPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
     }
+
     public BooleanSettingPreference(Context context) {
         super(context);
     }
@@ -65,11 +60,7 @@ public class BooleanSettingPreference extends SwitchPreference implements Settin
         if (setting == null) {
             setting = SettingChange.findSetting(this, BooleanSetting.class);
         }
-        savesSetting = setting != null && isPersistent();
-        if (savesSetting) {
-            // Before attaching, which would read the value from the shared preferences.
-            setPersistent(false);
-        }
+        savesSetting = SettingChange.takeOverPersisting(this, setting);
 
         super.onAttachedToHierarchy(preferenceManager);
         updateFromSetting();
@@ -77,7 +68,7 @@ public class BooleanSettingPreference extends SwitchPreference implements Settin
 
     @Override
     protected boolean persistBoolean(boolean value) {
-        if (!savesSetting) {
+        if (!savesSetting || setting == null) {
             return super.persistBoolean(value);
         }
 

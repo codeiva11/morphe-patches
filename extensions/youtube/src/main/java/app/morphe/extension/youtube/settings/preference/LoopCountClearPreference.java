@@ -25,23 +25,8 @@ import app.morphe.extension.youtube.patches.LoopCountPatch;
 @SuppressWarnings({"unused", "deprecation"})
 public class LoopCountClearPreference extends Preference {
 
-    public LoopCountClearPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        init();
-    }
-
-    public LoopCountClearPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        init();
-    }
-
     public LoopCountClearPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-        init();
-    }
-
-    public LoopCountClearPreference(Context context) {
-        super(context);
         init();
     }
 
@@ -63,20 +48,16 @@ public class LoopCountClearPreference extends Preference {
     @Override
     protected void onClick() {
         try {
-            CustomDialog.create(getContext(),
-                    str("morphe_loop_count_clear_dialog_title"),
-                    str("morphe_loop_count_clear_dialog_message"),
-                    null,
-                    null,
-                    () -> {
+            new CustomDialog.Builder(getContext())
+                    .setTitle(str("morphe_loop_count_clear_dialog_title"))
+                    .setMessage(str("morphe_loop_count_clear_dialog_message"))
+                    .setOkButton(() -> {
                         LoopCountPatch.clearSavedLoopCounts();
                         updateSummary();
                         Utils.showToastShort(str("morphe_loop_count_clear_done"));
-                    },
-                    () -> { },
-                    null,
-                    null,
-                    true).first.show();
+                    })
+                    .setCancelButton()
+                    .show();
         } catch (WindowManager.BadTokenException ex) {
             Logger.printException(() -> "Could not show the clear loop counts dialog", ex);
         }

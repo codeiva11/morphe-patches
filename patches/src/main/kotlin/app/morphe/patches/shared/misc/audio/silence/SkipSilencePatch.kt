@@ -23,7 +23,7 @@ private const val EXTENSION_CLASS = "Lapp/morphe/extension/shared/patches/SkipSi
 internal fun skipSilencePatch(
     block: PatchDefinition.() -> Unit,
     targetCompatible: PatchDefinition.() -> Boolean = { true },
-    preferenceScreen: BasePreferenceScreen.Screen
+    preferenceScreen: BasePreferenceScreen.PreferenceContainer
 ) = patch(
     name = "Skip silence",
     description = "Adds an option to automatically skip silent pauses in audio playback."
@@ -33,7 +33,7 @@ internal fun skipSilencePatch(
     execute {
         // Older app versions use an older Media3 with a different silence skipping processor.
         if (!targetCompatible()) {
-            return@execute Logger.getLogger(this::class.java.name).warning(
+            return@execute Logger.getLogger(this::class.java.name).info(
                 "'Skip silence' does not support older legacy app targets."
             )
         }

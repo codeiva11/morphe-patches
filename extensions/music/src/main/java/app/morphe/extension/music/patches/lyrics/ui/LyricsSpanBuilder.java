@@ -17,7 +17,6 @@ import android.text.style.ForegroundColorSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.RelativeSizeSpan;
 
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
@@ -34,7 +33,7 @@ import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.ui.Dim;
 
 public final class LyricsSpanBuilder {
-    static final float TRANSLATION_RELATIVE_SIZE = 0.7f;
+    public static final float TRANSLATION_RELATIVE_SIZE = 0.7f;
     static final float MAIN_LINE_SPACING = 1.22f;
 
     /**
@@ -74,6 +73,27 @@ public final class LyricsSpanBuilder {
     record PresentedLine(BuildResult display, List<WordTiming> words, int originalStart) {
     }
 
+    /** Word offsets are measured from {@code originalStart}; formatting moves them with the text. */
+    @Nullable
+    private static List<WordTiming> mapWordOffsets(
+            @Nullable List<WordTiming> words, int originalStart,
+            LyricsTextFormatter.Result formatted, int base) {
+        if (words == null) {
+            return null;
+        }
+        List<WordTiming> mapped = new ArrayList<>(words.size());
+        for (WordTiming word : words) {
+            final int start = formatted.offset(word.start() + originalStart) - base;
+            final int end = formatted.offset(word.end() + originalStart) - base;
+            if (end > start) {
+                mapped.add(new WordTiming(start, end, word.startMs(), word.endMs(),
+                        word.romaji(), word.hasTrailingSpace(), word.ruby(),
+                        word.averaged(), word.wordGroup()));
+            }
+        }
+        return mapped;
+    }
+
     /**
      * Applies the lyrics text filters to a built line, and moves its spans and word offsets to
      * where they are in the filtered text.
@@ -96,17 +116,13 @@ public final class LyricsSpanBuilder {
             if (end > start) text.setSpan(span, start, end, raw.text().getSpanFlags(span));
         }
         final int base = formatted.offset(originalStart);
-        List<WordTiming> mapped = new ArrayList<>(words.size());
-        for (WordTiming word : words) {
-            final int start = formatted.offset(word.start() + originalStart) - base;
-            final int end = formatted.offset(word.end() + originalStart) - base;
-            if (end > start) mapped.add(new WordTiming(start, end, word.startMs(), word.endMs(),
-                    word.romaji(), word.hasTrailingSpace(), word.ruby(), word.averaged(), word.wordGroup()));
-        }
+        List<WordTiming> mapped = mapWordOffsets(words, originalStart, formatted, base);
+        List<WordTiming> mappedReading = mapWordOffsets(
+                raw.readingSpans(), originalStart, formatted, base);
         return new PresentedLine(new BuildResult(text, raw.unsungSpan(),
                 formatted.offset(raw.transStart()), formatted.offset(raw.transEnd()),
                 formatted.offset(raw.romaStart()), formatted.offset(raw.romaEnd()),
-                raw.readingSpans(), raw.smallRunHoldsWords(), raw.showSyllableRomanization(), base),
+                mappedReading, raw.smallRunHoldsWords(), raw.showSyllableRomanization(), base),
                 mapped, base);
     }
 
@@ -164,11 +180,6 @@ public final class LyricsSpanBuilder {
         return LyricsWordTimingCalc.computeWordTimings(lines, index, splitWordlessLine);
     }
 
-    static int usableHit(String text, int textLength, int offset, String token,
-                         boolean wordTrailingSpace) {
-        return LyricsWordTimingCalc.usableHit(text, textLength, offset, token, wordTrailingSpace);
-    }
-
     /**
      * Builds the displayed text for a line, adding the translation and reading (when shown) in a
      * smaller, dimmer style and coloring each word sung or unsung for the karaoke highlight.
@@ -182,7 +193,8 @@ public final class LyricsSpanBuilder {
                                      boolean perWordRomaji, List<LyricsLine> romanizedLines,
                                      List<String> translatedLines,
                                      OnlyModeState.Mode onlyMode, Paint basePaint,
-                                     boolean isRightAligned, boolean embeddedReading) {
+                                     boolean isRightAligned, boolean embeddedReading,
+                                     int baseColorOverride) {
         Paint.FontMetricsInt baseFm = new Paint.FontMetricsInt();
         basePaint.getFontMetricsInt(baseFm);
         String original = LyricsTextUtils.displayLineText(line);
@@ -247,7 +259,7 @@ public final class LyricsSpanBuilder {
                 applySpans(dual, Collections.emptyList(), 0, smallStart - 1,
                         smallIsRoma ? -1 : smallStart, smallIsRoma ? -1 : smallEnd,
                         smallIsRoma ? smallStart : -1, smallIsRoma ? smallEnd : -1,
-                        isRightAligned, centered, false);
+                        isRightAligned, centered, false, baseColorOverride);
             } else {
                 boolean isRtl = isRtlText(dual);
                 dual.setSpan(new AlignmentSpan.Standard(
@@ -286,7 +298,7 @@ public final class LyricsSpanBuilder {
         final boolean swap = Settings.LYRICS_SWAP_TRANS_ROMA.get();
         // The reading is drawn over each word when syllable romanization is active, so a
         // separate ruby line would repeat it. Only the line-level ruby goes here.
-        final String rubyText = showSyllableRomanization ? null : LyricsReadingCalc.wholeLineRuby(line);
+        String rubyText = showSyllableRomanization ? null : LyricsReadingCalc.wholeLineRuby(line);
         StringBuilder builder = new StringBuilder();
         int romaStart = -1;
         int romaEnd = -1;
@@ -322,7 +334,7 @@ public final class LyricsSpanBuilder {
             transEnd = builder.length();
         }
 
-        final List<WordTiming> activeTimings = showSyllableRomanization ? syllableRomanTimings : timings;
+        List<WordTiming> activeTimings = showSyllableRomanization ? syllableRomanTimings : timings;
         final boolean hasActiveWordTimings = line.hasWordTimings()
                 || (activeTimings != null && !activeTimings.isEmpty()
                 && !LyricsReadingCalc.isEntirelyAveraged(activeTimings));
@@ -330,11 +342,14 @@ public final class LyricsSpanBuilder {
         ForegroundColorSpan unsungSpan = applySpans(text,
                 activeTimings,
                 originalStart, originalEnd, romaStart, romaEnd, transStart, transEnd,
-                isRightAligned, centered, hasActiveWordTimings);
+                isRightAligned, centered, hasActiveWordTimings, baseColorOverride);
         final int splitOffset = (!swap && romaStart >= 0 && transStart > romaStart) ? transStart : -1;
         attachUniformSpacing(text, spacing, splitOffset);
         if (rubyStart >= 0 && rubyEnd > rubyStart) {
-            text.setSpan(new ForegroundColorSpan(LyricsColors.secondaryTextColor()),
+            int rubyColor = baseColorOverride != 0
+                    ? LyricsDuetColors.toSecondaryColor(baseColorOverride)
+                    : LyricsColors.secondaryTextColor();
+            text.setSpan(new ForegroundColorSpan(rubyColor),
                     rubyStart, rubyEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         return new BuildResult(text, unsungSpan, transStart, transEnd, romaStart, romaEnd,
@@ -366,11 +381,34 @@ public final class LyricsSpanBuilder {
                     @Nullable List<WordTiming> wordSpans, boolean wordsOnSmall) {
     }
 
+    /** Two lanes from {@link #dualLineFor}, split without losing per-line fallbacks. */
+    public record DualTracks(String main, @Nullable String secondary) {
+    }
+
+    /** Same per-line dual-mode content as {@link #dualLineFor}, returned as separate lanes. */
+    public static DualTracks dualTracksFor(LyricsLine line, int index, @Nullable String translation,
+                                           String original, @Nullable List<LyricsLine> romanizedLines,
+                                           boolean swap) {
+        DualLine dual = dualLineFor(line, null, index, translation, original, romanizedLines, swap);
+        if (dual.smallStart() < 0) {
+            return new DualTracks(dual.text(), null);
+        }
+        String main = dual.text().substring(0, dual.smallStart() - 1);
+        String secondary = dual.text().substring(dual.smallStart(), dual.smallEnd());
+        return new DualTracks(main, secondary);
+    }
+
     /** Both only-flags standing, so the original goes and the two swap-aware sides take over. */
-    @NonNull
     static DualLine dualLineFor(LyricsLine line, @Nullable List<WordTiming> lineTimings, int index,
                                 @Nullable String translation, String original,
                                 @Nullable List<LyricsLine> romanizedLines) {
+        return dualLineFor(line, lineTimings, index, translation, original, romanizedLines,
+                Settings.LYRICS_SWAP_TRANS_ROMA.get());
+    }
+
+    private static DualLine dualLineFor(LyricsLine line, @Nullable List<WordTiming> lineTimings, int index,
+                                        @Nullable String translation, String original,
+                                        @Nullable List<LyricsLine> romanizedLines, boolean swap) {
         LyricsReadingCalc.Romanized roma = LyricsReadingCalc.romanizedWithTimings(
                 line, index, romanizedLines, lineTimings);
         String romanization = roma.text();
@@ -379,7 +417,6 @@ public final class LyricsSpanBuilder {
         // The main slot is what the reading would have held, so a line whose reading never arrived keeps
         // the original rather than a hole, and the translation, spoken as a whole and lighting nothing,
         // steps down to the small run instead of taking a line it could never light.
-        final boolean swap = Settings.LYRICS_SWAP_TRANS_ROMA.get();
         String small;
         if (translation != null && romanization != null) {
             mainIsRoma = !swap;
@@ -456,18 +493,20 @@ public final class LyricsSpanBuilder {
     private static ForegroundColorSpan applySpans(SpannableString text, List<WordTiming> timings,
                                                   int originalStart, int originalEnd,
                                                   int romaStart, int romaEnd, int transStart, int transEnd,
-                                                  boolean isRightAligned, boolean centered, boolean applyKaraoke) {
+                                                  boolean isRightAligned, boolean centered, boolean applyKaraoke,
+                                                  int baseColorOverride) {
+        final int lineRgb = (baseColorOverride != 0 ? baseColorOverride : LyricsColors.lineTextColor()) | 0xFF000000;
         ForegroundColorSpan unsungSpan = null;
         if (romaStart >= 0 && romaEnd > romaStart) {
             text.setSpan(new RelativeSizeSpan(TRANSLATION_RELATIVE_SIZE), romaStart, romaEnd,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            text.setSpan(new ForegroundColorSpan(LyricsColors.lineTextColor() | 0xFF000000),
+            text.setSpan(new ForegroundColorSpan(lineRgb),
                     romaStart, romaEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         if (transStart >= 0 && transEnd > transStart) {
             text.setSpan(new RelativeSizeSpan(TRANSLATION_RELATIVE_SIZE), transStart, transEnd,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            text.setSpan(new ForegroundColorSpan(LyricsColors.lineTextColor() | 0xFF000000),
+            text.setSpan(new ForegroundColorSpan(lineRgb),
                     transStart, transEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
 
@@ -475,7 +514,9 @@ public final class LyricsSpanBuilder {
         // its source has nothing real to sweep through. Synthesised timings still fill the word
         // spans for snap alignment and romanization, but they must not drive the highlight.
         if (Settings.LYRICS_WORD_SYNC.get() && !timings.isEmpty() && applyKaraoke) {
-            int unsung = LyricsColors.unsungWordColor() | 0xFF000000;
+            int unsung = baseColorOverride != 0
+                    ? lineRgb
+                    : (LyricsColors.unsungWordColor() | 0xFF000000);
             unsungSpan = new ForegroundColorSpan(unsung);
             text.setSpan(unsungSpan, originalStart, originalEnd,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);

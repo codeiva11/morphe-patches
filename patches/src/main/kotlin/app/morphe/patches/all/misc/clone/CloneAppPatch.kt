@@ -104,8 +104,8 @@ internal fun fixPackageName(packageName: String): String {
 private fun Char.isAsciiLetter() = this in 'a'..'z' || this in 'A'..'Z'
 
 /**
- * @return The package name option value. If the user provided package name is not valid,
- *         it is fixed, a warning is logged, and the option is updated to the fixed name.
+ * @return The package name option value. If the user provided package name is not valid, it is fixed,
+ *         a warning is logged, and the option is updated to the fixed name.
  */
 private fun getPackageNameOptionValue(): String {
     val packageName = packageNameOption.value!!
@@ -138,6 +138,16 @@ fun setOrGetFallbackPackageName(fallbackPackageName: String): String {
     } else {
         packageName
     }
+}
+
+/**
+ * Changes the package name to use, for a patch that only works with certain package names.
+ * Must be called when the patch executes, because other patches use the package name when they finalize.
+ *
+ * @param packageName A valid package name.
+ */
+internal fun setPackageName(packageName: String) {
+    packageNameOption.value = packageName
 }
 
 /**
@@ -188,7 +198,9 @@ val cloneAppPatch = patch(
         default = "Default",
         values = mapOf("Default" to "Default"),
         title = "Package name",
-        description = "Package name to use for the cloned app.",
+        description = "Package name to use for the cloned app. For YouTube and YouTube Music, " +
+                "\"MicroG support\" adds \"app.morphe.\" to the start if the name does not have it, " +
+                "unless it is the original package name of the app.",
         required = true,
     ) {
         // Invalid package names are fixed during patching. Only reject names with no usable text.
@@ -266,22 +278,39 @@ val cloneAppPatch = patch(
 
         val applyUpdatePermissions : Boolean
         val applyUpdateProviders : Boolean
+        // Declare each provider under both its original and its new authority.
+        val keepOriginalAuthorities : Boolean
 
         // Override user options with known working values for specific apps.
         when (packageName) {
             PACKAGE_NAME_REDDIT -> {
                 applyUpdatePermissions = true
                 applyUpdateProviders = true
+                keepOriginalAuthorities = false
+            }
+            "com.google.android.apps.photos" -> {
+                // The photo editor saves through an authority built from getPackageName(),
+                // while other code hard-codes the original authorities, so both must resolve.
+                applyUpdatePermissions = false
+                applyUpdateProviders = true
+                keepOriginalAuthorities = true
+
+                Logger.getLogger(this::class.java.name).warning(
+                    "Cloned Google Photos still declares the original provider authorities " +
+                            "and cannot be installed alongside the original app."
+                )
             }
             "com.google.android.youtube", "com.google.android.apps.youtube.music",
-            "com.google.android.apps.photos", "com.google.android.apps.magazines" -> {
-                // Permissions and providers are updated by "GmsCore support" patch
+            "com.google.android.apps.magazines" -> {
+                // Permissions and providers are updated by "MicroG support" patch
                 applyUpdatePermissions = false
                 applyUpdateProviders = false
+                keepOriginalAuthorities = false
             }
             else -> {
                 applyUpdatePermissions = updatePermissionsOption.value!!
                 applyUpdateProviders = updateProvidersOption.value!!
+                keepOriginalAuthorities = false
             }
         }
 
@@ -311,16 +340,19 @@ val cloneAppPatch = patch(
             if (applyUpdateProviders) {
                 for (provider in manifest.elements("provider")) {
                     val authorities = provider.attribute("android:authorities").orEmpty().split(';')
-                    val newAuthorities = authorities.map {
-                        when {
-                            it.startsWith("$packageName.") -> it.replaceFirst(packageName, newPackageName)
-                            it.startsWith('@') -> {
-                                providerStringResources.add(it.removePrefix("@string/"))
-                                it
+                    val newAuthorities = authorities.flatMap { authority ->
+                        val renamed = when {
+                            authority.startsWith("$packageName.") -> authority.replaceFirst(packageName, newPackageName)
+                            authority.startsWith('@') -> {
+                                // Renaming the string would drop the original authority. Code that
+                                // reads the string still gets the same value as the manifest.
+                                if (!keepOriginalAuthorities) providerStringResources.add(authority.removePrefix("@string/"))
+                                authority
                             }
-                            else -> "${newPackageName}_$it"
+                            else -> "${newPackageName}_$authority"
                         }
-                    }
+                        if (keepOriginalAuthorities) listOf(authority, renamed) else listOf(renamed)
+                    }.distinct()
                     provider.setAttribute("android:authorities", newAuthorities.joinToString(";"))
                 }
             }

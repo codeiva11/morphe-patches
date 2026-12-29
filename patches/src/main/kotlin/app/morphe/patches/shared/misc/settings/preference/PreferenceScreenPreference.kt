@@ -1,6 +1,5 @@
 package app.morphe.patches.shared.misc.settings.preference
 
-import app.morphe.patches.util.resource.BaseResource
 import app.morphe.patcher.xml.XmlElement
 
 /**
@@ -15,6 +14,7 @@ import app.morphe.patcher.xml.XmlElement
  *                then the key parameter will be modified to include the sort type.
  * @param tag The tag or full class name of the preference.
  * @param preferences The preferences in this screen.
+ * @param dependency The key of a switch that must be on for this screen to be enabled.
  */
 @Suppress("MemberVisibilityCanBePrivate")
 open class PreferenceScreenPreference(
@@ -33,11 +33,12 @@ open class PreferenceScreenPreference(
     // or adding new attributes to the attrs.xml file.
     // Since the key value is not currently used by the extensions,
     // for now it's much simpler to modify the key to include the sort parameter.
-) : BasePreference(sorting.appendSortType(key), titleKey, summaryKey, icon, iconBold, layout, tag) {
-    override fun serialize(parent: XmlElement, index: Int, resourceCallback: (BaseResource) -> Unit) =
-        super.serialize(parent, index, resourceCallback).apply {
+    dependency: String? = null,
+) : BasePreference(sorting.appendSortType(key), titleKey, summaryKey, icon, iconBold, layout, tag, dependency) {
+    override fun serialize(parent: XmlElement, index: Int) =
+        super.serialize(parent, index).apply {
             preferences.forEach {
-                it.serialize(this, children.size, resourceCallback)
+                it.serialize(this, children.size)
             }
         }
 

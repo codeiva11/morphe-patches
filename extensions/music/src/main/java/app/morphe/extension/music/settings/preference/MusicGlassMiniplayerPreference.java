@@ -45,10 +45,10 @@ public class MusicGlassMiniplayerPreference extends SeekBarsPreviewPreference {
     };
 
     private static final String[] TITLES = {
-            "morphe_music_miniplayer_glass_corner_radius_title",
+            "morphe_corner_radius_title",
             "morphe_music_miniplayer_glass_artwork_padding_title",
-            "morphe_music_miniplayer_glass_rim_title",
-            "morphe_music_miniplayer_glass_opacity_title"
+            "morphe_music_rim_brightness_title",
+            "morphe_music_opacity_title"
     };
 
     private static final int INDEX_CORNER_RADIUS = 0;
@@ -154,16 +154,7 @@ public class MusicGlassMiniplayerPreference extends SeekBarsPreviewPreference {
             final float height = getHeight();
             final float corner = Dim.dp12;
 
-            // The screen, with content behind the miniplayer.
-            rect.set(0, 0, width, height);
-            paint.setColor(dark ? Color.rgb(24, 24, 24) : Color.rgb(236, 236, 236));
-            canvas.drawRoundRect(rect, corner, corner, paint);
-            paint.setColor(dark ? Color.rgb(70, 90, 130) : Color.rgb(150, 180, 230));
-            rect.set(width * 0.06f, height * 0.12f, width * 0.55f, height * 0.92f);
-            canvas.drawRoundRect(rect, corner, corner, paint);
-            paint.setColor(dark ? Color.rgb(130, 70, 70) : Color.rgb(240, 170, 160));
-            rect.set(width * 0.6f, height * 0.12f, width * 0.94f, height * 0.92f);
-            canvas.drawRoundRect(rect, corner, corner, paint);
+            drawPreviewScreen(canvas, paint, rect, width, height, 0.92f);
 
             final int top = Math.round((height - CARD_HEIGHT) / 2);
             card.set(MARGIN, top, Math.round(width) - MARGIN, top + CARD_HEIGHT);

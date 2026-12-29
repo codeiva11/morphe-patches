@@ -17,15 +17,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.GZIPInputStream;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.utils.HashUtils;
 
 /**
  * Downloads, decompresses, and packs the lightweight (~17 MB) Kuromoji IPADIC morphological
@@ -77,14 +74,8 @@ public final class KuromojiDictStore {
             "e9842ac062646d8da0e6728483eaeed58ee5518d2b6313d393c4fa4c16e84dbd"  // unk_invoke.dat
     };
 
-    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "lyrics-kuromoji-dict");
-        thread.setDaemon(true);
-        return thread;
-    });
-
-    private static final AtomicBoolean RUNNING = new AtomicBoolean();
-    private static final RomanizationDictionary.Channel CHANNEL = new RomanizationDictionary.Channel();
+    private static final DictionaryBuild BUILD = new DictionaryBuild("lyrics-kuromoji-dict", "Kuromoji dictionary build failed");
+    private static final RomanizationDictionary.Channel CHANNEL = BUILD.channel;
 
     @Nullable
     private static volatile KuromojiTokenizer cachedTokenizer;
@@ -126,22 +117,7 @@ public final class KuromojiDictStore {
             listener.onReady(ready.dictionary().size());
             return;
         }
-        CHANNEL.attach(listener, RUNNING.get());
-        if (!RUNNING.compareAndSet(false, true)) {
-            return;
-        }
-
-        WORKER.execute(() -> {
-            try {
-                build();
-            } catch (Exception ex) {
-                Logger.printDebug(() -> "Kuromoji dictionary build failed", ex);
-                CHANNEL.onFailed();
-            } finally {
-                RUNNING.set(false);
-                CHANNEL.detach();
-            }
-        });
+        BUILD.start(listener, KuromojiDictStore::build);
     }
 
     /** Returns the ready {@link KuromojiTokenizer}, opening the memory-mapped file on first use. */
@@ -176,16 +152,13 @@ public final class KuromojiDictStore {
     }
 
     private static void build() throws IOException {
-        File directory = RomanizationDictionary.directory();
-        if (directory == null) {
-            throw new IOException("no cache directory");
-        }
+        File directory = RomanizationDictionary.requireDirectory();
         File target = packedFile();
         if (target == null) {
             throw new IOException("no target file");
         }
 
-        File built = new File(target.getPath() + ".building");
+        File built = RomanizationDictionary.buildingFile(target);
         Utils.deleteQuietly(built);
 
         File[] rawFiles = new File[FILES.length];
@@ -203,6 +176,7 @@ public final class KuromojiDictStore {
                 try {
                     decompressToFile(archive, rawFile, RAW_SHA256[i]);
                 } catch (IOException corruptEx) {
+                    Logger.printInfo(() -> "Downloading corrupt archive again: " + fileName, corruptEx);
                     // Re-download from fallback mirror if cached partial/corrupt archive failed gunzip or checksum.
                     Utils.deleteQuietly(archive);
                     Utils.deleteQuietly(rawFile);
@@ -254,7 +228,7 @@ public final class KuromojiDictStore {
      */
     static void decompressToFile(File srcArchive, File destRaw, @Nullable String expectedSha256)
             throws IOException {
-        MessageDigest digest = expectedSha256 != null ? sha256Digest() : null;
+        MessageDigest digest = expectedSha256 != null ? HashUtils.getDigest(HashUtils.SHA_256) : null;
         try (BufferedInputStream bis = new BufferedInputStream(new FileInputStream(srcArchive), 1 << 15)) {
             bis.mark(4);
             int b0 = bis.read();
@@ -275,29 +249,12 @@ public final class KuromojiDictStore {
             }
         }
         if (digest != null) {
-            String actualHex = toHex(digest.digest());
+            String actualHex = HashUtils.toHex(digest.digest());
             if (!actualHex.equals(expectedSha256.toLowerCase(Locale.ROOT))) {
                 Utils.deleteQuietly(destRaw);
                 throw new IOException("SHA-256 mismatch for " + destRaw.getName());
             }
         }
-    }
-
-    private static MessageDigest sha256Digest() throws IOException {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException ex) {
-            throw new IOException("SHA-256 unavailable", ex);
-        }
-    }
-
-    private static String toHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
-            sb.append(Character.forDigit(b & 0xF, 16));
-        }
-        return sb.toString();
     }
 
     static String displayName(String fileName) {

@@ -7,7 +7,7 @@
 
 package app.morphe.patches.reddit.layout.videosforyou
 
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.patch.patch
 import app.morphe.patches.reddit.misc.settings.settingsPatch
 import app.morphe.patches.reddit.misc.version.is_2026_40_0_or_greater
@@ -31,12 +31,12 @@ val hideVideosForYouShelfPatch = patch(
 
     execute {
         if (!is_2026_40_0_or_greater) {
-            return@execute Logger.getLogger(this::class.java.name).warning(
+            return@execute Logger.getLogger(this::class.java.name).info(
                 "'Hide Videos for you shelf' requires Reddit 2026.40.0+"
             )
         }
 
-        VideoCarouselSectionComposeMethodFingerprint.method.addInstructionsWithLabels(
+        VideoCarouselSectionComposeMethodFingerprint.method.addInstructions(
             0,
             """
                 invoke-static { }, $EXTENSION_CLASS->hideVideosForYouShelf()Z

@@ -10,8 +10,13 @@ package app.morphe.extension.music.patches.lyrics;
 import androidx.annotation.Nullable;
 
 import app.morphe.extension.music.patches.components.MusicActionButtonsFilter;
+import app.morphe.extension.music.patches.lyrics.ui.PlayerLiveLyricsView;
 import app.morphe.extension.music.settings.Settings;
+import app.morphe.extension.music.shared.CommandResolvers;
+import app.morphe.extension.music.shared.CommandResolvers.CommandResolver;
+import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.innertube.MusicVideoActionBarElementOuterClass.ActionBarButtonCommand;
 import app.morphe.extension.shared.innertube.MusicVideoActionBarElementOuterClass.ActionBarButtonState;
 import app.morphe.extension.shared.innertube.MusicVideoActionBarElementOuterClass.ActionBarButtonViewModel;
@@ -40,7 +45,7 @@ public final class LyricsButtonPatch {
 
     private static final ByteArrayFilterGroup VIDEO_ACTION_BAR_TEMPLATE = new ByteArrayFilterGroup(
             null,
-            "video_action_bar.eml"
+            "video_action_bar.e"
     );
 
     /** The lyrics engagement panel, which the Lyrics button opens when the track has lyrics. */
@@ -50,7 +55,67 @@ public final class LyricsButtonPatch {
     private static final String LYRICS_PANEL_BACKGROUND_COLOR_ENTITY_KEY =
             "EjtZVE1fV0FUQ0hfUEFHRV9FTkdBR0VNRU5UX1BBTkVMX0JBQ0tHUk9VTkRfQ09MT1JfRU5USVRZX0tFWSD9AygB";
 
+    /**
+     * Command of the Lyrics button, so the lyrics panel can be opened when the button is
+     * scrolled off-screen and its view is not mounted.
+     */
+    @Nullable
+    private static volatile byte[] lyricsPanelCommand;
+    /** Video id the command was captured for. */
+    @Nullable
+    private static volatile String lyricsPanelCommandVideoId;
+
+    @Nullable
+    private static volatile String lyricsButtonTitle;
+
     private LyricsButtonPatch() {
+    }
+
+    private static void captureLyricsPanelCommand(ActionBarButtonCommand command) {
+        lyricsPanelCommand = command.getInnertubeCommand().toByteArray();
+        lyricsPanelCommandVideoId = VideoInformation.getVideoId();
+        if (PlayerLiveLyricsView.isLiveLyricsEnabled()) {
+            PlayerLiveLyricsView.refreshLaunchAvailability();
+        }
+    }
+
+    /**
+     * @return Whether the Lyrics button command of the current video can be resolved.
+     */
+    public static boolean canOpenLyricsPanel() {
+        String commandVideoId = lyricsPanelCommandVideoId;
+        if (lyricsPanelCommand == null || commandVideoId == null || commandVideoId.isEmpty()
+                || !commandVideoId.equals(VideoInformation.getVideoId())) {
+            return false;
+        }
+        return !CommandResolvers.getCommandResolvers().isEmpty();
+    }
+
+    /**
+     * Opens the lyrics panel with the command of the Lyrics button.
+     *
+     * @return False if there is no command for the current video.
+     */
+    public static boolean openLyricsPanel() {
+        if (!canOpenLyricsPanel()) return false;
+        byte[] command = lyricsPanelCommand;
+        Utils.runOnMainThreadNowOrLater(() -> {
+            // Only the resolver of the current activity handles the lyrics panel command.
+            // Resolvers without it only log that the command was not resolved.
+            for (CommandResolver resolver : CommandResolvers.getCommandResolvers()) {
+                try {
+                    resolver.patch_resolveCommand(command);
+                } catch (Exception ex) {
+                    Logger.printException(() -> "openLyricsPanel failure", ex);
+                }
+            }
+        });
+        return true;
+    }
+
+    @Nullable
+    public static String getLyricsButtonTitle() {
+        return lyricsButtonTitle;
     }
 
     /**
@@ -74,19 +139,27 @@ public final class LyricsButtonPatch {
             var model = component.getModel();
             VideoActionBarModel actionBar = model.getVideoActionBarModel();
 
+            String foundTitle = null;
             for (int i = 0, count = actionBar.getButtonsCount(); i < count; i++) {
                 VideoActionBarButton button = actionBar.getButtons(i);
                 var holder = button.getButtonViewModel();
                 ActionBarButtonViewModel viewModel = holder.getButtonViewModel();
-                if (viewModel.getState() != ActionBarButtonState.BUTTON_STATE_DISABLED
-                        || !viewModel.getIconName().contains(MusicActionButtonsFilter.LYRICS_ICON)) {
+                if (!viewModel.getIconName().contains(MusicActionButtonsFilter.LYRICS_ICON)) {
                     continue;
+                }
+                foundTitle = viewModel.getTitle();
+                if (viewModel.getState() != ActionBarButtonState.BUTTON_STATE_DISABLED) {
+                    captureLyricsPanelCommand(viewModel.hasOnTap()
+                            && viewModel.getOnTap().hasInnertubeCommand()
+                            ? viewModel.getOnTap() : showLyricsPanelCommand(foundTitle));
+                    break;
                 }
 
                 Logger.printDebug(() -> "Enabling Lyrics button");
+                ActionBarButtonCommand enabledCommand = showLyricsPanelCommand(foundTitle);
                 ActionBarButtonViewModel enabledViewModel = viewModel.toBuilder()
                         .setState(ActionBarButtonState.BUTTON_STATE_ACTIVE)
-                        .setOnTap(showLyricsPanelCommand(viewModel.getTitle()))
+                        .setOnTap(enabledCommand)
                         .clearOnDisabledTap()
                         .build();
                 VideoActionBarButton enabledButton = button.toBuilder().setButtonViewModel(
@@ -100,9 +173,14 @@ public final class LyricsButtonPatch {
                         .removeButtons(i)
                         .addButtons(lyricsIndex, enabledButton);
 
+                lyricsButtonTitle = foundTitle;
+                captureLyricsPanelCommand(enabledCommand);
                 return element.toBuilder().setType(type.toBuilder().setComponentType(
                         component.toBuilder().setModel(model.toBuilder().setVideoActionBarModel(newActionBar)))
                 ).build().toByteArray();
+            }
+            if (foundTitle != null && !foundTitle.isEmpty()) {
+                lyricsButtonTitle = foundTitle;
             }
         } catch (Exception ex) {
             Logger.printException(() -> "enableLyricsButton failure", ex);

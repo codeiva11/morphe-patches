@@ -116,6 +116,9 @@ class QueueRuntimeBoundaryTest {
         withFixture("firstQueueCurrentVideo")
 
     @Test
+    fun `overlay adds the playing video or playlist in place once`() = withFixture("overlayQueueCurrentVideo")
+
+    @Test
     fun `failed in-place attachment preserves the old playlist and playback`() = withFixture("playlistHandoffFailed")
 
     @Test
@@ -222,9 +225,10 @@ class QueueRuntimeBoundaryTest {
             .first { File(it, "extensions/youtube/src/main/proto").isDirectory }
         val classes = File(root,
             "extensions/youtube/build/intermediates/javac/release/compileReleaseJavaWithJavac/classes")
-        // The queue protos are generated in the shared module.
-        val sharedClasses = File(root,
-            "extensions/shared-youtube/library/build/intermediates/javac/release/compileReleaseJavaWithJavac/classes")
+        // The queue protos are generated in the shared-youtube module.
+        val sharedClasses = listOf("shared", "shared-youtube").map { module ->
+            File(root, "extensions/$module/library/build/intermediates/javac/release/compileReleaseJavaWithJavac/classes")
+        }
         val protobuf = File(GeneratedMessageLite::class.java.protectionDomain.codeSource.location.toURI())
         val output = createTempDirectory("playlist-queue-runtime").toFile()
         // Only external settings/UI/scheduling boundaries are replaced. Queue state,
@@ -487,7 +491,7 @@ class QueueRuntimeBoundaryTest {
                     public static void releaseInlinePlaybackBlock(int token) {
                         if (token != 0 && token == activeBlock) { activeBlock = 0; releases++; }
                     }
-                    public static void openVideoIntent(String value, boolean dismiss) {
+                    public static boolean openUrl(String value, boolean dismiss) {
                         if (dismiss) {
                             throw new AssertionError("Queue startup must not dismiss a replacement player");
                         }
@@ -498,6 +502,7 @@ class QueueRuntimeBoundaryTest {
                             throw new IllegalStateException("Watch dispatch failed");
                         }
                         opens++; url = value;
+                        return true;
                     }
                 }
             """,
@@ -662,7 +667,9 @@ class QueueRuntimeBoundaryTest {
                 package app.morphe.extension.youtube.patches.queue;
                 public class QueueFullscreenActions {
                     public static int refreshes;
+                    public static int panelOpens;
                     static void refresh() { refreshes++; }
+                    public static void openPlaylistPanel() { panelOpens++; }
                 }
             """
         ).map { (name, source) -> File(output, "$name.java").apply { writeText(source.trimIndent()) } }
@@ -1028,7 +1035,13 @@ class QueueRuntimeBoundaryTest {
                     public static void playlistNextHandoff() throws Exception { verifyPlaylistHandoff(false, false); }
                     public static void playlistMixHandoff() throws Exception { verifyPlaylistHandoff(true, true); }
                     public static void firstQueueCurrentVideo() throws Exception {
-                        for (String playlist : List.of("", "PL-account", "RD-mix")) {
+                        verifyFirstQueueCurrentVideo(false);
+                    }
+                    public static void overlayQueueCurrentVideo() throws Exception {
+                        verifyFirstQueueCurrentVideo(true);
+                    }
+                    static void verifyFirstQueueCurrentVideo(boolean isOverlay) throws Exception {
+                        for (String playlist : List.of("", "PL-account", "WL", "LL", "RD-mix")) {
                             var controller = new Controller(new Playback());
                             controller.playlist = playlist;
                             controller.playingPanel = playlist.isEmpty() ? null : ordinaryWindow(playlist);
@@ -1039,7 +1052,13 @@ class QueueRuntimeBoundaryTest {
                             field("observingPlayer").setBoolean(null, true);
                             app.morphe.extension.youtube.shared.PlayerType.current =
                                 app.morphe.extension.youtube.shared.PlayerType.WATCH_WHILE_MINIMIZED;
-                            require(AddToQueuePatch.flyoutButtonClickLogic("QUEUE_PLAY_NEXT", "abcdefghijk"), "Create Native queue");
+                            QueueFullscreenActions.panelOpens = 0;
+                            if (isOverlay) {
+                                NativePlaylistQueuePatch.openOverlayQueue();
+                                require(QueueFullscreenActions.panelOpens == 0, "The overlay must queue in place before a queue exists");
+                            } else {
+                                require(AddToQueuePatch.flyoutButtonClickLogic("QUEUE_PLAY_NEXT", "abcdefghijk"), "Create Native queue");
+                            }
                             Utils.drainBackground(); Utils.drain();
                             var queue = (PlaylistQueue) field("queue").get(null);
                             int originalSize = playlist.isEmpty() ? 1 : 3;
@@ -1047,10 +1066,17 @@ class QueueRuntimeBoundaryTest {
                                     && queue.currentEntry().videoId().equals("abcdefghijk")
                                     && LoadVideoPatch.opens == 0 && LoadVideoPatch.dismissals == 0,
                                 "Starting from the playing video must contain it once and preserve its player");
-                            AddToQueuePatch.flyoutButtonClickLogic("QUEUE_PLAY_NEXT", "abcdefghijk");
-                            queue = (PlaylistQueue) field("queue").get(null);
-                            require(queue.entries().size() == originalSize + 1 && queue.selectedIndex() == 0,
-                                "Adding the same video again to an existing queue remains an intentional duplicate");
+                            if (isOverlay) {
+                                NativePlaylistQueuePatch.openOverlayQueue();
+                                queue = (PlaylistQueue) field("queue").get(null);
+                                require(QueueFullscreenActions.panelOpens == 1 && queue.entries().size() == originalSize,
+                                    "The overlay opens the existing queue without adding a duplicate");
+                            } else {
+                                AddToQueuePatch.flyoutButtonClickLogic("QUEUE_PLAY_NEXT", "abcdefghijk");
+                                queue = (PlaylistQueue) field("queue").get(null);
+                                require(queue.entries().size() == originalSize + 1 && queue.selectedIndex() == 0,
+                                    "Adding the same video again to an existing queue remains an intentional duplicate");
+                            }
                             call("releaseNativeQueue");
                         }
                     }
@@ -2569,9 +2595,9 @@ class QueueRuntimeBoundaryTest {
         try {
             assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
                 "--release", "17", "-classpath",
-                "${classes.path}${File.pathSeparator}${sharedClasses.path}${File.pathSeparator}${protobuf.path}",
+                (listOf(classes) + sharedClasses + protobuf).joinToString(File.pathSeparator) { it.path },
                 "-d", output.path, *stubs.map { it.path }.toTypedArray(), queuePatch.path, fixture.path))
-            URLClassLoader(arrayOf(output.toURI().toURL(), classes.toURI().toURL(), sharedClasses.toURI().toURL()),
+            URLClassLoader((listOf(output, classes) + sharedClasses).map { it.toURI().toURL() }.toTypedArray(),
                 GeneratedMessageLite::class.java.classLoader).use { loader ->
                 val runtime = loader.loadClass("app.morphe.extension.youtube.patches.queue.RuntimeFixture")
                 // Existing paging scenarios exercise scroll loading; window scenarios use the default mode.

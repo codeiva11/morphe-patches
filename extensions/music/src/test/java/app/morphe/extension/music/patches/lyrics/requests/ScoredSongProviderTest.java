@@ -12,7 +12,6 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import androidx.annotation.NonNull;
 
 import org.junit.Test;
 
@@ -38,7 +37,6 @@ public class ScoredSongProviderTest {
             this.songs = songs;
         }
 
-        @NonNull
         @Override
         protected List<ScoredSong> fetchScoredSongs(TrackInfo track) {
             return songs;
@@ -58,7 +56,7 @@ public class ScoredSongProviderTest {
         return LyricsFixtures.synced(LyricsFixtures.line(1000, text));
     }
 
-    // ── fetch ──
+    // -- fetch --
 
     @Test
     public void fetchWithNonEmptyCandidatesReturnsFetchResult() throws Exception {
@@ -86,8 +84,8 @@ public class ScoredSongProviderTest {
         Lyrics first = sampleLyrics("First");
         Lyrics second = sampleLyrics("Second");
         List<ScoredSong> songs = List.of(
-                new ScoredSong(10, first, "First", "ArtistA", 180),
-                new ScoredSong(5, second, "Second", "ArtistB", 200));
+                new ScoredSong(5, second, "Second", "ArtistB", 200),
+                new ScoredSong(10, first, "First", "ArtistA", 180));
         TestScoredSongProvider provider = new TestScoredSongProvider(songs);
 
         FetchResult result = provider.fetch(track());
@@ -107,15 +105,15 @@ public class ScoredSongProviderTest {
         assertNull(provider.fetch(track()));
     }
 
-    // ── fetchCandidates ──
+    // -- fetchCandidates --
 
     @Test
     public void fetchCandidatesReturnsScoredLyricsList() throws Exception {
         Lyrics first = sampleLyrics("First");
         Lyrics second = sampleLyrics("Second");
         List<ScoredSong> songs = List.of(
-                new ScoredSong(8, first, "First", "A", 180),
-                new ScoredSong(5, second, "Second", "B", 200));
+                new ScoredSong(5, second, "Second", "B", 200),
+                new ScoredSong(8, first, "First", "A", 180));
         TestScoredSongProvider provider = new TestScoredSongProvider(songs);
 
         List<Lyrics.ScoredLyrics> candidates = provider.fetchCandidates(track());
@@ -133,7 +131,7 @@ public class ScoredSongProviderTest {
         assertTrue(candidates.isEmpty());
     }
 
-    // ── hasCandidates ──
+    // -- hasCandidates --
 
     @Test
     public void hasCandidatesAlwaysTrue() {
@@ -146,7 +144,7 @@ public class ScoredSongProviderTest {
         assertTrue(nonEmptyProvider.hasCandidates());
     }
 
-    // ── ScoredSong record fields ──
+    // -- ScoredSong record fields --
 
     @Test
     public void scoredSongRecordFields() {
@@ -180,7 +178,7 @@ public class ScoredSongProviderTest {
         assertEquals(0L, song.durationSec());
     }
 
-    // ── fetch preserves queried variant ──
+    // -- fetch preserves queried variant --
 
     @Test
     public void fetchPassesTrackAsQueriedVariant() throws Exception {
@@ -195,7 +193,7 @@ public class ScoredSongProviderTest {
         assertEquals(track, result.queriedVariant());
     }
 
-    // ── multiple candidates ordering ──
+    // -- multiple candidates ordering --
 
     @Test
     public void fetchCandidatesPreservesOrder() throws Exception {

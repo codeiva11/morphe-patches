@@ -9,7 +9,6 @@ package app.morphe.patches.shared.misc.proto
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
-import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.Patch
 import app.morphe.patcher.patch.PatchDefinition
@@ -28,6 +27,7 @@ private const val EXTENSION_CLASS =
 
 private const val ELEMENT_PROTO_PARSER_INSERT_INDEX_STEP = 2
 private var elementprotoParserInsertIndex = ELEMENT_PROTO_PARSER_INSERT_INDEX_STEP
+private var elementProtoParserFirstHookIndex = ELEMENT_PROTO_PARSER_INSERT_INDEX_STEP
 private lateinit var elementProtoParserMethodRef: WeakReference<MutableMethod>
 
 /**
@@ -87,7 +87,7 @@ internal fun createElementProtoParserHookPatch(
                     // The element converter parses each element for the RenderNext check, and the
                     // converted element parses it again right after. The element hooks are inserted
                     // between these instructions.
-                    addInstructionsWithLabels(
+                    addInstructions(
                         elementprotoParserInsertIndex,
                         """
                             invoke-static { p0 }, $EXTENSION_CLASS->getHookedElement([B)[B
@@ -103,13 +103,15 @@ internal fun createElementProtoParserHookPatch(
                         getReference<MethodReference>()?.name == "setHookedElement"
                     }
 
-                    elementConverterFingerprint(RenderNextEnablementCheckFingerprint.method).let { converter ->
+                    ElementConverterFingerprint.let { converter ->
                         converter.method.addInstruction(
                             converter.instructionMatches.first().index,
                             "invoke-static { }, $EXTENSION_CLASS->onRenderNextCheck()V"
                         )
                     }
                 }
+
+                elementProtoParserFirstHookIndex = elementprotoParserInsertIndex
 
                 if (readsResourcesWithParser()) {
                     // When a server flag is on, the inline resources of the responses are read with
@@ -131,11 +133,16 @@ internal fun createElementProtoParserHookPatch(
     }
 }
 
+/**
+ * @param beforeOtherHooks Whether the hook runs before the element hooks that were added before it,
+ *                         such as a hook that removes elements before another hook converts them.
+ */
 fun hookElement(
-    methodDescriptor: String
+    methodDescriptor: String,
+    beforeOtherHooks: Boolean = false
 ) {
     elementProtoParserMethodRef.get()!!.addInstructions(
-        elementprotoParserInsertIndex,
+        if (beforeOtherHooks) elementProtoParserFirstHookIndex else elementprotoParserInsertIndex,
         """
             invoke-static { p0 }, $methodDescriptor([B)[B
             move-result-object p0

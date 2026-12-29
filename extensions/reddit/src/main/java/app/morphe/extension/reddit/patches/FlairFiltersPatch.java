@@ -15,7 +15,6 @@ import com.reddit.domain.model.Link;
 
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -23,7 +22,11 @@ import java.util.Map;
 import java.util.Set;
 
 import app.morphe.extension.reddit.settings.Settings;
+import app.morphe.extension.reddit.utils.ListFilters;
+import app.morphe.extension.reddit.utils.PostIds;
+import app.morphe.extension.reddit.utils.RegexFilters;
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.Utils;
 
 /**
  * Hides feed posts with a flair of a community. A flair filter is a line such as
@@ -60,7 +63,6 @@ public final class FlairFiltersPatch {
 
     private static final String SEPARATOR = "::";
     private static final String COMMUNITY_PREFIX = "r/";
-    private static final String POST_ID_PREFIX = "t3_";
 
     /**
      * Number of posts to keep the flairs of. More than the posts of a feed that are kept loaded.
@@ -76,12 +78,8 @@ public final class FlairFiltersPatch {
      * Flairs of the most recently created feed posts, by link id.
      * Element flairs come from the feed, the link flair from the full post.
      */
-    private static final Map<String, PostFlairs> POST_FLAIRS = new LinkedHashMap<>(MAX_POSTS, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, PostFlairs> eldest) {
-            return size() > MAX_POSTS;
-        }
-    };
+    private static final Map<String, PostFlairs> POST_FLAIRS
+            = Utils.createSizeRestrictedMap(MAX_POSTS, true);
 
     /**
      * Flairs seen since the app started, as flair filters.
@@ -105,20 +103,6 @@ public final class FlairFiltersPatch {
     @SuppressWarnings("SameReturnValue")
     public static boolean isPatchIncluded() {
         return false;  // Modified during patching.
-    }
-
-    /**
-     * @return The flair filters, without empty lines and duplicates.
-     */
-    public static List<String> getRules(String rules) {
-        Set<String> lines = new LinkedHashSet<>();
-        for (String line : rules.split("\n")) {
-            line = line.trim();
-            if (!line.isEmpty()) {
-                lines.add(line);
-            }
-        }
-        return new ArrayList<>(lines);
     }
 
     /**
@@ -164,7 +148,7 @@ public final class FlairFiltersPatch {
         }
 
         Set<String> flairs = new HashSet<>();
-        for (String rule : getRules(rules)) {
+        for (String rule : RegexFilters.getRules(rules)) {
             String parsed = parseRule(rule);
             if (parsed != null) {
                 flairs.add(parsed);
@@ -207,10 +191,6 @@ public final class FlairFiltersPatch {
         }
     }
 
-    private static String getFullId(String linkId) {
-        return linkId.startsWith(POST_ID_PREFIX) ? linkId : POST_ID_PREFIX + linkId;
-    }
-
     private static PostFlairs getPostFlairs(String linkId) {
         PostFlairs flairs = POST_FLAIRS.get(linkId);
         if (flairs == null) {
@@ -244,7 +224,7 @@ public final class FlairFiltersPatch {
             }
 
             synchronized (POST_FLAIRS) {
-                getPostFlairs(getFullId(linkId)).elementFlairs = rules;
+                getPostFlairs(PostIds.withPrefix(linkId)).elementFlairs = rules;
             }
         } catch (Exception ex) {
             Logger.printException(() -> "setFlairs failure", ex);
@@ -268,7 +248,7 @@ public final class FlairFiltersPatch {
             if (linkId == null) return;
 
             synchronized (POST_FLAIRS) {
-                getPostFlairs(getFullId(linkId)).linkFlair = rule;
+                getPostFlairs(PostIds.withPrefix(linkId)).linkFlair = rule;
             }
         } catch (Exception ex) {
             Logger.printException(() -> "setLinkFlair failure", ex);
@@ -299,16 +279,14 @@ public final class FlairFiltersPatch {
             Set<String> filteredFlairs = getFilteredFlairs();
             if (filteredFlairs.isEmpty()) return links;
 
-            List<Object> filtered = new ArrayList<>(links.size());
-            for (Object item : links) {
+            return ListFilters.removeIf(links, item -> {
                 if (item instanceof Link link && isFiltered(filteredFlairs,
                         getRule(link.getSubreddit(), link.getLinkFlairText()))) {
                     Logger.printDebug(() -> "Hiding post: " + link.getKindWithId());
-                    continue;
+                    return true;
                 }
-                filtered.add(item);
-            }
-            return filtered.size() == links.size() ? links : filtered;
+                return false;
+            });
         } catch (Exception ex) {
             Logger.printException(() -> "filterLinks failure", ex);
             return links;
@@ -323,18 +301,16 @@ public final class FlairFiltersPatch {
             Set<String> filteredFlairs = getFilteredFlairs();
             if (filteredFlairs.isEmpty()) return elements;
 
-            List<Object> filtered = new ArrayList<>(elements.size());
-            for (Object element : elements) {
+            return ListFilters.removeIf(elements, element -> {
                 if (element instanceof FeedElement feedElement) {
                     String linkId = feedElement.getLinkId();
-                    if (linkId != null && isPostFiltered(filteredFlairs, getFullId(linkId))) {
+                    if (linkId != null && isPostFiltered(filteredFlairs, PostIds.withPrefix(linkId))) {
                         Logger.printDebug(() -> "Hiding post: " + linkId);
-                        continue;
+                        return true;
                     }
                 }
-                filtered.add(element);
-            }
-            return filtered.size() == elements.size() ? elements : filtered;
+                return false;
+            });
         } catch (Exception ex) {
             Logger.printException(() -> "filterFeedElements failure", ex);
             return elements;

@@ -9,11 +9,8 @@ package app.morphe.extension.youtube.settings.preference;
 
 import static app.morphe.extension.shared.StringRef.str;
 
-import android.app.Dialog;
 import android.content.Context;
 import android.util.AttributeSet;
-import android.util.Pair;
-import android.widget.LinearLayout;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -32,23 +29,8 @@ import app.morphe.extension.shared.ui.CustomDialog;
 @SuppressWarnings("deprecation")
 public abstract class GuidelinesSwitchPreference extends BooleanSettingPreference {
 
-    public GuidelinesSwitchPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        installChangeGate();
-    }
-
-    public GuidelinesSwitchPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        installChangeGate();
-    }
-
     public GuidelinesSwitchPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-        installChangeGate();
-    }
-
-    public GuidelinesSwitchPreference(Context context) {
-        super(context);
         installChangeGate();
     }
 
@@ -74,21 +56,15 @@ public abstract class GuidelinesSwitchPreference extends BooleanSettingPreferenc
     private void showGuidelinesPopup(Context context) {
         try {
             String prefix = getPopupStringPrefix();
-            Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                    context,
-                    str(prefix + "_title"),
-                    str(prefix + "_content"),
-                    null,
-                    str(prefix + "_open"),
-                    () -> Utils.openLink(getGuidelinesUrl()),
-                    null,
-                    str(prefix + "_already_read"),
-                    () -> {},
-                    true
-            );
-            dialogPair.first.setCancelable(false);
-            dialogPair.first.setOnDismissListener(d -> getSeenGuidelinesSetting().save(true));
-            dialogPair.first.show();
+            CustomDialog dialog = new CustomDialog.Builder(context)
+                    .setTitle(str(prefix + "_title"))
+                    .setMessage(str(prefix + "_content"))
+                    .setOkButton(str(prefix + "_open"), () -> Utils.openLink(getGuidelinesUrl()))
+                    .setNeutralButton(str(prefix + "_already_read"), () -> {})
+                    .build();
+            dialog.getDialog().setCancelable(false);
+            dialog.getDialog().setOnDismissListener(d -> getSeenGuidelinesSetting().save(true));
+            dialog.show();
         } catch (Exception ex) {
             Logger.printException(() -> "showGuidelinesPopup failure", ex);
         }

@@ -7,13 +7,14 @@
 
 package app.morphe.extension.music.patches.lyrics.requests;
 
+import static app.morphe.extension.shared.StringRef.str;
+
 import androidx.annotation.Nullable;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -28,14 +29,18 @@ import java.util.UUID;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import app.morphe.extension.music.patches.animatedartwork.ArtworkDuration;
 import app.morphe.extension.music.patches.lyrics.model.Lyrics;
 import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 import app.morphe.extension.music.patches.lyrics.model.TrackInfo;
 import app.morphe.extension.music.patches.lyrics.model.Word;
 import app.morphe.extension.music.patches.lyrics.parsers.LRCParser;
+import app.morphe.extension.music.patches.lyrics.utils.HtmlEntities;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.requests.Requester;
+import app.morphe.extension.shared.utils.JsonUtils;
 
 public final class SpotifyProvider implements LyricsProvider {
 
@@ -50,6 +55,8 @@ public final class SpotifyProvider implements LyricsProvider {
             "0dff51c99e552b992377a2a6f40d213dc42b62db86ca0bcf16cf3934aec1aae6",
             "75bbf6bfcfdf85b8fc828417bfad92b7cd66bf7f556d85670f4da8292373ebec",
     };
+    private static final String CANVAS_HASH =
+            "575138ab27cd5c1b3e54da54d0a7cc8d85485402de26340c2145f0f6bb5e7a9f";
     private static final String LYRICS_URL = "https://spclient.wg.spotify.com/color-lyrics/v2/track/";
     private static final String CLIENT_VERSION = "1.2.57.183.g8c1b7eb0";
 
@@ -65,8 +72,24 @@ public final class SpotifyProvider implements LyricsProvider {
             117, 101, 55, 94, 95, 75, 94, 49, 69, 36, 85, 64, 74, 60
     };
     private static final String FALLBACK_TOTP_VERSION = "19";
+    /**
+     * Lifetime of an access token if the token response has no expiration time.
+     */
+    private static final long DEFAULT_ACCESS_TOKEN_LIFETIME_MS = 30 * 60 * 1000;
+    private static final long TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
     @Nullable
     private static volatile String cachedAccessToken;
+    /**
+     * Time the access token is refreshed, a minute before it expires.
+     */
+    private static volatile long accessTokenExpiry;
+    /**
+     * Whether Spotify refused the saved sp_dc cookie the last time an access token was fetched,
+     * such as after the user signed out or the account was closed.
+     */
+    private static volatile boolean spDcRejected;
+    /** The rejected token toast is shown once per app launch and saved token. */
+    private static volatile boolean spDcRejectedToastShown;
     @Nullable
     private static volatile String cachedClientToken;
     private static long clientTokenExpiry = 0;
@@ -78,10 +101,10 @@ public final class SpotifyProvider implements LyricsProvider {
     private static String cachedTotpVersion;
     private static long lastSecretFetchTime = 0;
 
-    private static HttpURLConnection openSearchConnection(String accessToken,
+    private static HttpURLConnection openPartnerConnection(String accessToken,
                                                           @Nullable String clientToken,
                                                           byte[] bodyBytes) throws IOException {
-        final HttpURLConnection connection = (HttpURLConnection)
+        HttpURLConnection connection = (HttpURLConnection)
                 new URL(PARTNER_GRAPHQL_URL).openConnection();
         connection.setRequestMethod("POST");
         connection.setConnectTimeout(5000);
@@ -99,47 +122,35 @@ public final class SpotifyProvider implements LyricsProvider {
             connection.setRequestProperty("client-token", clientToken);
         }
 
-        connection.setFixedLengthStreamingMode(bodyBytes.length);
-        try (OutputStream os = connection.getOutputStream()) {
-            os.write(bodyBytes);
-        }
+        Requester.writeBody(connection, bodyBytes);
         return connection;
     }
 
     private static List<String> artistNames(JSONObject node) {
-        final List<String> out = new ArrayList<>();
-        final JSONArray artists = node.optJSONArray("artists");
-        if (artists != null) {
-            for (int i = 0; i < artists.length(); i++) {
-                final JSONObject artist = artists.optJSONObject(i);
-                if (artist == null) continue;
-                final String name = LyricsRequests.optString(artist, "name");
+        List<String> out = JsonUtils.strings(node.optJSONArray("artists"), "name");
+        if (!out.isEmpty()) {
+            return out;
+        }
+        JSONObject connection = node.optJSONObject("artists");
+        if (connection != null) {
+            JSONArray edges = connection.optJSONArray("edges");
+            for (JSONObject edge : JsonUtils.objects(edges)) {
+                String name = JsonUtils.findString(edge, "node", "name");
                 if (name != null) {
                     out.add(name);
                 }
             }
-            if (!out.isEmpty()) {
-                return out;
-            }
-        }
-        final JSONObject connection = node.optJSONObject("artists");
-        if (connection != null) {
-            final JSONArray edges = connection.optJSONArray("edges");
-            if (edges != null) {
-                for (int i = 0; i < edges.length(); i++) {
-                    final JSONObject edge = edges.optJSONObject(i);
-                    final JSONObject artistNode =
-                            edge != null ? edge.optJSONObject("node") : null;
-                    final String name = artistNode != null
-                            ? LyricsRequests.optString(artistNode, "name") : null;
-                    if (name != null) {
-                        out.add(name);
-                    }
+            JSONArray items = connection.optJSONArray("items");
+            for (JSONObject item : JsonUtils.objects(items)) {
+                JSONObject profile = item.optJSONObject("profile");
+                String name = JsonUtils.findString(profile != null ? profile : item, "name");
+                if (name != null) {
+                    out.add(name);
                 }
             }
         }
         if (out.isEmpty()) {
-            final String artist = LyricsRequests.optString(node, "artist");
+            String artist = JsonUtils.findString(node, "artist");
             if (artist != null) {
                 out.add(artist);
             }
@@ -148,15 +159,10 @@ public final class SpotifyProvider implements LyricsProvider {
     }
 
     private static List<Word> parseSyllables(JSONArray syllablesArr, String lineText) {
-        final List<Word> words = new ArrayList<>(syllablesArr.length());
+        List<Word> words = new ArrayList<>(syllablesArr.length());
         int charOffset = 0;
 
-        for (int j = 0; j < syllablesArr.length(); j++) {
-            JSONObject syllable = syllablesArr.optJSONObject(j);
-            if (syllable == null) {
-                continue;
-            }
-
+        for (JSONObject syllable : JsonUtils.objects(syllablesArr)) {
             final long startMs = parseStartTimeMs(syllable);
             final long endMs = syllable.optLong("endTimeMs", startMs);
             final int numChars = syllable.optInt("numChars", 0);
@@ -173,7 +179,7 @@ public final class SpotifyProvider implements LyricsProvider {
             }
 
             final int end = Math.min(charOffset + numChars, lineText.length());
-            final String wordText = lineText.substring(charOffset, end);
+            String wordText = HtmlEntities.decode(lineText.substring(charOffset, end));
             final boolean spaceAfter = (end < lineText.length() && Character.isWhitespace(lineText.charAt(end)));
             words.add(new Word(startMs, endMs, wordText, null, spaceAfter));
             charOffset = end;
@@ -183,7 +189,7 @@ public final class SpotifyProvider implements LyricsProvider {
     }
 
     static long parseStartTimeMs(JSONObject obj) {
-        final String raw = LyricsRequests.optString(obj, "startTimeMs");
+        String raw = JsonUtils.findString(obj, "startTimeMs");
         if (raw == null || raw.isEmpty()) {
             return LyricsLine.NO_TIME;
         }
@@ -212,17 +218,17 @@ public final class SpotifyProvider implements LyricsProvider {
         final long epochSeconds = timestampMs / 1000;
         final long counter = epochSeconds / 30;
 
-        final byte[] counterBytes = new byte[8];
+        byte[] counterBytes = new byte[8];
         long tmp = counter;
         for (int i = 7; i >= 0; i--) {
             counterBytes[i] = (byte) (tmp & 0xFF);
             tmp >>= 8;
         }
 
-        final Mac mac = Mac.getInstance("HmacSHA1");
-        final byte[] secretBytes = secret.getBytes(StandardCharsets.UTF_8);
+        Mac mac = Mac.getInstance("HmacSHA1");
+        byte[] secretBytes = secret.getBytes(StandardCharsets.UTF_8);
         mac.init(new SecretKeySpec(secretBytes, "HmacSHA1"));
-        final byte[] hash = mac.doFinal(counterBytes);
+        byte[] hash = mac.doFinal(counterBytes);
 
         final int offset = hash[hash.length - 1] & 0x0F;
         final int binary = ((hash[offset] & 0x7F) << 24)
@@ -269,7 +275,7 @@ public final class SpotifyProvider implements LyricsProvider {
     }
 
     static String decimalStringFromInts(int[] values) {
-        final StringBuilder sb = new StringBuilder(values.length);
+        StringBuilder sb = new StringBuilder(values.length);
         for (int v : values) {
             sb.append(v);
         }
@@ -277,7 +283,7 @@ public final class SpotifyProvider implements LyricsProvider {
     }
 
     private static long parseRetryAfter(HttpURLConnection connection) {
-        final String retryAfter = connection.getHeaderField("Retry-After");
+        String retryAfter = connection.getHeaderField("Retry-After");
         if (retryAfter != null) {
             try {
                 final long seconds = Long.parseLong(retryAfter.trim());
@@ -293,9 +299,40 @@ public final class SpotifyProvider implements LyricsProvider {
 
     public static void invalidateToken() {
         cachedAccessToken = null;
+        accessTokenExpiry = 0;
+        spDcRejected = false;
+        spDcRejectedToastShown = false;
         cachedClientToken = null;
         clientTokenExpiry = 0;
         cachedClientId = null;
+    }
+
+    /**
+     * Fetches a new access token for the next request if Spotify rejected the current one,
+     * such as when it was revoked before it expired.
+     */
+    private static void onRequestFailed(int responseCode) {
+        if (responseCode == 401) {
+            Logger.printDebug(() -> "Spotify access token rejected, fetching a new one for the next request");
+            cachedAccessToken = null;
+            accessTokenExpiry = 0;
+        }
+    }
+
+    /**
+     * @return If Spotify refused the saved sp_dc cookie the last time an access token was fetched.
+     */
+    public static boolean isTokenRejected() {
+        return spDcRejected;
+    }
+
+    private static void onSpDcRejected(String reason) {
+        Logger.printInfo(() -> "Spotify rejected the sp_dc token: " + reason);
+        spDcRejected = true;
+        if (!spDcRejectedToastShown) {
+            spDcRejectedToastShown = true;
+            Utils.showToastLong(str("morphe_music_spotify_token_toast_rejected"));
+        }
     }
 
     public static boolean validateToken(String spDc) {
@@ -317,43 +354,92 @@ public final class SpotifyProvider implements LyricsProvider {
         return "Spotify";
     }
 
+    /**
+     * @return The url of the Canvas video of the first Spotify search result with the duration
+     * of the played song, or null if it has none.
+     */
     @Nullable
-    @Override
-    public FetchResult fetch(TrackInfo track) throws Exception {
-        final String spDc = Settings.SPOTIFY_TOKEN.get();
+    public String findCanvasUrl(String title, String artist, long expectedDurationMs) throws Exception {
+        String spDc = Settings.SPOTIFY_TOKEN.get();
         if (spDc.trim().isEmpty()) {
             return null;
         }
 
-        SearchHit hit = searchTrack(spDc, track.title(), track.artist());
+        SearchHit hit = searchTrack(spDc, title, artist, expectedDurationMs);
         if (hit == null) {
             return null;
         }
 
-        final String sourceUrl = "https://open.spotify.com/track/" + hit.id();
+        String accessToken = getAccessToken(spDc);
+        if (accessToken == null) {
+            return null;
+        }
+
+        String body = new JSONObject()
+                .put("extensions", new JSONObject()
+                        .put("persistedQuery", new JSONObject()
+                                .put("sha256Hash", CANVAS_HASH)
+                                .put("version", 1)))
+                .put("operationName", "canvas")
+                .put("variables", new JSONObject()
+                        .put("trackUri", "spotify:track:" + hit.id()))
+                .toString();
+
+        HttpURLConnection connection = openPartnerConnection(accessToken,
+                getClientToken(spDc), body.getBytes(StandardCharsets.UTF_8));
+        try {
+            final int code = connection.getResponseCode();
+            if (code != 200) {
+                onRequestFailed(code);
+                LyricsRequests.logFailure(name(), connection);
+                return null;
+            }
+
+            JSONObject data = new JSONObject(Requester.parseString(connection)).optJSONObject("data");
+            String url = JsonUtils.findString(data, "trackUnion", "canvas", "url");
+            return url == null || url.isEmpty() ? null : url;
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    @Nullable
+    @Override
+    public FetchResult fetch(TrackInfo track) throws Exception {
+        String spDc = Settings.SPOTIFY_TOKEN.get();
+        if (spDc.trim().isEmpty()) {
+            return null;
+        }
+
+        SearchHit hit = searchTrack(spDc, track.title(), track.artist(), 0);
+        if (hit == null) {
+            return null;
+        }
+
+        String sourceUrl = "https://open.spotify.com/track/" + hit.id();
         JSONObject lyricsResponse = fetchLyrics(spDc, hit.id());
         if (lyricsResponse == null) {
             return null;
         }
 
-        final String rawJson = lyricsResponse.toString();
+        String rawJson = lyricsResponse.toString();
         return FetchResult.searched(parseLyrics(lyricsResponse, rawJson, sourceUrl),
                 List.of(hit.title()), hit.artists(), 0L, track);
     }
 
     @Nullable
-    private SearchHit searchTrack(String spDc, String title, String artist) throws Exception {
-        final String accessToken = getAccessToken(spDc);
+    private SearchHit searchTrack(String spDc, String title, String artist, long expectedDurationMs) throws Exception {
+        String accessToken = getAccessToken(spDc);
         if (accessToken == null) {
             return null;
         }
 
-        final String clientToken = getClientToken(spDc);
+        String clientToken = getClientToken(spDc);
 
-        final String query = title + " " + artist;
+        String query = title + " " + artist;
 
         for (String hash : SEARCH_HASHES) {
-            final String body = new JSONObject()
+            String body = new JSONObject()
                     .put("extensions", new JSONObject()
                             .put("persistedQuery", new JSONObject()
                                     .put("sha256Hash", hash)
@@ -366,7 +452,7 @@ public final class SpotifyProvider implements LyricsProvider {
                             .put("offset", 0))
                     .toString();
 
-            SearchHit hit = executeSearch(accessToken, clientToken, body);
+            SearchHit hit = executeSearch(accessToken, clientToken, body, expectedDurationMs);
             if (hit != null) {
                 return hit;
             }
@@ -377,8 +463,8 @@ public final class SpotifyProvider implements LyricsProvider {
 
     @Nullable
     private SearchHit executeSearch(String accessToken, @Nullable String clientToken,
-                                    String body) throws Exception {
-        final byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
+                                    String body, long expectedDurationMs) throws Exception {
+        byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
         long retryAfterMs = 0;
 
         for (int attempt = 0; attempt <= SEARCH_RETRIES; attempt++) {
@@ -392,16 +478,16 @@ public final class SpotifyProvider implements LyricsProvider {
                 }
             }
 
-            final HttpURLConnection connection =
-                    openSearchConnection(accessToken, clientToken, bodyBytes);
+            HttpURLConnection connection =
+                    openPartnerConnection(accessToken, clientToken, bodyBytes);
 
             final int code = connection.getResponseCode();
 
             if (code == 200) {
-                final String json = Requester.parseString(connection);
+                String json = Requester.parseString(connection);
                 connection.disconnect();
 
-                SearchHit hit = parseSearchResult(json);
+                SearchHit hit = parseSearchResult(json, expectedDurationMs);
                 if (hit != null) {
                     return hit;
                 }
@@ -414,6 +500,8 @@ public final class SpotifyProvider implements LyricsProvider {
                 continue;
             }
 
+            onRequestFailed(code);
+
             connection.disconnect();
             return null;
         }
@@ -422,17 +510,19 @@ public final class SpotifyProvider implements LyricsProvider {
     }
 
     @Nullable
-    private SearchHit parseSearchResult(String json) {
+    private SearchHit parseSearchResult(String json, long expectedDurationMs) {
         try {
             JSONObject root = new JSONObject(json);
+            JSONArray errors = root.optJSONArray("errors");
+            if (errors != null && errors.length() > 0) {
+                // Spotify answers with HTTP 200 and an error, for example while its search is unavailable.
+                Logger.printDebug(() -> "Spotify search error: " + errors.optJSONObject(0));
+            }
             JSONObject data = root.optJSONObject("data");
             if (data == null) return null;
 
-            JSONObject searchV2 = data.optJSONObject("searchV2");
-            if (searchV2 == null) return null;
-
             JSONArray items = null;
-            JSONObject tracks = searchV2.optJSONObject("tracks");
+            JSONObject tracks = JsonUtils.findObject(data, "searchV2", "tracks");
             if (tracks != null) {
                 items = tracks.optJSONArray("items");
             }
@@ -449,7 +539,7 @@ public final class SpotifyProvider implements LyricsProvider {
                 return null;
             }
 
-            return extractSearchHit(items);
+            return extractSearchHit(items, expectedDurationMs);
         } catch (Exception ex) {
             Logger.printDebug(() -> "Could not search Spotify track ID", ex);
             return null;
@@ -457,24 +547,27 @@ public final class SpotifyProvider implements LyricsProvider {
     }
 
     @Nullable
-    private SearchHit extractSearchHit(JSONArray items) {
-        for (int i = 0; i < items.length(); i++) {
-            JSONObject itemWrapper = items.optJSONObject(i);
-            if (itemWrapper == null) continue;
-
+    private SearchHit extractSearchHit(JSONArray items, long expectedDurationMs) {
+        for (JSONObject itemWrapper : JsonUtils.objects(items)) {
+            // Items of the older search query hold the track in a "track" object.
             JSONObject dataNode = itemWrapper.optJSONObject("data");
+            if (dataNode == null) dataNode = itemWrapper.optJSONObject("track");
             JSONObject node = dataNode != null ? dataNode : itemWrapper;
 
-            String id = LyricsRequests.optString(node, "id");
+            String id = JsonUtils.findString(node, "id");
             if (id == null || id.isEmpty()) {
-                final String uri = LyricsRequests.optString(node, "uri");
+                String uri = JsonUtils.findString(node, "uri");
                 if (uri != null && uri.startsWith("spotify:track:")) {
                     id = uri.substring("spotify:track:".length());
                 }
             }
             if (id != null && !id.isEmpty()) {
-                final String title = LyricsRequests.optString(node, "name");
-                return new SearchHit(id, title != null ? title : "", artistNames(node));
+                String title = JsonUtils.findString(node, "name");
+                JSONObject trackDuration = node.optJSONObject("trackDuration");
+                long durationMs = trackDuration == null ? 0 : trackDuration.optLong("totalMilliseconds");
+                SearchHit hit = new SearchHit(id, title != null ? title : "", artistNames(node), durationMs);
+                // A podcast episode can share its title and artist with a song, but not its duration.
+                if (ArtworkDuration.matches(expectedDurationMs, durationMs)) return hit;
             }
         }
 
@@ -483,12 +576,12 @@ public final class SpotifyProvider implements LyricsProvider {
 
     @Nullable
     private JSONObject fetchLyrics(String spDc, String trackId) throws Exception {
-        final String accessToken = getAccessToken(spDc);
+        String accessToken = getAccessToken(spDc);
         if (accessToken == null) {
             return null;
         }
 
-        final String url = LYRICS_URL + trackId + "?format=json&market=from_token";
+        String url = LYRICS_URL + trackId + "?format=json&market=from_token";
         HttpURLConnection connection = LyricsRequests.openConnection(url);
         connection.setRequestProperty("Authorization", "Bearer " + accessToken);
         connection.setRequestProperty("User-Agent", USER_AGENT);
@@ -496,11 +589,12 @@ public final class SpotifyProvider implements LyricsProvider {
 
         final int code = connection.getResponseCode();
         if (code != 200) {
+            onRequestFailed(code);
             LyricsRequests.logFailure(name(), connection);
             return null;
         }
 
-        final String json = LyricsRequests.parseGzipString(connection);
+        String json = LyricsRequests.parseGzipString(connection);
         return new JSONObject(json);
     }
 
@@ -511,132 +605,62 @@ public final class SpotifyProvider implements LyricsProvider {
             return null;
         }
 
-        final String syncType = lyricsObj.optString("syncType", "UNSYNCED");
-        final String provider = LyricsRequests.optString(lyricsObj, "provider");
-        final String providerName = (provider != null && !provider.isEmpty())
+        String syncType = lyricsObj.optString("syncType", "UNSYNCED");
+        String provider = JsonUtils.findString(lyricsObj, "provider");
+        String providerName = (provider != null && !provider.isEmpty())
                 ? name() + " (via " + provider + ")" : name();
-        final JSONArray linesArr = lyricsObj.optJSONArray("lines");
+        JSONArray linesArr = lyricsObj.optJSONArray("lines");
         if (linesArr == null || linesArr.length() == 0) {
             return null;
         }
 
-        if ("SYLLABLE_SYNCED".equals(syncType)) {
-            return parseSyllableLines(linesArr, providerName, rawJson, sourceUrl);
-        } else if (!"UNSYNCED".equals(syncType)) {
-            return parseSyncedLines(linesArr, providerName, rawJson, sourceUrl);
-        } else {
-            return parsePlainLines(linesArr, providerName, rawJson, sourceUrl);
-        }
-    }
+        final boolean synced = !"UNSYNCED".equals(syncType);
+        final boolean syllables = "SYLLABLE_SYNCED".equals(syncType);
 
-    @Nullable
-    private Lyrics parseSyncedLines(JSONArray linesArr, String providerName, String rawJson, @Nullable String sourceUrl) {
-        final List<LyricsLine> lines = new ArrayList<>(linesArr.length());
-
-        for (int i = 0; i < linesArr.length(); i++) {
-            JSONObject lineObj = linesArr.optJSONObject(i);
-            if (lineObj == null) {
-                continue;
-            }
-
-            final long startTimeMs = parseStartTimeMs(lineObj);
-            final String text = lineObj.optString("words", "").trim();
-            if (text.isEmpty()) {
-                continue;
-            }
-
-            lines.add(new LyricsLine(startTimeMs, text));
-        }
-
-        if (lines.isEmpty()) {
-            return null;
-        }
-
-        LRCParser.fillEstimatedEnds(lines);
-
-        return new Lyrics(lines, providerName, true, null, null, null, null, rawJson, "sp.json", sourceUrl);
-    }
-
-    @Nullable
-    private Lyrics parseSyllableLines(JSONArray linesArr, String providerName,
-                                      String rawJson, @Nullable String sourceUrl) {
         List<LyricsLine> lines = new ArrayList<>(linesArr.length());
-
-        for (int i = 0, length = linesArr.length(); i < length; i++) {
-            JSONObject lineObj = linesArr.optJSONObject(i);
-            if (lineObj == null) {
-                continue;
-            }
-
-            final long startTimeMs = parseStartTimeMs(lineObj);
-            String text = lineObj.optString("words", "").trim();
+        for (JSONObject lineObj : JsonUtils.objects(linesArr)) {
+            String rawText = lineObj.optString("words", "").trim();
+            String text = HtmlEntities.decode(rawText);
             if (text.isEmpty()) {
                 continue;
             }
 
-            JSONArray syllablesArr = lineObj.optJSONArray("syllables");
-            List<Word> words;
-            if (syllablesArr != null && syllablesArr.length() > 0) {
-                words = parseSyllables(syllablesArr, text);
-            } else {
-                words = List.of();
-            }
-
-            lines.add(new LyricsLine(startTimeMs, text, words));
+            JSONArray syllablesArr = syllables ? lineObj.optJSONArray("syllables") : null;
+            List<Word> words = syllablesArr != null && syllablesArr.length() > 0
+                    ? parseSyllables(syllablesArr, rawText)
+                    : List.of();
+            lines.add(new LyricsLine(synced ? parseStartTimeMs(lineObj) : LyricsLine.NO_TIME, text, words));
         }
-
         if (lines.isEmpty()) {
             return null;
         }
 
-        LRCParser.fillEstimatedEnds(lines);
-
-        return new Lyrics(lines, providerName, true, null, null, null, null, rawJson, "sp.json", sourceUrl);
-    }
-
-    @Nullable
-    private Lyrics parsePlainLines(JSONArray linesArr, String providerName,
-                                   String rawJson, @Nullable String sourceUrl) {
-        final List<LyricsLine> lines = new ArrayList<>(linesArr.length());
-
-        for (int i = 0; i < linesArr.length(); i++) {
-            JSONObject lineObj = linesArr.optJSONObject(i);
-            if (lineObj == null) {
-                continue;
-            }
-
-            final String text = lineObj.optString("words", "").trim();
-            if (text.isEmpty()) {
-                continue;
-            }
-            lines.add(new LyricsLine(LyricsLine.NO_TIME, text));
+        if (synced) {
+            LRCParser.fillEstimatedEnds(lines);
         }
-
-        if (lines.isEmpty()) {
-            return null;
-        }
-        return new Lyrics(lines, providerName, false, null, null, null, null, rawJson, "sp.json", sourceUrl);
+        return new Lyrics(lines, providerName, synced, null, null, null, null, rawJson, "sp.json", sourceUrl);
     }
 
     @Nullable
     private synchronized String getAccessToken(String spDc) {
-        if (cachedAccessToken != null) {
+        if (cachedAccessToken != null && System.currentTimeMillis() < accessTokenExpiry) {
             return cachedAccessToken;
         }
+        cachedAccessToken = null;
 
         HttpURLConnection connection = null;
         try {
             ensureTotpSecrets();
-            final String[] totpSecrets = cachedTotpSecrets;
+            String[] totpSecrets = cachedTotpSecrets;
             if (totpSecrets == null || totpSecrets.length == 0) {
                 return null;
             }
 
             final long serverTimeMs = getServerTime(spDc);
 
-            final String totpValue = generateTotp(serverTimeMs, totpSecrets[0]);
+            String totpValue = generateTotp(serverTimeMs, totpSecrets[0]);
 
-            final String url = TOKEN_URL
+            String url = TOKEN_URL
                     + "?reason=init&productType=web-player"
                     + "&totp=" + totpValue
                     + "&totpVer=" + cachedTotpVersion
@@ -655,18 +679,34 @@ public final class SpotifyProvider implements LyricsProvider {
 
             final int code = connection.getResponseCode();
             if (code != 200) {
+                if (code == 401) {
+                    onSpDcRejected("HTTP 401");
+                } else {
+                    Logger.printDebug(() -> "Could not fetch Spotify access token: HTTP " + code);
+                }
                 return null;
             }
 
-            final String body = Requester.parseString(connection);
+            String body = Requester.parseString(connection);
             JSONObject json = new JSONObject(body);
-            final String token = json.optString("accessToken", "");
+            String token = json.optString("accessToken", "");
             if (token.trim().isEmpty()) {
+                Logger.printDebug(() -> "Spotify token response has no access token");
                 return null;
             }
+            // An expired sp_dc gives an anonymous token, which cannot fetch lyrics.
+            if (json.optBoolean("isAnonymous", false)) {
+                onSpDcRejected("anonymous access token");
+            } else {
+                spDcRejected = false;
+            }
+            final long expiration = json.optLong("accessTokenExpirationTimestampMs", 0);
+            accessTokenExpiry = (expiration > 0
+                    ? expiration
+                    : System.currentTimeMillis() + DEFAULT_ACCESS_TOKEN_LIFETIME_MS) - TOKEN_REFRESH_MARGIN_MS;
             cachedAccessToken = token;
 
-            final String clientId = LyricsRequests.optString(json, "clientId");
+            String clientId = JsonUtils.findString(json, "clientId");
             if (clientId != null && !clientId.isEmpty()) {
                 cachedClientId = clientId;
             }
@@ -688,17 +728,17 @@ public final class SpotifyProvider implements LyricsProvider {
         }
 
         try {
-            final String accessToken = getAccessToken(spDc);
+            String accessToken = getAccessToken(spDc);
             if (accessToken == null) {
                 return null;
             }
 
-            final String clientId = cachedClientId;
+            String clientId = cachedClientId;
             if (clientId == null || clientId.isEmpty()) {
                 return null;
             }
 
-            final String deviceId = UUID.randomUUID().toString();
+            String deviceId = UUID.randomUUID().toString();
             JSONObject jsSdkData = new JSONObject()
                     .put("device_brand", "unknown")
                     .put("device_model", "unknown")
@@ -715,7 +755,7 @@ public final class SpotifyProvider implements LyricsProvider {
             JSONObject requestBody = new JSONObject()
                     .put("client_data", clientData);
 
-            final HttpURLConnection connection = (HttpURLConnection)
+            HttpURLConnection connection = (HttpURLConnection)
                     new URL(CLIENT_TOKEN_URL).openConnection();
             connection.setRequestMethod("POST");
             connection.setConnectTimeout(5000);
@@ -727,11 +767,8 @@ public final class SpotifyProvider implements LyricsProvider {
             connection.setRequestProperty("Origin", "https://open.spotify.com");
             connection.setRequestProperty("Referer", "https://open.spotify.com");
 
-            final byte[] bodyBytes = requestBody.toString().getBytes(StandardCharsets.UTF_8);
-            connection.setFixedLengthStreamingMode(bodyBytes.length);
-            try (OutputStream os = connection.getOutputStream()) {
-                os.write(bodyBytes);
-            }
+            byte[] bodyBytes = requestBody.toString().getBytes(StandardCharsets.UTF_8);
+            Requester.writeBody(connection, bodyBytes);
 
             final int code = connection.getResponseCode();
             if (code != 200) {
@@ -739,7 +776,7 @@ public final class SpotifyProvider implements LyricsProvider {
                 return null;
             }
 
-            final String body = Requester.parseString(connection);
+            String body = Requester.parseString(connection);
             JSONObject json = new JSONObject(body);
             JSONObject grantedToken = json.optJSONObject("granted_token");
             if (grantedToken == null) {
@@ -747,7 +784,7 @@ public final class SpotifyProvider implements LyricsProvider {
                 return null;
             }
 
-            final String token = grantedToken.optString("token", "");
+            String token = grantedToken.optString("token", "");
             if (token.isEmpty()) {
                 connection.disconnect();
                 return null;
@@ -771,7 +808,7 @@ public final class SpotifyProvider implements LyricsProvider {
             connection = openServerTimeConnection(spDc, 5000);
             final int code = connection.getResponseCode();
             if (code == 200) {
-                final String body = Requester.parseString(connection);
+                String body = Requester.parseString(connection);
                 JSONObject json = new JSONObject(body);
                 final long serverTime = json.optLong("serverTime", 0);
                 if (serverTime > 0) {
@@ -794,7 +831,7 @@ public final class SpotifyProvider implements LyricsProvider {
         }
 
         try {
-            final String body = fetchSecrets();
+            String body = fetchSecrets();
             if (body != null) {
                 JSONObject secrets = new JSONObject(body);
 
@@ -813,15 +850,15 @@ public final class SpotifyProvider implements LyricsProvider {
                 }
 
                 if (newestVersion >= 0) {
-                    final String previousVersion = cachedTotpVersion;
+                    String previousVersion = cachedTotpVersion;
                     cachedTotpVersion = String.valueOf(newestVersion);
-                    final JSONArray arr = secrets.getJSONArray(cachedTotpVersion);
-                    final int[] secretData = new int[arr.length()];
+                    JSONArray arr = secrets.getJSONArray(cachedTotpVersion);
+                    int[] secretData = new int[arr.length()];
                     for (int i = 0; i < arr.length(); i++) {
                         secretData[i] = arr.getInt(i);
                     }
 
-                    final int[] xored = new int[secretData.length];
+                    int[] xored = new int[secretData.length];
                     for (int i = 0; i < secretData.length; i++) {
                         xored[i] = secretData[i] ^ ((i % 33) + 9);
                     }
@@ -847,6 +884,6 @@ public final class SpotifyProvider implements LyricsProvider {
         }
     }
 
-    private record SearchHit(String id, String title, List<String> artists) {
+    private record SearchHit(String id, String title, List<String> artists, long durationMs) {
     }
 }

@@ -43,12 +43,23 @@ public final class HorizontalShelvesFilter extends Filter {
     private static final String MOVIES_PAGE_BROWSE_ID = "FEstorefront";
 
     /**
+     * Url of the Movies page, opened by the header of some shelves of movies instead of the browse id.
+     */
+    private static final String MOVIES_PAGE_URL = "youtube.com/feed/storefront";
+
+    /**
+     * Channel id of YouTube Movies, the browse id of the Movies page when it is opened as a channel.
+     */
+    private static final String MOVIES_CHANNEL_ID = "UClgRkhTL3_hImCAmdLfDE4g";
+
+    /**
      * Pages of the Explore menu, other than the pages ending with {@link #EXPLORE_PAGE_BROWSE_ID_SUFFIX},
      * such as Podcasts. Music, Live, Gaming, Sports, News, Fashion &amp; beauty and Learning are
      * channels of YouTube.
      */
     private static final Set<String> EXPLORE_PAGE_BROWSE_IDS = Set.of(
             MOVIES_PAGE_BROWSE_ID,
+            MOVIES_CHANNEL_ID,
             "FEchannel_memberships",
             "FEhype_leaderboard",
             "UC-9-kyTW8ZkZNDHQJ6FgpwQ",
@@ -114,7 +125,11 @@ public final class HorizontalShelvesFilter extends Filter {
 
         moviesSection = new ByteArrayFilterGroup(
                 Settings.HIDE_MOVIES_SECTION,
-                "movie_card.e"
+                "movie_card.e",
+                // Shelves of movies shown as videos, such as 'Primetime movies for you',
+                // which open the Movies page with the header and the 'Explore more movies' button.
+                MOVIES_PAGE_BROWSE_ID,
+                MOVIES_PAGE_URL
         );
     }
 
@@ -127,7 +142,7 @@ public final class HorizontalShelvesFilter extends Filter {
         }
         // The pages of the Explore menu show their videos in horizontal shelves, so hiding the shelves
         // left them empty (https://github.com/MorpheApp/morphe-patches/issues/1362).
-        final String browseId = LayoutComponentsFilter.browseId;
+        String browseId = LayoutComponentsFilter.browseId;
         final boolean hide = !(EXPLORE_PAGE_BROWSE_IDS.contains(browseId)
                 || browseId.endsWith(EXPLORE_PAGE_BROWSE_ID_SUFFIX))
                 && (contextInterface.isHomeFeedOrRelatedVideo()
@@ -170,7 +185,8 @@ public final class HorizontalShelvesFilter extends Filter {
             return true;
         }
         // The movies of the Movies page are its content.
-        if (!MOVIES_PAGE_BROWSE_ID.equals(LayoutComponentsFilter.browseId)
+        String browseId = LayoutComponentsFilter.browseId;
+        if (!MOVIES_PAGE_BROWSE_ID.equals(browseId) && !MOVIES_CHANNEL_ID.equals(browseId)
                 && moviesSection.check(buffer).isFiltered()) {
             return true;
         }

@@ -17,7 +17,6 @@ import java.net.HttpURLConnection;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -28,13 +27,16 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import app.morphe.extension.music.patches.lyrics.LyricsAvailability;
 import app.morphe.extension.music.patches.lyrics.model.Lyrics;
 import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 import app.morphe.extension.music.patches.lyrics.model.LyricsMerge;
 import app.morphe.extension.music.patches.lyrics.model.TrackInfo;
 import app.morphe.extension.music.patches.lyrics.parsers.LRCParser;
+import app.morphe.extension.music.patches.lyrics.utils.HtmlEntities;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.utils.JsonUtils;
 
 /**
  * Genius song pages, read through the public endpoints its own web app uses, so no client token
@@ -73,13 +75,8 @@ public final class GeniusProvider implements LyricsProvider {
     private static final AtomicLong lastRequestTime = new AtomicLong();
 
     private static final int RECORD_CACHE_SIZE = 32;
-    private static final Map<Long, JSONObject> recordCache =
-            Collections.synchronizedMap(new LinkedHashMap<>(RECORD_CACHE_SIZE, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<Long, JSONObject> eldest) {
-                    return size() > RECORD_CACHE_SIZE;
-                }
-            });
+    private static final Map<Long, JSONObject> recordCache = Collections.synchronizedMap(
+            Utils.createSizeRestrictedMap(RECORD_CACHE_SIZE));
 
     private static final ConcurrentHashMap<Long, Object> recordLocks = new ConcurrentHashMap<>();
 
@@ -147,6 +144,30 @@ public final class GeniusProvider implements LyricsProvider {
         return mapped != null ? mapped : trimmed;
     }
 
+    @Nullable
+    public static JSONObject storyRecord(TrackInfo track) {
+        try {
+            JSONObject hit = findBestHit(track);
+            if (hit == null) {
+                return null;
+            }
+            JSONObject record = songRecord(hit.optLong("id", 0));
+            if (record == null) {
+                return null;
+            }
+            JSONObject out = new JSONObject();
+            out.put("description", record.optString("description", "").trim());
+            out.put("verified", record.optBoolean("verified", false)
+                    || !record.optString("verified_at", "").trim().isEmpty());
+            List<String> credits = credits(record);
+            out.put("credits", credits == null ? "" : String.join(" · ", credits));
+            return out;
+        } catch (Exception ex) {
+            Logger.printDebug(() -> "Genius story lookup failed", ex);
+            return null;
+        }
+    }
+
     /**
      * The first hit the shared matcher accepts. Keeping that one rather than the highest score
      * is what holds the lookup to a single page request.
@@ -174,23 +195,20 @@ public final class GeniusProvider implements LyricsProvider {
             }
         }
 
-        JSONObject response = root.optJSONObject("response");
-        JSONArray sections = response != null ? response.optJSONArray("sections") : null;
+        JSONArray sections = JsonUtils.findArray(root, "response", "sections");
         if (sections == null) {
             return null;
         }
-        for (int i = 0; i < sections.length(); i++) {
-            JSONObject section = sections.optJSONObject(i);
-            if (section == null || !SONG_SECTIONS.contains(section.optString("type", ""))) {
+        for (JSONObject section : JsonUtils.objects(sections)) {
+            if (!SONG_SECTIONS.contains(section.optString("type", ""))) {
                 continue;
             }
             JSONArray hits = section.optJSONArray("hits");
             if (hits == null) {
                 continue;
             }
-            for (int j = 0; j < hits.length(); j++) {
-                JSONObject wrapper = hits.optJSONObject(j);
-                JSONObject result = wrapper != null ? wrapper.optJSONObject("result") : null;
+            for (JSONObject wrapper : JsonUtils.objects(hits)) {
+                JSONObject result = JsonUtils.findObject(wrapper, "result");
                 if (result == null || !isSong(result)) {
                     continue;
                 }
@@ -233,15 +251,9 @@ public final class GeniusProvider implements LyricsProvider {
         addCredit(credits, "Writer", record.optJSONArray("writer_artists"));
 
         JSONArray performances = record.optJSONArray("custom_performances");
-        if (performances != null) {
-            for (int i = 0; i < performances.length(); i++) {
-                JSONObject performance = performances.optJSONObject(i);
-                if (performance == null) {
-                    continue;
-                }
-                addCredit(credits, performance.optString("label", "").trim(),
-                        performance.optJSONArray("artists"));
-            }
+        for (JSONObject performance : JsonUtils.objects(performances)) {
+            addCredit(credits, performance.optString("label", "").trim(),
+                    performance.optJSONArray("artists"));
         }
 
         return credits.isEmpty() ? null : credits;
@@ -249,29 +261,13 @@ public final class GeniusProvider implements LyricsProvider {
 
     private static void addCredit(List<String> credits, String label,
                                   @Nullable JSONArray artists) {
-        if (artists == null) {
+        List<String> names = JsonUtils.strings(artists, "name");
+        if (names.isEmpty()) {
             return;
         }
-        StringBuilder names = new StringBuilder();
-        for (int i = 0; i < artists.length(); i++) {
-            JSONObject artist = artists.optJSONObject(i);
-            if (artist == null) {
-                continue;
-            }
-            String name = artist.optString("name", "").trim();
-            if (name.isEmpty()) {
-                continue;
-            }
-            if (Utils.isNotEmpty(names)) {
-                names.append(", ");
-            }
-            names.append(name);
-        }
-        if (Utils.isEmpty(names)) {
-            return;
-        }
+        String joined = String.join(", ", names);
         // An empty label means the page shows the names on their own.
-        credits.add(label.isEmpty() ? names.toString() : label + ": " + names);
+        credits.add(label.isEmpty() ? joined : label + ": " + joined);
     }
 
     /**
@@ -284,7 +280,7 @@ public final class GeniusProvider implements LyricsProvider {
     private static Map<String, List<LyricsLine>> translations(JSONObject record,
                                                               List<LyricsLine> lines, String text,
                                                               int[] slots) {
-        String target = LyricsRequests.primarySubtag(LyricsRequests.translationLanguage());
+        String target = LyricsRequests.primarySubtag(LyricsAvailability.translationLanguage());
         if (target.isEmpty()) {
             return null;
         }
@@ -326,11 +322,7 @@ public final class GeniusProvider implements LyricsProvider {
     private static String matchingPage(JSONArray linked, String target) {
         String best = null;
         boolean bestIsTranslation = false;
-        for (int i = 0; i < linked.length(); i++) {
-            JSONObject entry = linked.optJSONObject(i);
-            if (entry == null) {
-                continue;
-            }
+        for (JSONObject entry : JsonUtils.objects(linked)) {
             String url = entry.optString("url", "");
             if (url.isEmpty()) {
                 continue;
@@ -683,11 +675,7 @@ public final class GeniusProvider implements LyricsProvider {
             }
             from = at;
         }
-        String decoded = out.toString()
-                .replace("&amp;", "&")
-                .replace("&#x27;", "'")
-                .replace("&#39;", "'")
-                .replace("&quot;", "\"");
+        String decoded = HtmlEntities.decode(out.toString());
         String[] split = decoded.split("\n", -1);
         StringBuilder joined = new StringBuilder(decoded.length());
         for (String line : split) {

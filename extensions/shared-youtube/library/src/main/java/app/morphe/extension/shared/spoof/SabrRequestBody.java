@@ -1,6 +1,7 @@
 /*
  * Copyright 2026 Morphe.
  * https://github.com/MorpheApp/morphe-patches/pull/4316
+ * https://github.com/MorpheApp/morphe-patches/pull/6439
  *
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
  */
@@ -16,6 +17,8 @@ import com.google.protobuf.WireFormat;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Locale;
+
+import app.morphe.extension.shared.utils.HashUtils;
 
 /**
  * The body of a SABR media request (VideoPlaybackAbrRequest), which the app makes for itself
@@ -51,7 +54,7 @@ public final class SabrRequestBody {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         CodedOutputStream output = CodedOutputStream.newInstance(bytes);
         output.writeInt32(CLIENT_INFO_CLIENT_NAME_FIELD, client.id);
-        output.writeString(CLIENT_INFO_CLIENT_VERSION_FIELD, client.clientVersion);
+        output.writeString(CLIENT_INFO_CLIENT_VERSION_FIELD, client.getClientVersion());
         String language = locale.getLanguage();
         if (!language.isEmpty()) {
             output.writeString(CLIENT_INFO_HL_FIELD, language);
@@ -168,15 +171,54 @@ public final class SabrRequestBody {
                 && WireFormat.getTagWireType(tag) == WireFormat.WIRETYPE_LENGTH_DELIMITED;
     }
 
-    @Nullable
-    static byte[] readMessageField(byte[] message, int field) throws IOException {
+    /**
+     * Describes the layout of a body that could not be read, without the content of its fields.
+     * Each field is logged as number:wireType, with the length of length delimited fields,
+     * and the fields of the streamer context are logged the same way.
+     * If the body is not a message, it shows where reading stopped and the bytes there.
+     */
+    static String describeFields(byte[] body) {
+        StringBuilder builder = new StringBuilder("body bytes: ").append(body.length)
+                .append(", start: ").append(HashUtils.toHex(body, 0, Math.min(body.length, 16)))
+                .append(", fields:");
+        appendFields(builder, body, true);
+        return builder.toString();
+    }
+
+    private static void appendFields(StringBuilder builder, byte[] message, boolean isRequest) {
+        final int maxFields = 40;
         CodedInputStream input = CodedInputStream.newInstance(message);
-        for (int tag; (tag = input.readTag()) != 0; ) {
-            if (isMessageField(tag, field)) {
-                return input.readByteArray();
+        int start = 0;
+        try {
+            for (int count = 0; ; count++) {
+                start = input.getTotalBytesRead();
+                final int tag = input.readTag();
+                if (tag == 0) {
+                    return;
+                }
+                if (count == maxFields) {
+                    builder.append(" ...");
+                    return;
+                }
+                final int field = WireFormat.getTagFieldNumber(tag);
+                final int wireType = WireFormat.getTagWireType(tag);
+                builder.append(' ').append(field).append(':').append(wireType);
+                if (wireType == WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                    byte[] value = input.readByteArray();
+                    builder.append('(').append(value.length).append(')');
+                    if (isRequest && field == REQUEST_STREAMER_CONTEXT_FIELD) {
+                        builder.append('{');
+                        appendFields(builder, value, false);
+                        builder.append(" }");
+                    }
+                } else {
+                    input.skipField(tag);
+                }
             }
-            input.skipField(tag);
+        } catch (IOException ex) {
+            builder.append(" unreadable at offset ").append(start)
+                    .append(" (").append(ex.getMessage()).append("), bytes there: ")
+                    .append(HashUtils.toHex(message, start, Math.min(message.length, start + 8)));
         }
-        return null;
     }
 }

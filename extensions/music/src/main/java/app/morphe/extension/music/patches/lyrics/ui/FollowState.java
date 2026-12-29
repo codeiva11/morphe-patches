@@ -1,5 +1,6 @@
 /*
  * Copyright 2026 Morphe.
+ * https://github.com/MorpheApp/morphe-patches/pull/5076
  *
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
  */
@@ -33,10 +34,6 @@ final class FollowState {
         userScrollUntilUptimeMs = 0L;
         draggingScroll = false;
         lastScrollTarget = -1;
-    }
-
-    boolean isDraggingScroll() {
-        return draggingScroll;
     }
 
     void setDraggingScroll(boolean draggingScroll) {

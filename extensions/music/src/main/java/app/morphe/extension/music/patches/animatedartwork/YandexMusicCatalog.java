@@ -1,0 +1,175 @@
+/*
+ * Copyright 2026 Morphe.
+ * https://github.com/MorpheApp/morphe-patches/pull/6001
+ *
+ * See the included NOTICE file for GPLv3 Section 7 terms that apply to this code.
+ */
+
+package app.morphe.extension.music.patches.animatedartwork;
+
+import androidx.annotation.Nullable;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.util.ArrayList;
+import java.util.List;
+
+import app.morphe.extension.music.shared.metadata.ArtistCredits;
+import app.morphe.extension.music.shared.metadata.MetadataRules;
+import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.requests.Requester;
+import app.morphe.extension.shared.requests.UrlEncoding;
+import app.morphe.extension.shared.utils.JsonUtils;
+
+/**
+ * Searches the Yandex Music catalog for the video shot of a song: a short looping portrait
+ * video without sound, like a Spotify Canvas. No account is needed, but Yandex Music
+ * blocks the search (HTTP 451) in some countries.
+ */
+final class YandexMusicCatalog {
+
+    private static final String SEARCH_URL = "https://api.music.yandex.net/search";
+    private static final String USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36";
+
+    /**
+     * Response code of the search in the countries where Yandex Music blocks it.
+     */
+    private static final int HTTP_REGION_BLOCKED = 451;
+
+    private static final int CONNECT_TIMEOUT_MILLISECONDS = 10_000;
+    private static final int READ_TIMEOUT_MILLISECONDS = 20_000;
+
+    /**
+     * Only the first results are checked, the others are usually covers and karaoke versions.
+     */
+    private static final int MAX_CHECKED_RESULTS = 10;
+
+    private static final int SCORE_EXACT_TITLE = 20;
+    private static final int SCORE_PARTIAL_TITLE = 8;
+    private static final int SCORE_ALBUM = 10;
+
+    /**
+     * If Yandex Music blocked the search in this country. It is not searched again until the app restarts.
+     */
+    private static volatile boolean searchBlocked;
+
+    private YandexMusicCatalog() {
+    }
+
+    /**
+     * @return The MP4 url of the video shot of a song, or null if it has none.
+     */
+    @Nullable
+    static String findVideoShot(String title, String artist, @Nullable String album,
+                                long expectedDurationMs)
+            throws IOException, JSONException {
+        if (searchBlocked) return null;
+
+        String query = normalize(title).contains(normalize(artist)) ? title : artist + " " + title;
+        String url = SEARCH_URL + "?type=track&page=0&text=" + UrlEncoding.encode(query);
+
+        HttpURLConnection connection = Requester.openConnection(url);
+        connection.setConnectTimeout(CONNECT_TIMEOUT_MILLISECONDS);
+        connection.setReadTimeout(READ_TIMEOUT_MILLISECONDS);
+        connection.setRequestProperty("User-Agent", USER_AGENT);
+        final int responseCode = connection.getResponseCode();
+        if (responseCode / 100 != 2) {
+            connection.disconnect();
+            if (responseCode == HTTP_REGION_BLOCKED) {
+                Logger.printInfo(() -> "Yandex Music is not available in this country, not searching again until the app restarts");
+                searchBlocked = true;
+                return null;
+            }
+            throw new IOException("HTTP " + responseCode + ": " + url);
+        }
+
+        JSONObject result = new JSONObject(Requester.parseStringAndDisconnect(connection)).optJSONObject("result");
+        JSONArray results = JsonUtils.findArray(result, "tracks", "results");
+        if (results == null) {
+            Logger.printDebug(() -> "No Yandex Music search results for: " + query);
+            return null;
+        }
+
+        String bestUrl = null;
+        int bestScore = 0;
+        for (int i = 0, length = Math.min(results.length(), MAX_CHECKED_RESULTS); i < length; i++) {
+            JSONObject track = results.getJSONObject(i);
+            if (!ArtworkDuration.matches(expectedDurationMs, track.optLong("durationMs"))) continue;
+
+            final int score = getScore(track, title, artist, album);
+            if (score <= bestScore) continue;
+
+            // The best match decides, even if it has no video shot. Another version
+            // of the song may have a video shot of something else.
+            bestScore = score;
+            String videoUrl = track.optString("backgroundVideoUri");
+            bestUrl = videoUrl.startsWith("https://") ? videoUrl : null;
+        }
+
+        final int score = bestScore;
+        String videoUrl = bestUrl;
+        Logger.printDebug(() -> "Yandex Music search: " + query + " best score: " + score + " video shot: " + videoUrl);
+        return videoUrl;
+    }
+
+    /**
+     * @return How well a search result matches the played song, or 0 if it is another song or artist.
+     */
+    private static int getScore(JSONObject track, String title, String artist, @Nullable String album) {
+        if (!track.optBoolean("available", true) || !artistMatches(artist, track.optJSONArray("artists"))) {
+            return 0;
+        }
+
+        String name = track.optString("title");
+        String version = track.optString("version");
+        String normalizedTitle = normalize(title);
+        String normalizedName = normalize(name);
+        String normalizedFullName = version.isEmpty() ? normalizedName : normalize(name + " " + version);
+
+        int score;
+        if (normalizedFullName.equals(normalizedTitle)) {
+            score = SCORE_EXACT_TITLE;
+        } else if (!normalizedName.isEmpty() && (normalizedTitle.contains(normalizedName)
+                || normalizedName.contains(normalizedTitle))) {
+            score = SCORE_PARTIAL_TITLE;
+        } else {
+            return 0;
+        }
+
+        if (album != null) {
+            JSONArray albums = track.optJSONArray("albums");
+            JSONObject firstAlbum = JsonUtils.findObject(albums, 0);
+            if (firstAlbum != null && normalize(firstAlbum.optString("title")).equals(normalize(album))) {
+                score += SCORE_ALBUM;
+            }
+        }
+        return score;
+    }
+
+    private static boolean artistMatches(String requested, @Nullable JSONArray artists) {
+        if (artists == null) return false;
+
+        List<String> foundArtists = new ArrayList<>();
+        for (JSONObject found : JsonUtils.objects(artists)) {
+            foundArtists.addAll(splitArtists(found.optString("name")));
+        }
+
+        List<String> requestedArtists = splitArtists(requested);
+        return !requestedArtists.isEmpty() && foundArtists.containsAll(requestedArtists);
+    }
+
+    private static List<String> splitArtists(String artists) {
+        return ArtistCredits.splitForCatalog(artists, YandexMusicCatalog::normalize);
+    }
+
+    /**
+     * @return The text in lowercase letters and digits without accents, with single spaces between words.
+     */
+    private static String normalize(String text) {
+        return MetadataRules.normalizeForCatalog(text, false);
+    }
+}

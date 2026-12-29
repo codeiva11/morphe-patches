@@ -7,6 +7,8 @@
 
 package app.morphe.extension.music.patches.lyrics.ui;
 
+import static app.morphe.extension.shared.ui.ColorAlpha.withOpacity;
+
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
@@ -21,6 +23,7 @@ import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.Shader;
 import android.icu.text.BreakIterator;
+import android.os.SystemClock;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
@@ -32,12 +35,14 @@ import android.widget.TextView;
 
 import androidx.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
 import app.morphe.extension.music.patches.lyrics.LyricsManager;
+import app.morphe.extension.music.patches.lyrics.derive.LyricsTuningConfig;
 import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 import app.morphe.extension.music.patches.lyrics.romanizers.ScriptDetector;
 import app.morphe.extension.music.patches.lyrics.ui.SpringEasing.LyricsSpring;
@@ -66,12 +71,17 @@ final class LyricsLineView extends TextView {
     public static final int LINE_VISIBILITY_MS = 250;
 
     private List<WordTiming> wordTimings = Collections.emptyList();
+    private List<WordTiming> readingTimings = Collections.emptyList();
     long positionMs = Long.MIN_VALUE;
     boolean allSung = false;
     private int unsungColor;
+    private int customBaseColor;
     private boolean sweepEnabled;
     int originalTextStart;
     private float[] lineMaxSungX;
+    /** The word currently being sung, so karaoke lights it alone. */
+    private float[] lineKaraokeStartX;
+    private float[] lineKaraokeEndX;
     private Layout cachedLayout;
     /** Where the word starts and ends being sung, in the direction its script runs. */
     private float[] cachedWordLeadX;
@@ -97,7 +107,13 @@ final class LyricsLineView extends TextView {
     @Nullable
     private Long adjustedEndTimeMs = null;
     private long lastDrawnClockPos = Long.MIN_VALUE;
-
+    @Nullable
+    private SeekState seekState;
+    private int lastHighlightMgrSeekGen = Integer.MIN_VALUE;
+    private int lastHighlightTapSeekGen = Integer.MIN_VALUE;
+    private int lastDrawMgrSeekGen = Integer.MIN_VALUE;
+    private int lastDrawTapSeekGen = Integer.MIN_VALUE;
+    private int lastReportedLayoutHeight = -1;
     private void releaseSyllableCache() {
         discardCache(syllableCache);
         syllableCache = null;
@@ -162,14 +178,36 @@ final class LyricsLineView extends TextView {
     }
 
     void onWordAnimationSettingsChanged() {
-        if (!shouldUseSyllableCache()) {
-            releaseSyllableCache();
-        } else if (!Settings.LYRICS_WORD_SMOOTH_SWEEP.get()
-                && syllableCache != null && syllableCache.animator != null) {
-            syllableCache.animator.evictMasks();
-        }
+        // Rebuild on style change: evicting masks alone leaves the old sweep state in place.
+        releaseSyllableCache();
+        clearWordPaintState(true);
         requestLayout();
         invalidate();
+    }
+
+    /** Clears frozen karaoke clip arrays / animator sweep state so a finished line cannot keep painting its last word. */
+    public void clearWordPaintState() {
+        clearWordPaintState(false);
+    }
+
+    /**
+     /** @param hard also clears emphasis/elevation when the line leaves the active role. */
+    public void clearWordPaintState(boolean hard) {
+        if (lineKaraokeStartX != null) {
+            Arrays.fill(lineKaraokeStartX, Float.NaN);
+            Arrays.fill(lineKaraokeEndX, Float.NaN);
+        }
+        if (lineMaxSungX != null) {
+            Arrays.fill(lineMaxSungX, Float.NaN);
+        }
+        if (syllableCache != null && syllableCache.animator != null) {
+            if (hard) {
+                syllableCache.animator.reset();
+            } else {
+                syllableCache.animator.clearSeekProgress();
+            }
+        }
+        lastDrawnClockPos = Long.MIN_VALUE;
     }
 
     @SuppressWarnings("ConstantValue")
@@ -183,6 +221,7 @@ final class LyricsLineView extends TextView {
         cachedLayout = null;
         cachedText = null;
         releaseSyllableCache();
+        clearWordPaintState();
         if (fittedState != null && !Objects.equals(fittedState.text, text)) {
             fittedState.width = -1;
         }
@@ -198,6 +237,8 @@ final class LyricsLineView extends TextView {
     }
 
     private final LyricsFit.FittedState fittedState = new LyricsFit.FittedState();
+    private int lastContentWidthPx = -1;
+    private int lastInvariantWidthPx = -1;
 
     int transStart = -1;
     int transEnd = -1;
@@ -261,12 +302,14 @@ final class LyricsLineView extends TextView {
     @Nullable
     private StaticLayout exitingTransLayout;
     private int exitingTransWidth = -1;
+    private int exitingTransFontRevision = -1;
 
     @Nullable
     private String exitingRomaText;
     @Nullable
     private StaticLayout exitingRomaLayout;
     private int exitingRomaWidth = -1;
+    private int exitingRomaFontRevision = -1;
     private List<WordTiming> exitingRomaTimings = Collections.emptyList();
     private boolean exitingShowSyllableRomanization;
     private boolean exitingRubyActive;
@@ -281,6 +324,8 @@ final class LyricsLineView extends TextView {
     private boolean isCentered;
     /** How far a background vocal is open. Its measured height follows this. */
     private float secondaryFraction = 1f;
+    /** Paint-level alpha for background vocal reveal, keeping View.alpha at 1.0f to avoid HWUI FBOs. */
+    private float secondaryRevealAlpha = LyricsColors.ACTIVE_BG_ALPHA;
     private int secondaryFullHeight;
     /** Whether the background vocal takes room in the layout, which it gives up at once when closing. */
     private boolean secondaryLayoutVisible = true;
@@ -291,6 +336,10 @@ final class LyricsLineView extends TextView {
     @Nullable
     private ValueAnimator secondaryAnimator;
 
+    static int secondarySpacingPx() {
+        return SECONDARY_SPACING_PX;
+    }
+
     LyricsLineView(Context context) {
         super(context);
     }
@@ -299,16 +348,20 @@ final class LyricsLineView extends TextView {
         this.scrollEngine = engine;
     }
 
+    void setSeekState(@Nullable SeekState seekState) {
+        this.seekState = seekState;
+    }
+
     /**
-     * {@return how much room a background vocal is about to take or give back, which the
-     * layout has not applied yet}
+     * {@return how much room a background vocal is about to take or give back when it opens
+     * or closes to targetVisible, which the layout has not applied yet}
      */
-    int getPendingLayoutDelta() {
+    int getPendingLayoutDelta(boolean targetVisible) {
         if (!isSecondary) {
             return 0;
         }
         final int fullH = secondaryFullHeight > 0 ? secondaryFullHeight : getMeasuredHeight();
-        final int targetH = secondaryLayoutVisible
+        final int targetH = targetVisible
                 ? (fullH > 0 ? fullH + SECONDARY_SPACING_PX : Dim.dp(32))
                 : 0;
         final int committedH = getVisibility() == View.GONE ? 0 : committedSecondaryLayoutH;
@@ -317,8 +370,20 @@ final class LyricsLineView extends TextView {
 
     /** {@return the playback position now, with monotonic clock guard so words do not glitch backwards} */
     private long getLiveClockPositionMs() {
-        long rawPos = LyricsManager.getInstance().getPositionMs();
-        boolean isPlaying = LyricsManager.getInstance().isPlaying();
+        LyricsManager manager = LyricsManager.getInstance();
+        final boolean isPlaying = manager.isPlaying();
+        final int mgrSeekGen = manager.getExplicitSeekGeneration();
+        final int tapSeekGen = seekState != null ? seekState.tappedSeekGeneration() : 0;
+        if (mgrSeekGen != lastDrawMgrSeekGen || tapSeekGen != lastDrawTapSeekGen) {
+            lastDrawMgrSeekGen = mgrSeekGen;
+            lastDrawTapSeekGen = tapSeekGen;
+            lastDrawnClockPos = Long.MIN_VALUE;
+        }
+        long rawPos = manager.getPositionMs();
+        if (seekState != null) {
+            rawPos = seekState.resolveDrawPosition(
+                    rawPos, SystemClock.uptimeMillis(), isPlaying, manager.isExplicitSeekSettling());
+        }
         if (lastDrawnClockPos != Long.MIN_VALUE) {
             if (!isPlaying) {
                 if (Math.abs(rawPos - lastDrawnClockPos) <= 300L && (rawPos >= 200L || lastDrawnClockPos < 600L)) {
@@ -459,6 +524,7 @@ final class LyricsLineView extends TextView {
         float clamped = Math.max(0f, Math.min(1f, fraction));
         this.secondaryFraction = clamped;
         boolean shouldShowLayout = clamped > 0.001f;
+        this.secondaryRevealAlpha = shouldShowLayout ? LyricsColors.ACTIVE_BG_ALPHA : 0f;
         if (!shouldShowLayout && this.lastSecondaryReportedH < 0) {
             this.lastSecondaryReportedH = 0;
         }
@@ -470,7 +536,7 @@ final class LyricsLineView extends TextView {
         setScaleX(revealScale);
         setScaleY(revealScale);
         setTranslationY(slideY);
-        setAlpha(shouldShowLayout ? LyricsColors.ACTIVE_BG_ALPHA : 0f);
+        resetViewAlpha();
         setVisibility(shouldShowLayout ? View.VISIBLE : View.GONE);
         if (this.secondaryLayoutVisible != shouldShowLayout) {
             this.secondaryLayoutVisible = shouldShowLayout;
@@ -480,8 +546,39 @@ final class LyricsLineView extends TextView {
         invalidate();
     }
 
+    private float effectiveContentAlpha() {
+        return ownsSecondaryExpansionAlpha()
+                ? contentReveal * secondaryRevealAlpha
+                : contentReveal;
+    }
+
+    void prewarmUpcomingSecondary() {
+        if (!isSecondary || !shouldUseSyllableCache()) {
+            return;
+        }
+        int width = getWidth() > 0
+                ? (getWidth() - getPaddingLeft() - getPaddingRight())
+                : (getMeasuredWidth() > 0
+                        ? (getMeasuredWidth() - getPaddingLeft() - getPaddingRight())
+                        : lastContentWidthPx);
+        CharSequence text = getText();
+        if (width > 0 && Utils.isNotEmpty(text)) {
+            SyllableRomanCache cache = syllableCacheFor(width, text);
+            if (cache != null && cache.animator != null) {
+                cache.animator.prewarmRenderStep();
+            }
+        }
+    }
+
     private static float secondaryScale(float fraction) {
         return SECONDARY_CLOSED_SCALE + (1f - SECONDARY_CLOSED_SCALE) * fraction;
+    }
+
+    /** Background vocal fades use paint alpha, so the view itself stays opaque and avoids HWUI layers. */
+    private void resetViewAlpha() {
+        if (getAlpha() != 1.0f) {
+            setAlpha(1.0f);
+        }
     }
 
     private boolean ownsSecondaryExpansionAlpha() {
@@ -517,9 +614,7 @@ final class LyricsLineView extends TextView {
             setScaleX(1f);
             setScaleY(1f);
             setTranslationY(0f);
-            if (getAlpha() != 1.0f) {
-                setAlpha(1.0f);
-            }
+            resetViewAlpha();
             if (getVisibility() != View.VISIBLE) {
                 setVisibility(View.VISIBLE);
             }
@@ -543,13 +638,15 @@ final class LyricsLineView extends TextView {
                 if (getVisibility() != View.GONE) {
                     setVisibility(View.GONE);
                 }
-                setAlpha(0f);
+                secondaryRevealAlpha = 0f;
+                resetViewAlpha();
                 setTranslationY(computeSecondarySlideMaxY());
             } else {
                 if (getVisibility() != View.VISIBLE) {
                     setVisibility(View.VISIBLE);
                 }
-                setAlpha(LyricsColors.ACTIVE_BG_ALPHA);
+                secondaryRevealAlpha = LyricsColors.ACTIVE_BG_ALPHA;
+                resetViewAlpha();
                 setScaleX(1f);
                 setScaleY(1f);
                 setTranslationY(0f);
@@ -579,7 +676,7 @@ final class LyricsLineView extends TextView {
             }
             final int effectiveW = getWidth() > 0 ? getWidth() : getMeasuredWidth();
             final float startProgress = Math.max(0f, Math.min(1f, secondaryFraction));
-            final float startAlpha = getVisibility() == View.VISIBLE ? getAlpha() : 0f;
+            final float startAlpha = getVisibility() == View.VISIBLE ? secondaryRevealAlpha : 0f;
             final float initScale = secondaryScale(startProgress);
             final float initSlideY = computeSecondarySlideMaxY() * (1f - startProgress);
 
@@ -588,7 +685,8 @@ final class LyricsLineView extends TextView {
             setScaleX(initScale);
             setScaleY(initScale);
             setTranslationY(initSlideY);
-            setAlpha(startAlpha);
+            resetViewAlpha();
+            secondaryRevealAlpha = startAlpha;
 
             secondaryLayoutVisible = true;
             secondaryAnimatingExit = false;
@@ -601,10 +699,11 @@ final class LyricsLineView extends TextView {
 
             LyricsSpring spring = SpringEasing.springFor(Math.round(baseDuration), 0L);
             long inScaleMs = Math.max(1L, Math.round(spring.totalMs));
-            float alphaDelayMs = Math.min(60f, baseDuration * 0.08f);
-            float alphaDurMs = Math.max(240f, Math.min(420f, baseDuration * 0.72f));
+            float alphaDelayMs = Math.min(110f, baseDuration * 0.18f);
+            float alphaDurMs = Math.max(220f, Math.min(400f, baseDuration * 0.65f));
             long totalMs = Math.max(inScaleMs, Math.round(alphaDelayMs + alphaDurMs));
 
+            int[] cachedPivotDims = new int[]{effectiveW, getHeight() > 0 ? getHeight() : secondaryFullHeight};
             ValueAnimator animator = ValueAnimator.ofFloat(0f, (float) totalMs);
             animator.setDuration(totalMs);
             animator.setInterpolator(new LinearInterpolator());
@@ -612,19 +711,12 @@ final class LyricsLineView extends TextView {
                 float tMs = (Float) animation.getAnimatedValue();
                 float scaleProgress = startProgress + (1f - startProgress) * spring.value(Math.min(tMs, (float) inScaleMs));
                 secondaryFraction = Math.max(0f, Math.min(1f, scaleProgress));
-                float scale = secondaryScale(scaleProgress);
-                float slideY = computeSecondarySlideMaxY() * (1f - scaleProgress);
-                int w = getWidth() > 0 ? getWidth() : getMeasuredWidth();
-                setPivotX(computeLinePivotX(w));
-                setPivotY(computeSecondaryPivotY());
-                setScaleX(scale);
-                setScaleY(scale);
-                setTranslationY(slideY);
+                applySecondaryTransform(scaleProgress, cachedPivotDims);
 
                 float alphaFrac = Math.max(0f, Math.min(1f, (tMs - alphaDelayMs) / alphaDurMs));
                 float easedAlpha = LyricsViewSupport.LINEAR_OUT_SLOW_IN.getInterpolation(alphaFrac);
-                setAlpha(startAlpha + (LyricsColors.ACTIVE_BG_ALPHA - startAlpha) * easedAlpha);
-                invalidate();
+                float nextAlpha = startAlpha + (LyricsColors.ACTIVE_BG_ALPHA - startAlpha) * easedAlpha;
+                setSecondaryRevealAlpha(nextAlpha);
             });
             animator.addListener(new AnimatorListenerAdapter() {
                 @Override
@@ -632,7 +724,7 @@ final class LyricsLineView extends TextView {
                     if (secondaryAnimator == animation) {
                         secondaryAnimator = null;
                         secondaryFraction = 1f;
-                        setAlpha(LyricsColors.ACTIVE_BG_ALPHA);
+                        secondaryRevealAlpha = LyricsColors.ACTIVE_BG_ALPHA;
                         setScaleX(1f);
                         setScaleY(1f);
                         setTranslationY(0f);
@@ -643,18 +735,28 @@ final class LyricsLineView extends TextView {
             secondaryAnimator = animator;
             animator.start();
         } else {
+            final int measuredExitH = getHeight() > 0 ? getHeight() : secondaryFullHeight;
+            if (measuredExitH > 0) {
+                secondaryFullHeight = measuredExitH;
+            }
             secondaryLayoutVisible = false;
             secondaryAnimatingExit = true;
             if (getVisibility() != View.VISIBLE) {
                 setVisibility(View.VISIBLE);
             }
-            updateSecondaryLayoutMargins(secondaryFullHeight);
+            resetViewAlpha();
+            updateSecondaryLayoutMargins(measuredExitH);
             reportSecondaryLayoutHeight();
             requestLayout();
 
             long outMs = Math.max(260L, Math.min(360L, Math.round(baseDuration * 0.8f)));
             final float startProgress = Math.max(0.05f, secondaryFraction);
-            final float startAlpha = Math.max(0.05f, getAlpha());
+            final float startAlpha = Math.max(0.05f, secondaryRevealAlpha);
+            int[] cachedPivotDims = new int[]{
+                    getWidth() > 0 ? getWidth() : getMeasuredWidth(),
+                    measuredExitH};
+            setPivotX(computeLinePivotX(cachedPivotDims[0]));
+            setPivotY(computeSecondaryPivotY());
 
             ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
             animator.setDuration(outMs);
@@ -663,17 +765,9 @@ final class LyricsLineView extends TextView {
                 float f = (Float) animation.getAnimatedValue();
                 float val = startProgress * (1f - f);
                 secondaryFraction = val;
-                float scale = secondaryScale(val);
-                float slideY = computeSecondarySlideMaxY() * (1f - val);
-                int w = getWidth() > 0 ? getWidth() : getMeasuredWidth();
-                setPivotX(computeLinePivotX(w));
-                setPivotY(computeSecondaryPivotY());
-                setScaleX(scale);
-                setScaleY(scale);
-                setTranslationY(slideY);
-                float alphaFade = Math.min(1f, f / 0.55f);
-                setAlpha(startAlpha * (1f - alphaFade));
-                invalidate();
+                applySecondaryTransform(val, cachedPivotDims);
+                float nextAlpha = startAlpha * (1f - f);
+                setSecondaryRevealAlpha(nextAlpha);
             });
             animator.addListener(new AnimatorListenerAdapter() {
                 @Override
@@ -682,17 +776,44 @@ final class LyricsLineView extends TextView {
                         secondaryAnimator = null;
                         secondaryAnimatingExit = false;
                         secondaryFraction = 0f;
+                        secondaryRevealAlpha = 0f;
                         setTranslationY(computeSecondarySlideMaxY());
-                        setVisibility(View.GONE);
-                        setAlpha(0f);
+                        if (getVisibility() != View.GONE) {
+                            setVisibility(View.GONE);
+                        }
                         updateSecondaryLayoutMargins(0);
-                        requestLayout();
-                        invalidate();
                     }
                 }
             });
             secondaryAnimator = animator;
             animator.start();
+        }
+    }
+
+    /**
+     * Scales and slides a secondary line while it is shown or hidden.
+     *
+     * @param pivotSize Width and height the pivot was last set for, updated if they changed.
+     */
+    private void applySecondaryTransform(float progress, int[] pivotSize) {
+        final int width = getWidth() > 0 ? getWidth() : getMeasuredWidth();
+        final int height = getHeight() > 0 ? getHeight() : secondaryFullHeight;
+        if (width != pivotSize[0] || height != pivotSize[1]) {
+            pivotSize[0] = width;
+            pivotSize[1] = height;
+            setPivotX(computeLinePivotX(width));
+            setPivotY(computeSecondaryPivotY());
+        }
+        final float scale = secondaryScale(progress);
+        setScaleX(scale);
+        setScaleY(scale);
+        setTranslationY(computeSecondarySlideMaxY() * (1f - progress));
+    }
+
+    private void setSecondaryRevealAlpha(float alpha) {
+        if (Math.abs(alpha - secondaryRevealAlpha) > 0.001f) {
+            secondaryRevealAlpha = alpha;
+            invalidate();
         }
     }
 
@@ -796,6 +917,7 @@ final class LyricsLineView extends TextView {
                 syllableCache.animator.reset();
             }
         }
+        // Keep the animator alive so an overlapping line can finish its last word.
         if (instant || !lineLookInitialized) {
             lineLookInitialized = true;
             cancelLineLookAnimator();
@@ -891,11 +1013,9 @@ final class LyricsLineView extends TextView {
             }
             setScaleX(lookCurScale);
             setScaleY(lookCurScale);
-            if (getAlpha() != 1.0f) {
-                setAlpha(1.0f);
-            }
-        } else if (!Settings.LYRICS_SPLIT_BACKGROUND.get() && getAlpha() != 1.0f) {
-            setAlpha(1.0f);
+            resetViewAlpha();
+        } else if (!Settings.LYRICS_SPLIT_BACKGROUND.get()) {
+            resetViewAlpha();
         }
         invalidate();
     }
@@ -905,7 +1025,7 @@ final class LyricsLineView extends TextView {
      * settles the old target and the next change starts from there.
      */
     private void cancelLineLookAnimator() {
-        final ValueAnimator running = lineLookAnimator;
+        ValueAnimator running = lineLookAnimator;
         lineLookAnimator = null;
         if (running != null) {
             running.cancel();
@@ -986,10 +1106,12 @@ final class LyricsLineView extends TextView {
             LyricsScrollEngine engine,
             int rowIndex,
             boolean enabled,
-            float now) {
+            float now,
+            boolean useScrollStagger) {
         boolean active = false;
         if (!isSecondary) {
-            engine.onInnerPlaced(mainVocalFlip, rowIndex, (float) (getTop() + leadingMainOffsetPx()), enabled);
+            engine.onInnerPlaced(mainVocalFlip, rowIndex, (float) (getTop() + leadingMainOffsetPx()),
+                    enabled, useScrollStagger);
             float mainTransY = enabled ? mainVocalFlip.translation(now) : 0f;
             if (Math.abs(mainTransY - getTranslationY()) > 0.1f) {
                 setTranslationY(mainTransY);
@@ -999,7 +1121,7 @@ final class LyricsLineView extends TextView {
             }
             float transTop = resolveTranslationBlockTopY();
             if (!Float.isNaN(transTop)) {
-                engine.onInnerPlaced(translationFlip, rowIndex, transTop, enabled);
+                engine.onInnerPlaced(translationFlip, rowIndex, transTop, enabled, useScrollStagger);
                 translationFlipOffsetY = enabled ? translationFlip.translation(now) : 0f;
                 boolean transActive = translationFlip.hasActiveLayers(now);
                 if (Math.abs(translationFlipOffsetY) > 0.1f) {
@@ -1083,6 +1205,10 @@ final class LyricsLineView extends TextView {
             setPivotX(computeLinePivotX(w));
             setPivotY(h * 0.5f);
         }
+        if (w != oldw || h != oldh) {
+            invalidateReadingLayouts(w - getPaddingLeft() - getPaddingRight());
+            invalidate();
+        }
     }
 
     @Override
@@ -1163,6 +1289,9 @@ final class LyricsLineView extends TextView {
             if (syllableCache != null && syllableCache.animator != null) {
                 syllableCache.animator.reset();
             }
+        } else {
+            // Drop emphasis so the last sung word does not stay raised through release.
+            clearWordPaintState(true);
         }
         postInvalidateOnAnimation();
     }
@@ -1315,11 +1444,9 @@ final class LyricsLineView extends TextView {
     private boolean clearExitingRegionState(int kind) {
         boolean rebuildCache = false;
         if (kind == REVEAL_ROMA) {
-            rebuildCache = (exitingShowSyllableRomanization || exitingRubyActive)
-                    && (syllableCache == null
-                    || !syllableCache.active
-                    || syllableCache.animator == null
-                    || syllableCache.animator.needsExitLayoutRebuild());
+            // The reading that was drawn while fading belongs to the old mode. Rebuild once the
+            // fade ends instead of trusting animator flags that may describe an earlier mode.
+            rebuildCache = exitingShowSyllableRomanization || exitingRubyActive;
             if (rebuildCache) {
                 stashCurrentSyllableCache();
             }
@@ -1334,21 +1461,13 @@ final class LyricsLineView extends TextView {
         if (exitingTransText == null || exitingTransText.isEmpty() || widthPx <= 0) {
             return null;
         }
-        if (exitingTransLayout == null || exitingTransWidth != widthPx) {
+        final int fontRevision = LyricsFontManager.revision();
+        if (exitingTransLayout == null || exitingTransWidth != widthPx
+                || exitingTransFontRevision != fontRevision) {
             exitingTransWidth = widthPx;
-            TextPaint transPaint = new TextPaint(getPaint());
-            transPaint.setTextSize(getTextSize() * LyricsSpanBuilder.TRANSLATION_RELATIVE_SIZE);
-            LyricsViewSupport.applyLyricsBoldPaint(transPaint);
-            transPaint.setLetterSpacing(0f);
-            final boolean isTransRtl = LyricsSpanBuilder.isRtlText(exitingTransText);
-            Layout.Alignment transAlign =
-                    LyricsSpanBuilder.resolveAlignment(isTransRtl, isRightAligned, isCentered);
-            exitingTransLayout = StaticLayout.Builder.obtain(
-                            exitingTransText, 0, exitingTransText.length(), transPaint, widthPx)
-                    .setAlignment(transAlign)
-                    .setIncludePad(false)
-                    .setLineSpacing(0f, 1.18f)
-                    .build();
+            exitingTransFontRevision = fontRevision;
+            exitingTransLayout = buildSecondaryStaticLayout(
+                    exitingTransText, true, widthPx, getTextSize(), isRightAligned, isCentered);
         }
         return exitingTransLayout;
     }
@@ -1358,20 +1477,13 @@ final class LyricsLineView extends TextView {
         if (exitingRomaText == null || exitingRomaText.isEmpty() || widthPx <= 0) {
             return null;
         }
-        if (exitingRomaLayout == null || exitingRomaWidth != widthPx) {
+        final int fontRevision = LyricsFontManager.revision();
+        if (exitingRomaLayout == null || exitingRomaWidth != widthPx
+                || exitingRomaFontRevision != fontRevision) {
             exitingRomaWidth = widthPx;
-            TextPaint romaPaint = new TextPaint(getPaint());
-            romaPaint.setTextSize(getTextSize() * LyricsSpanBuilder.TRANSLATION_RELATIVE_SIZE);
-            LyricsViewSupport.applyLyricsBoldPaint(romaPaint);
-            romaPaint.setLetterSpacing(0f);
-            Layout.Alignment romaAlign =
-                    LyricsSpanBuilder.resolveAlignment(false, isRightAligned, isCentered);
-            exitingRomaLayout = StaticLayout.Builder.obtain(
-                            exitingRomaText, 0, exitingRomaText.length(), romaPaint, widthPx)
-                    .setAlignment(romaAlign)
-                    .setIncludePad(false)
-                    .setLineSpacing(0f, 1.18f)
-                    .build();
+            exitingRomaFontRevision = fontRevision;
+            exitingRomaLayout = buildSecondaryStaticLayout(
+                    exitingRomaText, false, widthPx, getTextSize(), isRightAligned, isCentered);
         }
         return exitingRomaLayout;
     }
@@ -1456,7 +1568,7 @@ final class LyricsLineView extends TextView {
                 return null;
             }
 
-            final String fallbackText = syllables.mainText != null ? syllables.mainText.trim() : null;
+            String fallbackText = syllables.mainText != null ? syllables.mainText.trim() : null;
             syllables.ensureSyllableHitBounds();
             if (syllables.sylShiftedLeadX == null || syllables.sylShiftedTrailX == null) {
                 return fallbackText;
@@ -1582,18 +1694,64 @@ final class LyricsLineView extends TextView {
         return super.onTouchEvent(event);
     }
 
+    /** Reading timings stay separate from the lyric's timings. */
+    void setReadingTimings(@Nullable List<WordTiming> timings) {
+        readingTimings = timings != null ? timings : Collections.emptyList();
+    }
+
+    void setCustomBaseColor(int color) {
+        int normalized = color != 0 ? (color | 0xFF000000) : 0;
+        if (this.customBaseColor != normalized) {
+            this.customBaseColor = normalized;
+            releaseSyllableCache();
+            invalidate();
+        }
+    }
+
+    int getCustomBaseColor() {
+        return customBaseColor;
+    }
+
+    int effectiveLineTextColor() {
+        return customBaseColor != 0 ? customBaseColor : LyricsColors.lineTextColor();
+    }
+
+    int effectiveSecondaryTextColor() {
+        return customBaseColor != 0
+                ? LyricsDuetColors.toSecondaryColor(customBaseColor)
+                : LyricsColors.secondaryTextColor();
+    }
+
+    int effectiveUnsungWordColor() {
+        return customBaseColor != 0
+                ? LyricsDuetColors.toUnsungColor(customBaseColor)
+                : LyricsColors.unsungWordColor();
+    }
+
     void setHighlight(List<WordTiming> timings, long posMs, boolean sung,
                       int unsungCol, int origStart) {
-        if (this.positionMs == posMs && this.allSung == sung
+        LyricsManager manager = LyricsManager.getInstance();
+        final int mgrSeekGen = manager.getExplicitSeekGeneration();
+        final int tapSeekGen = seekState != null ? seekState.tappedSeekGeneration() : 0;
+        final boolean explicitSeek =
+                (lastHighlightMgrSeekGen != Integer.MIN_VALUE && mgrSeekGen != lastHighlightMgrSeekGen)
+                || (lastHighlightTapSeekGen != Integer.MIN_VALUE && tapSeekGen != lastHighlightTapSeekGen);
+        lastHighlightMgrSeekGen = mgrSeekGen;
+        lastHighlightTapSeekGen = tapSeekGen;
+
+        if (!explicitSeek && this.positionMs == posMs && this.allSung == sung
                 && this.unsungColor == unsungCol
                 && this.originalTextStart == origStart
                 && this.wordTimings == timings) {
             return;
         }
-        final boolean isPlaying = LyricsManager.getInstance().isPlaying();
-        final boolean backwardSeek = (!sung && this.positionMs != Long.MIN_VALUE && posMs != Long.MIN_VALUE
+        final boolean isPlaying = manager.isPlaying();
+        final boolean backwardThreshold = this.positionMs != Long.MIN_VALUE && posMs != Long.MIN_VALUE
                 && ((isPlaying ? posMs < this.positionMs - 600L : posMs < this.positionMs - 400L)
-                || (posMs < 200L && this.positionMs >= 600L)));
+                || (posMs < 200L && this.positionMs >= 600L));
+        final boolean explicitBackwardSeek = explicitSeek && !sung && posMs != Long.MIN_VALUE
+                && (this.positionMs == Long.MIN_VALUE || this.allSung || posMs <= this.positionMs);
+        final boolean backwardSeek = !sung && (backwardThreshold || explicitBackwardSeek);
         List<WordTiming> nextTimings = timings != null ? timings : Collections.emptyList();
         boolean hasRealTimings = false;
         for (WordTiming wt : nextTimings) {
@@ -1607,21 +1765,24 @@ final class LyricsLineView extends TextView {
                 || this.unsungColor != unsungCol
                 || this.sweepEnabled != hasRealTimings;
         this.wordTimings = nextTimings;
+        if (nextTimings.isEmpty()) {
+            clearWordPaintState();
+        }
         this.positionMs = posMs;
         if (posMs == Long.MIN_VALUE || backwardSeek) {
-            this.lastDrawnClockPos = Long.MIN_VALUE;
-            if (syllableCache != null && syllableCache.animator != null) {
-                if (backwardSeek) {
-                    syllableCache.animator.reset();
-                } else {
-                    syllableCache.animator.clearSeekProgress();
-                }
-            }
+            clearWordPaintState(backwardSeek);
+            lastDrawMgrSeekGen = mgrSeekGen;
+            lastDrawTapSeekGen = tapSeekGen;
         }
+        final boolean becameAllSung = sung && !this.allSung;
         this.allSung = sung;
         this.sweepEnabled = hasRealTimings;
         this.unsungColor = unsungCol;
         this.originalTextStart = origStart;
+        if (becameAllSung) {
+            // Clear the last word's clip so wrapped visual lines light up on completion.
+            clearWordPaintState();
+        }
         if (structuralChange) {
             cachedLayout = null;
             releaseSyllableCache();
@@ -1757,6 +1918,10 @@ final class LyricsLineView extends TextView {
         return Math.min(probe, clusters.length - 1);
     }
 
+    private int contentWidthPx() {
+        return LyricsLayoutCalc.contentWidthPx(getWidth(), getPaddingLeft(), getPaddingRight());
+    }
+
     private int textOriginX() {
         return getCompoundPaddingLeft();
     }
@@ -1800,7 +1965,7 @@ final class LyricsLineView extends TextView {
         if (firstLine > lastLine || alpha <= 0) {
             return;
         }
-        final int contentWidth = layout.getWidth();
+        final int contentWidth = Math.min(layout.getWidth(), contentWidthPx());
         if (contentWidth <= 0) {
             return;
         }
@@ -1846,7 +2011,10 @@ final class LyricsLineView extends TextView {
             return false;
         }
 
-        final float contentNow = contentReveal;
+        final float contentNow = effectiveContentAlpha();
+        if (contentNow <= 0f) {
+            return true;
+        }
         final float transShift = translationFlipOffsetY;
         final boolean hasTransShift = Math.abs(transShift) > 0.05f;
 
@@ -1915,7 +2083,8 @@ final class LyricsLineView extends TextView {
                     if (transformed) {
                         float scale = REGION_CLOSED_SCALE + (1f - REGION_CLOSED_SCALE) * scaleProg;
                         float slideY = (runAboveMain ? 1f : -1f) * REGION_SLIDE_FACTOR * runH * (1f - scaleProg);
-                        float pivotX = isRightAligned ? layout.getWidth() : (isCentered() ? layout.getWidth() * 0.5f : 0f);
+                        final int pivotWidth = Math.min(layout.getWidth(), contentWidthPx());
+                        float pivotX = isRightAligned ? pivotWidth : (isCentered() ? pivotWidth * 0.5f : 0f);
                         float pivotY = runAboveMain ? runBottom : runTop;
                         canvas.save();
                         canvas.translate(0f, slideY);
@@ -1947,14 +2116,14 @@ final class LyricsLineView extends TextView {
     }
 
     private void drawExitingOverlaysForBaseLayout(Canvas canvas, Layout layout, float contentNow, boolean hasWordSweep) {
-        final int widthPx = layout.getWidth();
+        final int widthPx = Math.min(layout.getWidth(), contentWidthPx());
         if (widthPx <= 0) return;
         final int originX = textOriginX();
         final int originY = textOriginY();
-        final int baseMainRgb = (LyricsColors.lineTextColor() | 0xFF000000);
+        final int baseMainRgb = (effectiveLineTextColor() | 0xFF000000);
         final int readingRgb = (activeLine
                 ? baseMainRgb
-                : (LyricsColors.secondaryTextColor() | 0xFF000000)) & 0x00FFFFFF;
+                : (effectiveSecondaryTextColor() | 0xFF000000)) & 0x00FFFFFF;
 
         if (romaStart < 0 && exitingRomaText != null && romaReveal > 0f) {
             StaticLayout exRoma = ensureExitingRomaLayout(widthPx);
@@ -1972,7 +2141,8 @@ final class LyricsLineView extends TextView {
                     int topY = layout.getLineBottom(mainLastLn) + Dim.dp(2f);
                     float scale = REGION_CLOSED_SCALE + (1f - REGION_CLOSED_SCALE) * romaScaleProgress;
                     float slideY = -REGION_SLIDE_FACTOR * exRoma.getHeight() * (1f - romaScaleProgress);
-                    float pivotX = isRightAligned ? exRoma.getWidth() : (isCentered ? exRoma.getWidth() * 0.5f : 0f);
+                    final int pivotWidth = Math.min(exRoma.getWidth(), widthPx);
+                    float pivotX = isRightAligned ? pivotWidth : (isCentered ? pivotWidth * 0.5f : 0f);
                     canvas.save();
                     canvas.translate(originX, originY + topY + slideY);
                     canvas.scale(scale, scale, pivotX, 0f);
@@ -1996,7 +2166,8 @@ final class LyricsLineView extends TextView {
                     float scale = REGION_CLOSED_SCALE + (1f - REGION_CLOSED_SCALE) * transScaleProgress;
                     float slideY = (exitingTransBeforeMain ? 1f : -1f)
                             * REGION_SLIDE_FACTOR * exTrans.getHeight() * (1f - transScaleProgress);
-                    float pivotX = isRightAligned ? exTrans.getWidth() : (isCentered ? exTrans.getWidth() * 0.5f : 0f);
+                    final int pivotWidth = Math.min(exTrans.getWidth(), widthPx);
+                    float pivotX = isRightAligned ? pivotWidth : (isCentered ? pivotWidth * 0.5f : 0f);
                     float pivotY = exitingTransBeforeMain ? exTrans.getHeight() : 0f;
                     canvas.save();
                     canvas.translate(originX, originY + topY + translationFlipOffsetY + slideY);
@@ -2026,16 +2197,92 @@ final class LyricsLineView extends TextView {
                 && sweepEnabled
                 && !smallRunHoldsWords
                 && Settings.LYRICS_WORD_SYNC.get()
-                && Settings.LYRICS_WORD_SMOOTH_SWEEP.get();
+                && Settings.isWordAnimSmooth();
+    }
+
+    private void invalidateReadingLayouts(int contentWidth) {
+        // Skip non-positive (zero-width / transient) measures so they can't poison the cached
+        // layout or reset lastContentWidthPx; the rebuild must happen at a real, settled width.
+        if (contentWidth <= 0) {
+            return;
+        }
+        if (contentWidth == lastContentWidthPx) {
+            return;
+        }
+        lastContentWidthPx = contentWidth;
+        cachedLayout = null;
+        fittedState.width = -1;
+        releaseSyllableCache();
+    }
+
+    /**
+     * Rebuilds the layouts at the next measure. Only reached from a panel width change, so the
+     * cache clearing cannot interrupt a background vocal animation. The width is not read here:
+     * before the pass settles it can be narrower than the final one, and a layout wrapped to it
+     * would stay.
+     */
+    void invalidateForPanelSizeChange() {
+        lastContentWidthPx = -1;
+        cachedLayout = null;
+        fittedState.width = -1;
+        releaseSyllableCache();
+        invalidate();
+        requestLayout();
+    }
+
+    /** Re-apply non-layout visual invariants after a width change so a transient can't leave a
+     * line scaled/pivoted/translated as if centered in an over-wide row. Does not touch alignment. */
+    private void reapplyVisualInvariants() {
+        final int width = getWidth();
+        if (!LyricsLayoutCalc.shouldReapplyVisualInvariants(
+                width, lastInvariantWidthPx, isSecondary && secondaryAnimator != null)) {
+            return;
+        }
+        lastInvariantWidthPx = width;
+        if (getHeight() <= 0) return;
+        // duet inset lives on the ROW; lineView itself must have no horizontal padding.
+        if (getPaddingLeft() != 0 || getPaddingRight() != 0) {
+            super.setPadding(0, getPaddingTop(), 0, getPaddingBottom());
+        }
+        setPivotX(computeLinePivotX(width));
+        // A background vocal animation owns pivotY/scale; don't reset them mid-flight.
+        if (isSecondary && secondaryAnimator != null) return;
+        setPivotY(getHeight() * 0.5f);
+        setScaleX(lookCurScale);
+        setScaleY(lookCurScale);
+        if (getTranslationX() != 0f) setTranslationX(0f);
+    }
+
+    @Override
+    public void setPadding(int left, int top, int right, int bottom) {
+        // lineView never needs horizontal padding; duet inset lives on the row. Clearing at the
+        // source keeps contentW == viewW so lines don't wrap into an over-wide row.
+        super.setPadding(0, top, 0, bottom);
+    }
+
+    private void reportMeasuredHeightChange() {
+        if (isSecondary || scrollEngine == null) return;
+        final int measuredHeight = getMeasuredHeight();
+        if (measuredHeight <= 0) return;
+        if (lastReportedLayoutHeight < 0) {
+            lastReportedLayoutHeight = measuredHeight;
+            return;
+        }
+        final int delta = measuredHeight - lastReportedLayoutHeight;
+        lastReportedLayoutHeight = measuredHeight;
+        if (delta != 0) {
+            scrollEngine.recordLayoutShift(this, delta);
+        }
     }
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
         final int width = getMeasuredWidth() - getPaddingLeft() - getPaddingRight();
+        invalidateReadingLayouts(width);
         CharSequence text = getText();
         if (width > 0 && Utils.isNotEmpty(text)) {
-            if (!showSyllableRomanization && !rubyActive && secondaryAnimator == null
+            if (secondaryAnimator == null
                     && LyricsFit.applyOrphanFit(this, width, text, fittedState)) {
                 // Not refitted while a background vocal opens, or its text jumps mid-animation.
                 cachedLayout = null;
@@ -2051,6 +2298,7 @@ final class LyricsLineView extends TextView {
                         + syllables.totalHeightPx + getPaddingBottom(), heightMeasureSpec));
             }
         }
+        if (width > 0) reportMeasuredHeightChange();
         secondaryFullHeight = getMeasuredHeight();
         if (isSecondary) {
             reportSecondaryLayoutHeight();
@@ -2071,6 +2319,7 @@ final class LyricsLineView extends TextView {
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
+        if (changed) reapplyVisualInvariants();
         if (isSecondary) {
             reportSecondaryLayoutHeight();
             final int margins = getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp
@@ -2102,7 +2351,7 @@ final class LyricsLineView extends TextView {
             super.onDraw(canvas);
         }
         try {
-            if (contentReveal <= 0f
+            if (effectiveContentAlpha() <= 0f
                     || unsungColor == 0
                     || !hasWordTimings()
                     || !sweepEnabled
@@ -2121,14 +2370,28 @@ final class LyricsLineView extends TextView {
             }
             Paint tp = getPaint();
             final int origStart = originalTextStart;
-
-            ensureWordCache(layout, text, tp, wordTimings, origStart);
+            // Stepped sweep merges by wordGroup; reading timings stay separate from the lyric's.
+            boolean stepped = Settings.isWordAnimKaraoke() || Settings.isWordAnimCharacter();
+            boolean hasReading = !readingTimings.isEmpty()
+                    || (romaStart >= 0 && romaEnd > romaStart);
+            // RTL/bidi reading layers are explicitly unsupported: keep their legacy timing list.
+            boolean mergeWords = (stepped || hasReading) && !isMainRunRtl(layout);
+            List<WordTiming> sweepTimings = mergeWords
+                    ? LyricsViewSupport.combinedWordTimings(wordTimings, readingTimings)
+                    : wordTimings;
+            ensureWordCache(layout, text, tp, sweepTimings, origStart);
 
             final int lineCount = cachedLineCount;
             if (lineMaxSungX == null || lineMaxSungX.length != lineCount) {
                 lineMaxSungX = new float[lineCount];
+                lineKaraokeStartX = new float[lineCount];
+                lineKaraokeEndX = new float[lineCount];
             }
             Arrays.fill(lineMaxSungX, 0, lineCount, Float.NaN);
+            Arrays.fill(lineKaraokeStartX, 0, lineCount, Float.NaN);
+            Arrays.fill(lineKaraokeEndX, 0, lineCount, Float.NaN);
+            final boolean karaokeMode = Settings.isWordAnimKaraoke();
+            final boolean characterMode = Settings.isWordAnimCharacter();
             int firstSungLine = -1;
             // For the fill below: a line with no words at all is not its case, and a plain line
             // paints its own words on the main run, so only the dual arrangement reaches it.
@@ -2156,7 +2419,7 @@ final class LyricsLineView extends TextView {
                     ? getLiveClockPositionMs()
                     : this.positionMs;
             for (int i = 0; i < cachedWordCount; i++) {
-                WordTiming timing = wordTimings.get(i);
+                WordTiming timing = sweepTimings.get(i);
                 final int s = timing.start() + origStart;
                 final int e = Math.min(timing.end() + origStart, text.length());
                 if (s < 0 || s >= text.length() || s >= e) {
@@ -2168,15 +2431,11 @@ final class LyricsLineView extends TextView {
                 if (!secondaryLine[lineNum]) {
                     wordOnMainRun = true;
                 }
-                float progress;
-                if (allSung || currentPos >= timing.endMs()) {
-                    progress = 1f;
-                } else if (currentPos <= timing.startMs()) {
-                    progress = 0f;
-                } else {
-                    progress = (float) (currentPos - timing.startMs())
-                            / (float) (timing.endMs() - timing.startMs());
-                }
+                float progress = allSung
+                        ? 1f
+                        : WordAnimationUtils.highlightFraction(
+                                timing.startMs(), timing.endMs(), currentPos,
+                                Settings.wordHighlightMode());
                 // A word still to come counts as unsung, so this has to sit ahead of the continue
                 // below or the line looks finished from its first word.
                 allWordsDone = allWordsDone && progress >= 1f;
@@ -2188,15 +2447,38 @@ final class LyricsLineView extends TextView {
                 }
 
                 final float lead = cachedWordLeadX[i];
+                final float trail = cachedWordTrailX[i];
+                final boolean isMainWord = romaStart < 0 || s < romaStart;
+                // Reading spans light themselves: mirroring a main word's window misses unmatched groups.
+                if (karaokeMode && activeLine && !allSung && !isMainWord
+                        && currentPos >= timing.startMs() && currentPos < timing.endMs()) {
+                    final boolean readingRtl = isRightToLeftLine(layout, lineNum);
+                    lineKaraokeStartX[lineNum] = readingRtl ? trail : lead;
+                    lineKaraokeEndX[lineNum] = readingRtl ? lead : trail;
+                    lineMaxSungX[lineNum] = readingRtl ? lead : trail;
+                }
+                // Character and karaoke both light whole words at once: no in-word sweep.
+                final float effectiveProgress = (characterMode || karaokeMode)
+                        ? (progress > 0f ? 1f : 0f)
+                        : progress;
                 // A word that runs on below shares its progress with the lines it reaches, so
                 // its own line takes only the share that falls here. For a word that fits, this
                 // is the progress itself.
                 final int charsOnFirstLine = Math.min(e, layout.getLineEnd(lineNum)) - s;
                 final float firstLineProgress = Math.min(1f,
-                        Math.max(0f, progress * (e - s) / (float) charsOnFirstLine));
-                final float edge = lead + (cachedWordTrailX[i] - lead) * firstLineProgress;
+                        Math.max(0f, effectiveProgress * (e - s) / (float) charsOnFirstLine));
+                final float edge = lead + (trail - lead) * firstLineProgress;
                 lineMaxSungX[lineNum] = extendSung(lineMaxSungX[lineNum], edge,
                         isRightToLeftLine(layout, lineNum));
+                // Karaoke lights only the word being sung; earlier words fall back to the
+                // unsung span underneath. The snapped edge above removes the in-word sweep.
+                // Stepped progress is 0/1, so use the word's time window to find the singing word.
+                if (karaokeMode && activeLine && !allSung
+                        && currentPos >= timing.startMs() && currentPos < timing.endMs()) {
+                    final boolean lnRtl = isRightToLeftLine(layout, lineNum);
+                    lineKaraokeStartX[lineNum] = lnRtl ? trail : lead;
+                    lineKaraokeEndX[lineNum] = lnRtl ? lead : trail;
+                }
                 final int wrappedEnd = cachedWordWrappedLine[i];
                 for (int ln = lineNum + 1; ln <= wrappedEnd && ln < lineCount; ln++) {
                     final int lineStart = layout.getLineStart(ln);
@@ -2228,6 +2510,11 @@ final class LyricsLineView extends TextView {
                         lineEdge = lineLeft + (reach - lineLeft) * lineProgress;
                     }
                     lineMaxSungX[ln] = extendSung(lineMaxSungX[ln], lineEdge, isLnRtl);
+                    if (karaokeMode && activeLine && !allSung
+                            && currentPos >= timing.startMs() && currentPos < timing.endMs()) {
+                        lineKaraokeStartX[ln] = isLnRtl ? reach : lineLeft;
+                        lineKaraokeEndX[ln] = isLnRtl ? lineRight : reach;
+                    }
                 }
             }
 
@@ -2248,7 +2535,7 @@ final class LyricsLineView extends TextView {
                     int sungMainWords = 0;
                     float partialMainProg = 0f;
                     for (int i = 0; i < cachedWordCount; i++) {
-                        WordTiming wt = wordTimings.get(i);
+                        WordTiming wt = sweepTimings.get(i);
                         int s = wt.start() + origStart;
                         if (s >= romaStart && s < romaEnd) continue;
                         if (wt.startMs() == LyricsLine.NO_TIME || wt.endMs() <= wt.startMs())
@@ -2319,8 +2606,8 @@ final class LyricsLineView extends TextView {
             final float sungReadingAlphaFactor = lineLookInitialized
                     ? lookCurReadingAlpha
                     : (lineAlpha * (activeLine ? LyricsColors.ACTIVE_READING_ALPHA
-                                    : (Color.alpha(LyricsColors.secondaryTextColor()) / 255f)));
-            final int baseRgb = LyricsColors.lineTextColor() & 0x00FFFFFF;
+                                    : (Color.alpha(effectiveSecondaryTextColor()) / 255f)));
+            final int baseRgb = effectiveLineTextColor() & 0x00FFFFFF;
             final int lyricColor = baseRgb | (alpha255(sungMainAlphaFactor) << 24);
             final int readingColor = baseRgb | (alpha255(sungReadingAlphaFactor) << 24);
             final boolean rtlRomaFullBrightness = perWordReading && !smallRunHoldsWords
@@ -2349,13 +2636,14 @@ final class LyricsLineView extends TextView {
             ColorFilter prevFilter = tp.getColorFilter();
             Shader prevShader = tp.getShader();
             int appliedColor = -1;
-            final boolean smoothSweep = Settings.LYRICS_WORD_SMOOTH_SWEEP.get();
-            final float featherHalf = Math.max(Dim.dp(6), getTextSize() * 0.30f);
+            final boolean smoothSweep = Settings.isWordAnimSmooth();
+            final float featherHalf = Math.max(Dim.dp(LyricsTuningConfig.get().gradient().featherDp()), getTextSize() * LyricsTuningConfig.get().gradient().featherEm());
 
+            final float contentNow = effectiveContentAlpha();
             canvas.save();
-            if (contentReveal < 1f) {
+            if (contentNow < 1f) {
                 layerPaint.setColor(Color.WHITE);
-                layerPaint.setAlpha(Math.round(255f * contentReveal));
+                layerPaint.setAlpha(Math.round(255f * contentNow));
                 canvas.saveLayer(0f, 0f, getWidth(), getHeight(), layerPaint);
             }
             canvas.translate(textOriginX(), textOriginY());
@@ -2366,6 +2654,11 @@ final class LyricsLineView extends TextView {
                     continue;
                 }
                 if (Float.isNaN(edge)) {
+                    continue;
+                }
+                // With no word being sung there is nothing to light; the base text already
+                // carries the unsung colour for everything already played.
+                if (karaokeMode && Float.isNaN(lineKaraokeStartX[ln])) {
                     continue;
                 }
                 if (romaLine[ln] && romaReveal <= 0.001f) {
@@ -2393,7 +2686,7 @@ final class LyricsLineView extends TextView {
                         tp.setShader(new LinearGradient(
                                 gStart, 0f, gEnd, 0f,
                                 new int[]{color, color, color & 0x00FFFFFF, color & 0x00FFFFFF},
-                                new float[]{0f, 0.1f, 0.9f, 1f},
+                                 WordAnimationUtils.GRADIENT_STOPS,
                                 Shader.TileMode.CLAMP));
                     } else {
                         tp.setShader(null);
@@ -2421,18 +2714,23 @@ final class LyricsLineView extends TextView {
                     canvas.scale(scale, scale, pivotX, pivotY);
                 }
                 final int clipTop = ln == 0 ? -textOriginY() : cachedLineTop[ln];
+                final boolean karaokeSpan = karaokeMode
+                        && !Float.isNaN(lineKaraokeStartX[ln])
+                        && !Float.isNaN(lineKaraokeEndX[ln]);
+                final float litLeft = karaokeSpan ? lineKaraokeStartX[ln] : lineL;
+                final float litRight = karaokeSpan ? lineKaraokeEndX[ln] : lineR;
                 if (isLnRtl) {
-                    final float clipLeft = Math.min(useFeather ? Math.max(lineL, edge - featherHalf) : edge, lineR);
-                    canvas.clipRect(clipLeft, clipTop, lineR, cachedLineBottom[ln]);
+                    final float clipLeft = Math.min(useFeather ? Math.max(litLeft, edge - featherHalf) : edge, litRight);
+                    canvas.clipRect(clipLeft, clipTop, litRight, cachedLineBottom[ln]);
                 } else {
-                    final float clipRight = Math.max(useFeather ? Math.min(lineR, edge + featherHalf) : edge, lineL);
-                    canvas.clipRect(lineL, clipTop, clipRight, cachedLineBottom[ln]);
+                    final float clipRight = Math.max(useFeather ? Math.min(litRight, edge + featherHalf) : edge, litLeft);
+                    canvas.clipRect(litLeft, clipTop, clipRight, cachedLineBottom[ln]);
                 }
                 layout.draw(canvas);
                 canvas.restore();
             }
             canvas.restore();
-            if (contentReveal < 1f) {
+            if (contentNow < 1f) {
                 canvas.restore();
             }
             tp.setShader(prevShader);
@@ -2492,6 +2790,7 @@ final class LyricsLineView extends TextView {
         final Long adjEndKey;
         final int accentColorKey;
         final float textSizeSpKey;
+        final int fontRevisionKey;
         final List<WordTimestamp> rawWordsKey;
         @Nullable
         final List<WordTimestamp> rawRomWordsKey;
@@ -2531,49 +2830,7 @@ final class LyricsLineView extends TextView {
                 @Nullable Long adjEndKey,
                 int accentColorKey,
                 float textSizeSpKey,
-                List<WordTimestamp> rawWordsKey,
-                @Nullable List<WordTimestamp> rawRomWordsKey) {
-            this(widthPx, fontSizePx, active, hasSyllableRomanization, hasRuby, animator, mainText,
-                    alignedSyllables, extraRomanHeightPx, extraRubyHeightPx, romaText, romaLayout,
-                    romaTopY, transText, transLayout, transTopY, mainTopY, totalHeightPx,
-                    mainLayoutHeight, rawMainTextKey, animatorRomArgKey,
-                    showSyllableRomanizationKey, rubyActiveKey, exitSylRomaKey, exitRubyKey,
-                    isSecondaryKey, isRightAlignedKey, isCenteredKey, adjEndKey, accentColorKey,
-                    textSizeSpKey, rawWordsKey, rawRomWordsKey, false, null);
-        }
-
-        SyllableRomanCache(
-                int widthPx,
-                float fontSizePx,
-                boolean active,
-                boolean hasSyllableRomanization,
-                boolean hasRuby,
-                @Nullable WordSweepAnimator animator,
-                @Nullable String mainText,
-                List<AlignedSyllable> alignedSyllables,
-                int extraRomanHeightPx,
-                int extraRubyHeightPx,
-                @Nullable String romaText,
-                @Nullable StaticLayout romaLayout,
-                int romaTopY,
-                @Nullable String transText,
-                @Nullable StaticLayout transLayout,
-                int transTopY,
-                int mainTopY,
-                int totalHeightPx,
-                int mainLayoutHeight,
-                @Nullable String rawMainTextKey,
-                @Nullable String animatorRomArgKey,
-                boolean showSyllableRomanizationKey,
-                boolean rubyActiveKey,
-                boolean exitSylRomaKey,
-                boolean exitRubyKey,
-                boolean isSecondaryKey,
-                boolean isRightAlignedKey,
-                boolean isCenteredKey,
-                @Nullable Long adjEndKey,
-                int accentColorKey,
-                float textSizeSpKey,
+                int fontRevisionKey,
                 List<WordTimestamp> rawWordsKey,
                 @Nullable List<WordTimestamp> rawRomWordsKey,
                 boolean pendingDeferredAnimator,
@@ -2609,6 +2866,7 @@ final class LyricsLineView extends TextView {
             this.adjEndKey = adjEndKey;
             this.accentColorKey = accentColorKey;
             this.textSizeSpKey = textSizeSpKey;
+            this.fontRevisionKey = fontRevisionKey;
             this.rawWordsKey = rawWordsKey;
             this.rawRomWordsKey = rawRomWordsKey;
             this.pendingDeferredAnimator = pendingDeferredAnimator;
@@ -2619,6 +2877,7 @@ final class LyricsLineView extends TextView {
                 int widthPx,
                 float fontSizePx,
                 float textSizeSp,
+                int fontRevision,
                 String rawMainText,
                 @Nullable String animatorRomArg,
                 boolean isSecondary,
@@ -2632,6 +2891,7 @@ final class LyricsLineView extends TextView {
                     && this.widthPx == widthPx
                     && Math.abs(this.fontSizePx - fontSizePx) < 0.5f
                     && Math.abs(this.textSizeSpKey - textSizeSp) < 0.01f
+                    && this.fontRevisionKey == fontRevision
                     && this.isSecondaryKey == isSecondary
                     && this.isRightAlignedKey == isRightAligned
                     && this.isCenteredKey == isCentered
@@ -2647,6 +2907,7 @@ final class LyricsLineView extends TextView {
                 int widthPx,
                 float fontSizePx,
                 float textSizeSp,
+                int fontRevision,
                 String rawMainText,
                 @Nullable String animatorRomArg,
                 boolean showSyllableRomanization,
@@ -2665,37 +2926,9 @@ final class LyricsLineView extends TextView {
                     && this.exitSylRomaKey == exitSylRoma
                     && this.exitRubyKey == exitRuby
                     && matchesInvariantKeys(
-                    widthPx, fontSizePx, textSizeSp, rawMainText, animatorRomArg,
+                    widthPx, fontSizePx, textSizeSp, fontRevision, rawMainText, animatorRomArg,
                     isSecondary, isRightAligned, isCentered, adjEnd, accentColor,
                     rawWords, rawRomWords);
-        }
-
-        boolean canTransitionInPlace(
-                int widthPx,
-                float fontSizePx,
-                float textSizeSp,
-                String rawMainText,
-                @Nullable String animatorRomArg,
-                boolean showSyllableRomanization,
-                boolean rubyActive,
-                boolean exitSylRoma,
-                boolean exitRuby,
-                boolean isSecondary,
-                boolean isRightAligned,
-                boolean isCentered,
-                @Nullable Long adjEnd,
-                int accentColor,
-                List<WordTimestamp> rawWords,
-                @Nullable List<WordTimestamp> rawRomWords) {
-            return animator != null
-                    && (this.showSyllableRomanizationKey || this.exitSylRomaKey) == (showSyllableRomanization || exitSylRoma)
-                    && (this.rubyActiveKey || this.exitRubyKey) == (rubyActive || exitRuby)
-                    && matchesInvariantKeys(
-                    widthPx, fontSizePx, textSizeSp, rawMainText, animatorRomArg,
-                    isSecondary, isRightAligned, isCentered, adjEnd, accentColor,
-                    rawWords, rawRomWords)
-                    && animator.canTransitionInPlace(
-                    showSyllableRomanization, rubyActive);
         }
 
         private static boolean wordListsEqual(@Nullable List<WordTimestamp> a, @Nullable List<WordTimestamp> b) {
@@ -2752,7 +2985,7 @@ final class LyricsLineView extends TextView {
                 if (Float.isNaN(leads[sIdx])) {
                     AlignedSyllable syl = alignedSyllables.get(sIdx);
                     final float shift = WordAnimationUtils.calculateGapShift(sIdx, animator.romanStartShift);
-                    final Layout mainLayout = animator.textLayoutResult;
+                    Layout mainLayout = animator.textLayoutResult;
                     final float sx = (mainLayout != null)
                             ? mainLayout.getPrimaryHorizontal(
                             Math.max(0, Math.min(syl.startOffset(), animator.formattedMainText.length()))) + shift
@@ -2775,15 +3008,19 @@ final class LyricsLineView extends TextView {
                     Collections.emptyList(), 0, 0,
                     null, null, 0, null, null, 0, 0, 0, 0,
                     null, null, false, false, false, false, false, false, false,
-                    null, 0, 0f, Collections.emptyList(), null);
+                    null, 0, 0f, LyricsFontManager.revision(), Collections.emptyList(), null,
+                    false, null);
         }
     }
 
     @Nullable
     private SyllableRomanCache syllableCacheFor(int widthPx, CharSequence fullText) {
         final float fontSizePx = getTextSize();
+        final int fontRevision = LyricsFontManager.revision();
         if (syllableCache == null || syllableCache.widthPx != widthPx
                 || Math.abs(syllableCache.fontSizePx - fontSizePx) >= 0.5f
+                || syllableCache.fontRevisionKey != fontRevision
+                || syllableCache.accentColorKey != (effectiveLineTextColor() | 0xFF000000)
                 || (syllableCache.pendingDeferredAnimator && !deferSyllableBuild)) {
             if (syllableCache != null) {
                 if (syllableCache.pendingDeferredAnimator) {
@@ -2808,6 +3045,7 @@ final class LyricsLineView extends TextView {
         mainPaint.setTextSize(fontSizePx);
         LyricsViewSupport.applyLyricsBoldPaint(mainPaint);
         mainPaint.setLetterSpacing(LyricsViewSupport.lineLetterSpacing(rawMainText, textSizeSp));
+        mainPaint.setTextScaleX(1f);
         WordAnimationUtils.applyClusterFontFeatures(mainPaint, LyricsTextUtils.containsJoiningScript(rawMainText));
         return mainPaint;
     }
@@ -2832,10 +3070,21 @@ final class LyricsLineView extends TextView {
                 return prev;
             }
         }
+        return buildSecondaryStaticLayout(text, isTrans, widthPx, fontSizePx, isRight, isCentered);
+    }
+
+    private StaticLayout buildSecondaryStaticLayout(
+            String text,
+            boolean isTrans,
+            int widthPx,
+            float baseFontSizePx,
+            boolean isRight,
+            boolean isCentered) {
         TextPaint subPaint = new TextPaint(getPaint());
-        subPaint.setTextSize(fontSizePx * LyricsSpanBuilder.TRANSLATION_RELATIVE_SIZE);
+        subPaint.setTextSize(baseFontSizePx * LyricsSpanBuilder.TRANSLATION_RELATIVE_SIZE);
         LyricsViewSupport.applyLyricsBoldPaint(subPaint);
         subPaint.setLetterSpacing(0f);
+        subPaint.setTextScaleX(1f);
         boolean isRtl = isTrans && LyricsSpanBuilder.isRtlText(text);
         Layout.Alignment align = LyricsSpanBuilder.resolveAlignment(isRtl, isRight, isCentered);
         return StaticLayout.Builder.obtain(text, 0, text.length(), subPaint, widthPx)
@@ -2845,8 +3094,26 @@ final class LyricsLineView extends TextView {
                 .build();
     }
 
+    /** Keeps only spans that actually address the original text; reading spans sit past it. */
+    private static List<WordTiming> onlyMainTimings(List<WordTiming> timings, int mainLength) {
+        List<WordTiming> filtered = null;
+        for (int i = 0; i < timings.size(); i++) {
+            WordTiming wt = timings.get(i);
+            if (wt.start() < 0 || wt.start() >= mainLength || wt.end() <= wt.start()) {
+                if (filtered == null) {
+                    filtered = new ArrayList<>(timings.subList(0, i));
+                }
+                continue;
+            }
+            if (filtered != null) {
+                filtered.add(wt);
+            }
+        }
+        return filtered != null ? filtered : timings;
+    }
+
     private SyllableRomanCache buildSyllableCache(int widthPx, float fontSizePx, String fullStr) {
-        final SyllableRomanCache reusable = pendingReusableCache;
+        SyllableRomanCache reusable = pendingReusableCache;
         pendingReusableCache = null;
 
         final int origStart = Math.max(0, Math.min(originalTextStart, fullStr.length()));
@@ -2880,11 +3147,14 @@ final class LyricsLineView extends TextView {
         }
 
         final boolean isRight = this.isRightAligned;
-        final float textSizeSp = Settings.LYRICS_TEXT_SIZE.get();
-        final Layout.Alignment mainAlign = LyricsSpanBuilder.resolveAlignment(false, isRight, isCentered);
+        final float scaledDensity = getResources().getDisplayMetrics().scaledDensity;
+        final float textSizeSp = scaledDensity > 0f ? getTextSize() / scaledDensity : 28f;
+        final int fontRevision = LyricsFontManager.revision();
+        Layout.Alignment mainAlign = LyricsSpanBuilder.resolveAlignment(false, isRight, isCentered);
         final boolean compatibleSubLayout = reusable != null
                 && reusable.widthPx == widthPx
                 && Math.abs(reusable.fontSizePx - fontSizePx) < 0.5f
+                && reusable.fontRevisionKey == fontRevision
                 && reusable.isRightAlignedKey == isRight
                 && reusable.isCenteredKey == isCentered;
 
@@ -2930,9 +3200,9 @@ final class LyricsLineView extends TextView {
                     romLineText, romaLayout, transText, transLayout, true, deferredMain);
         }
 
-        final String animatorRomArg = (showSyllableRomanization || exitSylRoma)
+        String animatorRomArg = (showSyllableRomanization || exitSylRoma)
                 ? (romLineText != null ? romLineText : exitingRomaText) : null;
-        final int accentColor = LyricsColors.lineTextColor() | 0xFF000000;
+        final int accentColor = effectiveLineTextColor() | 0xFF000000;
         Long adjEnd = adjustedEndTimeMs;
         if (adjEnd == null) {
             long lastEnd = getLastWordEndMs();
@@ -2944,6 +3214,8 @@ final class LyricsLineView extends TextView {
         List<WordTiming> mainSourceTimings = ((!showSyllableRomanization && exitSylRoma) || (!rubyActive && exitRuby))
                 && !exitingRomaTimings.isEmpty()
                 ? exitingRomaTimings : wordTimings;
+        // Drop reading spans past the original text: they clamp to empty words with no wordGroup.
+        mainSourceTimings = onlyMainTimings(mainSourceTimings, rawMainText.length());
         List<WordTimestamp> rawWords = WordTimestamp.fromSpanTimings(rawMainText, mainSourceTimings, isSecondary);
         if (rawWords.isEmpty()) {
             discardCache(reusable);
@@ -2967,7 +3239,9 @@ final class LyricsLineView extends TextView {
 
         List<WordTiming> romSourceTimings = showSyllableRomanization
                 ? wordTimings
-                : (exitSylRoma && !exitingRomaTimings.isEmpty() ? exitingRomaTimings : wordTimings);
+                : (exitSylRoma && !exitingRomaTimings.isEmpty()
+                        ? exitingRomaTimings
+                        : (!readingTimings.isEmpty() ? readingTimings : wordTimings));
         List<WordTimestamp> rawRomWords = (showSyllableRomanization || exitSylRoma)
                 ? WordTimestamp.buildRomanizedWordsFromSpanTimings(rawMainText, romSourceTimings, isSecondary)
                 : null;
@@ -2980,18 +3254,11 @@ final class LyricsLineView extends TextView {
 
         WordSweepAnimator animator;
         final boolean reusedAnimator = reusable != null && reusable.canReuseAnimator(
-                widthPx, fontSizePx, textSizeSp, rawMainText, animatorRomArg,
+                widthPx, fontSizePx, textSizeSp, fontRevision, rawMainText, animatorRomArg,
                 showSyllableRomanization, rubyActive, exitSylRoma, exitRuby,
                 isSecondary, isRight, isCentered, adjEnd, accentColor, rawWords, rawRomWords);
         if (reusedAnimator && reusable.animator != null) {
             animator = reusable.animator;
-            animator.setPrewarmMasks(prewarmMasks);
-        } else if (reusable != null && reusable.animator != null && reusable.canTransitionInPlace(
-                widthPx, fontSizePx, textSizeSp, rawMainText, animatorRomArg,
-                showSyllableRomanization, rubyActive, exitSylRoma, exitRuby,
-                isSecondary, isRight, isCentered, adjEnd, accentColor, rawWords, rawRomWords)) {
-            animator = reusable.animator;
-            animator.updateTransitionModes(showSyllableRomanization, rubyActive, exitSylRoma, exitRuby);
             animator.setPrewarmMasks(prewarmMasks);
         } else {
             WordSweepAnimator.ReuseHint reuseHint = (reusable != null && reusable.animator != null)
@@ -3081,7 +3348,7 @@ final class LyricsLineView extends TextView {
             @Nullable Layout deferredMainLayout) {
         final boolean hasSylRoma = animator != null && animator.hasSyllableRomanization;
         final boolean hasRubyVal = animator != null && animator.hasRuby;
-        final String mainDisplayText = animator != null ? animator.formattedMainText : rawMainText;
+        String mainDisplayText = animator != null ? animator.formattedMainText : rawMainText;
         final int mainTextLayoutH = (animator != null && animator.textLayoutResult != null)
                 ? animator.textLayoutResult.getHeight() : mainSectionH;
         int curY = 0;
@@ -3138,23 +3405,19 @@ final class LyricsLineView extends TextView {
                 adjEnd,
                 accentColor,
                 textSizeSp,
+                LyricsFontManager.revision(),
                 rawWords,
                 rawRomWords,
                 pendingDeferred,
                 deferredMainLayout);
     }
 
-    private static int withAlpha(int color, float alpha) {
-        int a = Math.max(0, Math.min(255, Math.round(255f * alpha)));
-        return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color));
-    }
-
     /** Draws and animates a line via {@link WordSweepAnimator}, plus any fallback romanization and translation. */
     private void drawSyllableRomanizedLine(Canvas canvas, SyllableRomanCache cache) {
-        if (contentReveal <= 0f || cache.animator == null) {
+        final float contentNow = effectiveContentAlpha();
+        if (contentNow <= 0f || cache.animator == null) {
             return;
         }
-        final float contentNow = contentReveal;
         final float originX = textOriginX();
         final float originY = textOriginY();
         final float mainY = originY + cache.mainTopY;
@@ -3166,10 +3429,10 @@ final class LyricsLineView extends TextView {
                 && Settings.LYRICS_WORD_SYNC.get();
         final boolean hasWordSweep = hasWordSweep();
 
-        final int baseMainRgb = (LyricsColors.lineTextColor() | 0xFF000000);
-        final int baseSung = withAlpha(baseMainRgb, contentNow);
+        final int baseMainRgb = (effectiveLineTextColor() | 0xFF000000);
+        final int baseSung = withOpacity(baseMainRgb, contentNow);
         final float activeMainAlpha = lineLookInitialized ? lookCurAlpha : lineAlpha;
-        final int dynamicLineColor = withAlpha(baseMainRgb, activeMainAlpha * contentNow);
+        final int dynamicLineColor = withOpacity(baseMainRgb, activeMainAlpha * contentNow);
         final float unsungWordAlpha = lineLookInitialized
                 ? lookCurUnsungAlpha
                 : (LyricsColors.UNSUNG_ALPHA * lineAlpha);
@@ -3180,6 +3443,8 @@ final class LyricsLineView extends TextView {
         long livePos = hasAnimatedWordSweep ? getLiveClockPositionMs() : 0L;
         float speed = LyricsManager.getInstance().getPlaybackSpeed();
         boolean playing = LyricsManager.getInstance().isPlaying();
+        // The real clock, not the panel tick time: between ticks a stale time clamps the spring step to almost zero.
+        long nowUptimeMs = SystemClock.uptimeMillis();
 
         final boolean effectiveActive = hasAnimatedWordSweep && activeLine;
 
@@ -3194,12 +3459,13 @@ final class LyricsLineView extends TextView {
                 dynamicLineColor,
                 dynamicFocusedAlpha,
                 speed,
-                playing);
+                playing,
+                nowUptimeMs);
         canvas.restore();
 
         final int readingRgb = (activeLine
                 ? baseMainRgb
-                : (LyricsColors.secondaryTextColor() | 0xFF000000)) & 0x00FFFFFF;
+                : (effectiveSecondaryTextColor() | 0xFF000000)) & 0x00FFFFFF;
 
         StaticLayout romaToDraw = cache.romaLayout != null
                 ? cache.romaLayout
@@ -3223,7 +3489,8 @@ final class LyricsLineView extends TextView {
                     : (cache.mainTopY + cache.animator.measuredHeight + Dim.dp(2f));
             float scale = REGION_CLOSED_SCALE + (1f - REGION_CLOSED_SCALE) * romaScaleProgress;
             float slideY = -REGION_SLIDE_FACTOR * romaToDraw.getHeight() * (1f - romaScaleProgress);
-            float pivotX = isRightAligned ? romaToDraw.getWidth() : (isCentered ? romaToDraw.getWidth() * 0.5f : 0f);
+            final int pivotWidth = Math.min(romaToDraw.getWidth(), contentWidthPx());
+            float pivotX = isRightAligned ? pivotWidth : (isCentered ? pivotWidth * 0.5f : 0f);
 
             if (romaBaseAlpha > 0) {
                 final int romaColor = readingRgb | (romaBaseAlpha << 24);
@@ -3237,8 +3504,14 @@ final class LyricsLineView extends TextView {
                 }
                 romaToDraw.draw(canvas);
                 if (sweepRomaLayout && effectiveActive) {
+                    // A separate reading line (Thai and other unspaced scripts) carries its words
+                    // in readingTimings, not wordTimings which only holds the original. Sweep the
+                    // reading with its own timings so the romaji lights up in smooth mode too.
+                    List<WordTiming> romaSweepTimings = !readingTimings.isEmpty()
+                            ? readingTimings : wordTimings;
                     drawRomaStaticLayoutSweep(canvas, romaToDraw, livePos,
-                            readingRgb | (alpha255(sungReadAlpha * contentNow * romaReveal) << 24));
+                            readingRgb | (alpha255(sungReadAlpha * contentNow * romaReveal) << 24),
+                            romaSweepTimings);
                 }
                 canvas.restore();
             }
@@ -3264,7 +3537,8 @@ final class LyricsLineView extends TextView {
                            : (cache.totalHeightPx + ((cache.romaLayout == null && !cache.hasSyllableRomanization) ? Dim.dp(8f) : Dim.dp4)));
                 float scale = REGION_CLOSED_SCALE + (1f - REGION_CLOSED_SCALE) * transScaleProgress;
                 float slideY = (transAbove ? 1f : -1f) * REGION_SLIDE_FACTOR * transToDraw.getHeight() * (1f - transScaleProgress);
-                float pivotX = isRightAligned ? transToDraw.getWidth() : (isCentered ? transToDraw.getWidth() * 0.5f : 0f);
+                final int pivotWidth = Math.min(transToDraw.getWidth(), contentWidthPx());
+                float pivotX = isRightAligned ? pivotWidth : (isCentered ? pivotWidth * 0.5f : 0f);
                 float pivotY = transAbove ? transToDraw.getHeight() : 0f;
                 canvas.save();
                 canvas.translate(originX, originY + tTopY + translationFlipOffsetY + slideY);
@@ -3284,34 +3558,29 @@ final class LyricsLineView extends TextView {
         }
     }
 
-    private void drawRomaStaticLayoutSweep(Canvas canvas, StaticLayout romaLayout, long currentPos, int sungColor) {
+    private void drawRomaStaticLayoutSweep(Canvas canvas, StaticLayout romaLayout, long currentPos,
+                                           int sungColor, List<WordTiming> timings) {
         if (romaLayout == null) {
             return;
         }
         CharSequence rText = romaLayout.getText();
         final int rLen = rText.length();
         final int rLineCount = romaLayout.getLineCount();
-        if (rLen <= 0 || rLineCount <= 0 || wordTimings.isEmpty()) {
+        if (rLen <= 0 || rLineCount <= 0 || timings.isEmpty()) {
             return;
         }
         float[] rMaxX = new float[rLineCount];
         Arrays.fill(rMaxX, Float.NaN);
         final int shift = romaStart - originalTextStart;
-        for (int i = 0; i < wordTimings.size(); i++) {
-            WordTiming wt = wordTimings.get(i);
+        for (int i = 0; i < timings.size(); i++) {
+            WordTiming wt = timings.get(i);
             int ls = wt.start() - shift;
             int le = Math.min(rLen, wt.end() - shift);
             if (ls < 0 || ls >= rLen || ls >= le) {
                 continue;
             }
-            float prog;
-            if (currentPos >= wt.endMs()) {
-                prog = 1f;
-            } else if (currentPos <= wt.startMs()) {
-                prog = 0f;
-            } else {
-                prog = (float) (currentPos - wt.startMs()) / (float) Math.max(1L, wt.endMs() - wt.startMs());
-            }
+            float prog = WordAnimationUtils.highlightFraction(
+                    wt.startMs(), wt.endMs(), currentPos, Settings.wordHighlightMode());
             if (prog <= 0f) {
                 continue;
             }
@@ -3326,8 +3595,8 @@ final class LyricsLineView extends TextView {
             rMaxX[ln] = Float.isNaN(rMaxX[ln]) ? edge : Math.max(rMaxX[ln], edge);
         }
         TextPaint rp = romaLayout.getPaint();
-        final boolean smooth = Settings.LYRICS_WORD_SMOOTH_SWEEP.get();
-        final float featherHalf = Math.max(Dim.dp(5), rp.getTextSize() * 0.30f);
+        final boolean smooth = Settings.isWordAnimSmooth();
+        final float featherHalf = Math.max(Dim.dp(5), rp.getTextSize() * LyricsTuningConfig.get().gradient().featherEm());
         for (int ln = 0; ln < rLineCount; ln++) {
             float edge = rMaxX[ln];
             if (Float.isNaN(edge)) continue;
@@ -3364,17 +3633,28 @@ final class LyricsLineView extends TextView {
 
     /** Whether the words are being swept now, or the line is still fading out of it. */
     private boolean hasWordSweep() {
-        return unsungColor != 0 && !wordTimings.isEmpty() && sweepEnabled && !allSung
-                && (activeLine || lineLookAnimator != null);
+        return LyricsViewSupport.shouldDimBaseForWordSweep(
+                unsungColor,
+                !wordTimings.isEmpty(),
+                sweepEnabled,
+                allSung,
+                activeLine,
+                lineLookAnimator != null,
+                Settings.isWordAnimKaraoke());
     }
 
     /** {@return the alpha of the main text where it is not sung yet} */
     private float unsungMainAlpha(boolean hasWordSweep) {
-        if (lineLookInitialized) {
-            return hasWordSweep ? lookCurUnsungAlpha : lookCurAlpha;
-        }
-        final boolean dimMain = unsungColor != 0 && !wordTimings.isEmpty() && sweepEnabled && !allSung;
-        return (dimMain ? LyricsColors.UNSUNG_ALPHA : baseTextAlpha / 255f) * lineAlpha;
+        final boolean dimMain = unsungColor != 0 && !wordTimings.isEmpty() && sweepEnabled
+                && (!allSung || Settings.isWordAnimKaraoke());
+        return LyricsViewSupport.resolveUnsungMainAlpha(
+                lineLookInitialized,
+                hasWordSweep,
+                lookCurUnsungAlpha,
+                lookCurAlpha,
+                dimMain,
+                baseTextAlpha,
+                lineAlpha);
     }
 
     private float translationAlpha() {
@@ -3412,7 +3692,7 @@ final class LyricsLineView extends TextView {
 
     /** {@return true when the original-language main run contains RTL script (e.g. Arabic)} */
     private boolean isMainRunRtl(Layout layout) {
-        final CharSequence text = layout.getText();
+        CharSequence text = layout.getText();
         final int origEnd = originalEnd(text, originalTextStart);
         return origEnd > originalTextStart
                 && ScriptDetector.containsRtl(text.subSequence(originalTextStart, origEnd));

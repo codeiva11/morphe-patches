@@ -13,6 +13,7 @@ package app.morphe.extension.youtube.niconicocomments;
 
 import android.app.Activity;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
@@ -22,6 +23,9 @@ import androidx.annotation.Nullable;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceType;
@@ -39,6 +43,13 @@ import app.morphe.extension.youtube.shared.VideoState;
  */
 @SuppressWarnings("unused")
 public final class NiconicoCommentsController {
+
+    public enum CommentFilter {
+        ALL,
+        TEXT_ONLY,
+        EMOJI_ONLY,
+    }
+
     private static final long SEEK_THRESHOLD_MS = 12_000;
     private static final Object SOURCE_LOCK = new Object();
     private static final Object VIDEO_CLOCK_LOCK = new Object();
@@ -52,12 +63,17 @@ public final class NiconicoCommentsController {
     private static WeakReference<ViewGroup> overlayRootRef = new WeakReference<>(null);
     private static WeakReference<NiconicoCommentsOverlayView> overlayViewRef = new WeakReference<>(null);
 
+    /** Increased when the comments are cleared, so comments still being filtered or translated are dropped. */
+    private static final AtomicInteger commentGeneration = new AtomicInteger();
     private static volatile String currentVideoId = "";
     private static volatile PlayerType playerType = PlayerType.NONE;
     private static volatile boolean portrait;
     private static volatile boolean videoPlaying;
     // Main thread only.
     private static boolean observersRegistered;
+    /** Settings that change the comments the chat source loads, or null before the first view update. */
+    @Nullable
+    private static Integer sourceConfigHash;
 
     // Guarded by VIDEO_CLOCK_LOCK.
     private static long sampledVideoTimeMs = -1;
@@ -80,14 +96,28 @@ public final class NiconicoCommentsController {
         @Override
         public void onComments(String videoId, List<NiconicoComment> comments, long liveSpreadWindowMs) {
             NiconicoCommentsOverlayView view = overlayViewRef.get();
-            if (view != null && isAcceptingComments(videoId, liveSpreadWindowMs)) {
-                List<NiconicoComment> shownComments = removeLongComments(comments,
-                        SeekBarPreference.clampToRange(Settings.NICONICO_COMMENTS_MAX_LENGTH));
-                view.post(() -> {
-                    if (isAcceptingComments(videoId, liveSpreadWindowMs)) {
-                        view.addComments(shownComments, liveSpreadWindowMs);
-                    }
-                });
+            if (view == null || !isAcceptingComments(videoId, liveSpreadWindowMs)) {
+                return;
+            }
+            List<NiconicoComment> filtered = NiconicoCommentFilter.filter(
+                    comments, Settings.NICONICO_COMMENTS_FILTER.get());
+            List<NiconicoComment> shownComments = removeLongComments(filtered,
+                    SeekBarPreference.clampToRange(Settings.NICONICO_COMMENTS_MAX_LENGTH));
+            if (shownComments.isEmpty()) {
+                return;
+            }
+
+            // Comments of an earlier generation were loaded before the comments were cleared.
+            final int generation = commentGeneration.get();
+            Consumer<List<NiconicoComment>> addComments = readyComments -> view.post(() -> {
+                if (generation == commentGeneration.get() && isAcceptingComments(videoId, liveSpreadWindowMs)) {
+                    view.addComments(readyComments, liveSpreadWindowMs);
+                }
+            });
+            if (Settings.NICONICO_COMMENTS_TRANSLATE.get()) {
+                NiconicoCommentTranslator.translateBatchAsync(shownComments, addComments);
+            } else {
+                addComments.accept(shownComments);
             }
         }
 
@@ -95,6 +125,7 @@ public final class NiconicoCommentsController {
         public void onReplayReset(String videoId) {
             NiconicoCommentsOverlayView view = overlayViewRef.get();
             if (view != null && videoId.equals(currentVideoId)) {
+                commentGeneration.incrementAndGet();
                 view.post(view::clearComments);
             }
         }
@@ -169,6 +200,7 @@ public final class NiconicoCommentsController {
             if (videoId.equals(currentVideoId)) return;
 
             currentVideoId = videoId;
+            commentGeneration.incrementAndGet();
             synchronized (VIDEO_CLOCK_LOCK) {
                 sampledVideoTimeMs = -1;
                 sampleElapsedRealtimeMs = SystemClock.elapsedRealtime();
@@ -222,6 +254,7 @@ public final class NiconicoCommentsController {
             NiconicoCommentsOverlayView view = overlayViewRef.get();
             if (view != null) {
                 if (seeked) {
+                    commentGeneration.incrementAndGet();
                     view.post(view::clearComments);
                 } else {
                     view.postInvalidateOnAnimation();
@@ -258,7 +291,7 @@ public final class NiconicoCommentsController {
      *         player is open and comments are shown in the current orientation.
      */
     private static boolean isPlayerShowingComments() {
-        final PlayerType type = playerType;
+        PlayerType type = playerType;
         if (type == PlayerType.WATCH_WHILE_PICTURE_IN_PICTURE) {
             return Settings.NICONICO_COMMENTS_PIP.get();
         }
@@ -378,6 +411,7 @@ public final class NiconicoCommentsController {
 
         NiconicoCommentsOverlayView view = overlayViewRef.get();
         if (view != null && !shown) {
+            commentGeneration.incrementAndGet();
             view.clearComments();
         }
         updateViewState();
@@ -401,6 +435,7 @@ public final class NiconicoCommentsController {
         moveOverlay(view, pictureInPicture);
         view.setPictureInPicture(pictureInPicture);
         view.setCommentFontSizeSp(SeekBarPreference.clampToRange(getFontSizeSetting()));
+        view.setCommentFontColor(getFontColor());
         view.setCommentOpacityPercent(SeekBarPreference.clampToRange(Settings.NICONICO_COMMENTS_OPACITY));
         view.setTravelDurationSeconds(SeekBarPreference.clampToRange(getTravelDurationSetting()));
         view.setDisplayAreaPercent(SeekBarPreference.clampToRange(getDisplayAreaSetting()));
@@ -409,6 +444,46 @@ public final class NiconicoCommentsController {
         view.setOverlayActive(Settings.NICONICO_COMMENTS_SHOWN.get()
                 && isPlayerShowingComments() && !currentVideoId.isEmpty());
         view.setVideoPlaying(videoPlaying);
+
+        // Loaded comments have the previous filter and translation, so the chat is loaded again.
+        final int nextSourceConfigHash = getSourceConfigHash();
+        final boolean sourceConfigChanged = sourceConfigHash != null && sourceConfigHash != nextSourceConfigHash;
+        sourceConfigHash = nextSourceConfigHash;
+        if (sourceConfigChanged) {
+            restartChatSource(view);
+        }
+    }
+
+    private static int getFontColor() {
+        try {
+            // Opacity has its own setting.
+            return Color.parseColor(Settings.NICONICO_COMMENTS_FONT_COLOR.get()) | 0xFF000000;
+        } catch (IllegalArgumentException ex) {
+            Logger.printException(() -> "Invalid comment font color", ex);
+            Settings.NICONICO_COMMENTS_FONT_COLOR.resetToDefault();
+            return Color.parseColor(Settings.NICONICO_COMMENTS_FONT_COLOR.defaultValue);
+        }
+    }
+
+    private static int getSourceConfigHash() {
+        return Objects.hash(
+                Settings.NICONICO_COMMENTS_FILTER.get(),
+                Settings.NICONICO_COMMENTS_TRANSLATE.get(),
+                Settings.TRANSLATE_LANGUAGE.get(),
+                Settings.TRANSLATE_EXCLUDE.get(),
+                Settings.TRANSLATE_PROVIDER.get(),
+                Settings.NICONICO_COMMENTS_TRANSLATE_STYLE.get()
+        );
+    }
+
+    private static void restartChatSource(NiconicoCommentsOverlayView view) {
+        commentGeneration.incrementAndGet();
+        synchronized (SOURCE_LOCK) {
+            completedSourceVideoId = "";
+            stopChatSourceLocked();
+        }
+        view.clearComments();
+        maybeStartChatSource();
     }
 
     /**
@@ -437,7 +512,7 @@ public final class NiconicoCommentsController {
      * Starts loading the chat of the current video, if the player shows comments.
      */
     private static void maybeStartChatSource() {
-        final String videoId = currentVideoId;
+        String videoId = currentVideoId;
         if (!Settings.NICONICO_COMMENTS_SHOWN.get() || !isPlayerShowingComments()
                 || videoId.isEmpty() || overlayViewRef.get() == null) {
             return;
@@ -449,24 +524,32 @@ public final class NiconicoCommentsController {
             }
 
             YouTubeChatSource source = new YouTubeChatSource(videoId, CHAT_LISTENER);
-            Thread thread = new Thread(() -> {
-                try {
-                    source.run();
-                } finally {
-                    synchronized (SOURCE_LOCK) {
-                        if (activeSource == source) {
-                            activeSource = null;
-                            activeSourceThread = null;
-                            completedSourceVideoId = videoId;
-                        }
-                    }
-                }
-            }, "NiconicoYouTubeChat");
-            thread.setDaemon(true);
+            Thread thread = createSourceThread(source, videoId);
             activeSource = source;
             activeSourceThread = thread;
             thread.start();
         }
+    }
+
+    /**
+     * @return A thread that runs the source, and marks the chat of the video as loaded once it ends.
+     */
+    private static Thread createSourceThread(YouTubeChatSource source, String videoId) {
+        Thread thread = new Thread(() -> {
+            try {
+                source.run();
+            } finally {
+                synchronized (SOURCE_LOCK) {
+                    if (activeSource == source) {
+                        activeSource = null;
+                        activeSourceThread = null;
+                        completedSourceVideoId = videoId;
+                    }
+                }
+            }
+        }, "NiconicoYouTubeChat");
+        thread.setDaemon(true);
+        return thread;
     }
 
     private static void stopChatSourceLocked() {

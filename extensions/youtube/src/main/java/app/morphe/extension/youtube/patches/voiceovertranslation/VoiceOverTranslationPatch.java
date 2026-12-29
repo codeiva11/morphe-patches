@@ -12,15 +12,10 @@ import static app.morphe.extension.youtube.patches.voiceovertranslation.Transcri
 import static app.morphe.extension.youtube.patches.voiceovertranslation.TranscriptTranslator.TRANSLATION_SERVICE_OPENROUTER;
 
 import android.app.Activity;
-import android.app.Dialog;
-import android.content.Intent;
 import android.media.AudioAttributes;
-import android.net.Uri;
 import android.os.Bundle;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
-import android.util.Pair;
-import android.widget.LinearLayout;
 
 import androidx.annotation.Nullable;
 
@@ -37,6 +32,7 @@ import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.ui.CustomDialog;
+import app.morphe.extension.shared.utils.ActivityUtils;
 import app.morphe.extension.youtube.patches.PlayerVolumePatch;
 import app.morphe.extension.youtube.patches.VideoInformation;
 import app.morphe.extension.youtube.settings.Settings;
@@ -60,36 +56,6 @@ import app.morphe.extension.youtube.shared.VideoState;
  */
 @SuppressWarnings("unused")
 public class VoiceOverTranslationPatch {
-
-    public static final Setting.ImportExportCallback VOT_IMPORT_EXPORT_CALLBACK = new Setting.ImportExportCallback() {
-        @Override
-        public void settingsImported(@Nullable Activity context) {}
-
-        @Override
-        public void settingsExported(@Nullable Activity context) {
-            showExportWarningIfNeeded(context);
-        }
-    };
-
-    private static void showExportWarningIfNeeded(@Nullable Activity activity) {
-        Utils.verifyOnMainThread();
-        if (activity == null) return;
-        if (Settings.VOT_OPENROUTER_API_KEY.get().trim().isEmpty()) return;
-        if (Settings.VOT_HIDE_EXPORT_WARNING.get()) return;
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                activity,
-                null,
-                str("morphe_vot_export_api_key_warning"),
-                null,
-                null,
-                () -> {},
-                null,
-                str("morphe_vot_do_not_show_again"),
-                () -> Settings.VOT_HIDE_EXPORT_WARNING.save(true),
-                true
-        );
-        Utils.showDialog(activity, dialogPair.first, false, null);
-    }
 
     public static class MyMemoryServiceAvailability implements Setting.Availability {
         @Override
@@ -194,8 +160,9 @@ public class VoiceOverTranslationPatch {
                 // System TTS has no pause API, so fall back to stop+restart for it.
                 // Edge TTS pauses in place to avoid restarting the segment and re-arming
                 // audio focus (which would clip the first frames after resume).
-                if (tts != null && tts.isSpeaking()) {
-                    Logger.printDebug(() -> "Stopping system TTS for video state: " + state);
+                // A queued MediaPlayer setup has nothing to pause yet. Cancel it so
+                // it cannot start on the main thread after this observer returns.
+                if (!isTestSpeaking && ttsEngine.isSpeaking() && !ttsEngine.hasPlayer()) {
                     stopTts();
                 } else {
                     Logger.printDebug(() -> "Pausing Edge TTS for video state: " + state);
@@ -269,8 +236,6 @@ public class VoiceOverTranslationPatch {
         }
         Utils.verifyOnMainThread();
 
-        propagatePlaybackSpeedIfChanged();
-
         PlayerType currentPlayerType = PlayerType.getCurrent();
         if (!currentPlayerType.isMaximizedOrFullscreen()
                 && currentPlayerType != PlayerType.WATCH_WHILE_MINIMIZED
@@ -288,7 +253,8 @@ public class VoiceOverTranslationPatch {
             return; // paused, ended, or loading
         }
 
-        TTSPrefetcher.updateTime(timeMs);
+        propagatePlaybackSpeedIfChanged();
+        TTSPrefetcher.updateTime(currentVideoId, segments, timeMs);
 
         final long prevVideoTimeMs = lastVideoTimeMs;
         lastVideoTimeMs = timeMs;
@@ -424,6 +390,7 @@ public class VoiceOverTranslationPatch {
             seg.playbackEndMs = seg.endMs;
             seg.durationMs = -1;
         }
+        VoiceCatalog.retrySilentVoices();
         TTSPrefetcher.triggerRescan();
     }
 
@@ -478,8 +445,8 @@ public class VoiceOverTranslationPatch {
         Utils.verifyOnMainThread();
         if (isLoading) return;
         isLoading = true;
-        final String loadLang = resolveTargetLang();
-        final String loadService = Settings.VOT_TRANSLATION_SERVICE.get();
+        String loadLang = resolveTargetLang();
+        String loadService = Settings.VOT_TRANSLATION_SERVICE.get();
 
         Utils.runOnBackgroundThread(() -> {
             try {
@@ -519,6 +486,9 @@ public class VoiceOverTranslationPatch {
                         if (segments.isEmpty()) segments = fetched;
                         TTSPrefetcher.updateVideo(videoId, segments);
                         Logger.printDebug(() -> "Loaded: " + fetched.size() + " segments for :" + videoId);
+                        if (fetched.isEmpty() && sessionEnabled) {
+                            Utils.showSnackbarLong(str("morphe_vot_no_captions"));
+                        }
                         notifyStateChanged();
                     }
                 });
@@ -622,25 +592,38 @@ public class VoiceOverTranslationPatch {
         final long speakFromMs = Math.max(lastVideoTimeMs, seg.playbackStartMs);
         final long availableMs = seg.playbackEndMs - speakFromMs;
 
+        // Only the video clock may start speech. The prefetcher owns synthesis,
+        // including the current slot. A late result just populates the cache.
+        final boolean systemVoice = TTS_ENGINE_SYSTEM.equals(voice);
+        byte[] cached = systemVoice ? null : TTSCache.get(currentVideoId, index, voice, lang, seg.text);
+        if (!systemVoice && cached == null) {
+            lastSpokenIndex = -1;
+            return;
+        }
+        // Text without words, such as "...", has no audio.
+        if (!systemVoice && cached.length == 0) {
+            wasExplicitSeek = false;
+            return;
+        }
+
         // Exact if cached, otherwise estimated from char count.
         final long speechDurationMs = getSpeechDurationMs(seg, index, voice, lang);
 
-        // Calculate if we should seek into the audio (e.g. after a short seek within segment).
+        // A cold cache or a seek may put us well inside a slot. Match the
+        // position the clip would have reached at its original fitted rate.
         long startTimeMs = 0;
-        if (wasExplicitSeek) {
-            final long timeIntoSegment = lastVideoTimeMs - seg.playbackStartMs;
-            if (timeIntoSegment > SEEK_INTO_THRESHOLD_MS) {
-                // Approximate audio position assuming natural speed. The TTS clip is usually
-                // shorter than the video segment, so clamp to its length to avoid seeking past
-                // the end.
-                startTimeMs = Math.min(timeIntoSegment, speechDurationMs);
+        final long elapsedMs = speakFromMs - seg.playbackStartMs;
+        if (!systemVoice && elapsedMs > SEEK_INTO_THRESHOLD_MS) {
+            final float slotRate = calculateSpeechRate(speechDurationMs, seg.playbackEndMs - seg.playbackStartMs);
+            startTimeMs = (long) (elapsedMs * slotRate);
+            if (startTimeMs >= speechDurationMs) {
+                wasExplicitSeek = false;
+                return;
             }
-            final long startTimeMsFinal = startTimeMs;
-            Logger.printDebug(() -> "Explicit seek resume. timeIntoSegment: " + timeIntoSegment
-                    + "ms, startTimeMs: " + startTimeMsFinal + "ms");
-            // Reset the flag so future segments at normal playback start from the beginning.
-            wasExplicitSeek = false;
+        } else if (systemVoice && wasExplicitSeek && elapsedMs > SEEK_INTO_THRESHOLD_MS) {
+            startTimeMs = Math.min(elapsedMs, speechDurationMs);
         }
+        wasExplicitSeek = false;
 
         // Rate must be based on the audio that will actually play, not the full clip.
         final long remainingSpeechMs = Math.max(0, speechDurationMs - startTimeMs);
@@ -649,7 +632,7 @@ public class VoiceOverTranslationPatch {
         currentTtsBaseRate = rate;
         lastAppliedPlaybackSpeed = VideoInformation.getPlaybackSpeed();
 
-        if (TTS_ENGINE_SYSTEM.equals(voice)) {
+        if (systemVoice) {
             ensureTts();
             if (!ttsReady) {
                 // Retry this segment after Android initializes System TTS.
@@ -672,43 +655,9 @@ public class VoiceOverTranslationPatch {
         PlayerVolumePatch.setDuckMultiplier(Settings.VOT_ORIGINAL_AUDIO_VOLUME.get() / 100.0f);
         // Multiply by playback speed so TTS keeps pace with non-1.0x video.
         final float playbackRate = rate * VideoInformation.getPlaybackSpeed();
-        byte[] cached = TTSCache.get(currentVideoId, index, voice, lang, seg.text);
-        if (cached != null) {
-            final long playbackId = ttsEngine.markBusy();
-            ttsEngine.play(cached, volume, playbackRate, startTimeMs, playbackId,
-                    VoiceOverTranslationPatch::triggerNextSegmentCheck);
-            return;
-        }
-
-        // Synthesize at natural speed so the result can be cached and reused at any rate;
-        // playback rate is applied by MediaPlayer instead.
         final long playbackId = ttsEngine.markBusy();
-        final String videoIdSnapshot = currentVideoId;
-        final long startTimeMsSnapshot = startTimeMs;
-        Utils.runOnBackgroundThread(() -> {
-            byte[] data;
-            try {
-                data = ttsEngine.prefetch(seg.text, voice, lang);
-            } catch (Exception ex) {
-                logError(() -> "On-demand synthesis failed for segment " + index, ex);
-                Utils.runOnMainThread(VoiceOverTranslationPatch::triggerNextSegmentCheck);
-                return;
-            }
-            if (data.length > 0) {
-                TTSCache.put(videoIdSnapshot, index, voice, lang, seg.text, data);
-            }
-            final byte[] finalData = data;
-            Utils.runOnMainThread(() -> {
-                if (finalData.length > 0 && playbackId == ttsEngine.getPlaybackId()) {
-                    // Re-read playback speed in case it changed during synthesis.
-                    final float playbackRateNow = rate * VideoInformation.getPlaybackSpeed();
-                    ttsEngine.play(finalData, volume, playbackRateNow, startTimeMsSnapshot, playbackId,
-                            VoiceOverTranslationPatch::triggerNextSegmentCheck);
-                } else {
-                    triggerNextSegmentCheck();
-                }
-            });
-        });
+        ttsEngine.play(cached, volume, playbackRate, startTimeMs, playbackId,
+                VoiceOverTranslationPatch::triggerNextSegmentCheck);
     }
 
     private static void triggerNextSegmentCheck() {
@@ -749,14 +698,6 @@ public class VoiceOverTranslationPatch {
             if (duration > 0) seg.durationMs = duration;
         }
         return duration > 0 ? duration : (long) seg.text.length() * TTSEngine.ESTIMATED_MS_PER_CHAR;
-    }
-
-    /**
-     * Estimates natural speech duration from character count and delegates to
-     * {@link #calculateSpeechRate(long, long)}. Used when exact duration is not yet known.
-     */
-    private static float calculateSpeechRate(String text, long availableMs) {
-        return calculateSpeechRate((long) text.length() * TTSEngine.ESTIMATED_MS_PER_CHAR, availableMs);
     }
 
     /**
@@ -831,8 +772,8 @@ public class VoiceOverTranslationPatch {
             return;
         }
 
-        final String lang = resolveTargetLang();
-        final String sample = getTestString();
+        String lang = resolveTargetLang();
+        String sample = getTestString();
         byte[] cached = TTSCache.getPreview(voiceId, lang, sample);
         if (cached != null) {
             PlayerVolumePatch.setDuckMultiplier(Settings.VOT_ORIGINAL_AUDIO_VOLUME.get() / 100.0f);
@@ -889,11 +830,17 @@ public class VoiceOverTranslationPatch {
     /**
      * @param lang ISO 639 (pt) or BCP 47 (pt-BR).
      */
-    private static String resolveVoice(String lang) {
+    static String resolveVoice(String lang) {
         if (Settings.VOT_USE_NATIVE_TTS.get()) return TTS_ENGINE_SYSTEM;
-        String edgeVoice = VoiceCatalog.resolve(lang, Settings.VOT_TTS_VOICE_TYPE.get());
+        String edgeVoice = VoiceCatalog.resolveResponding(lang, Settings.VOT_TTS_VOICE_TYPE.get());
         // Do not persist the temporary fallback: retain the user's Edge voice choice.
         return edgeVoice != null ? edgeVoice : TTS_ENGINE_SYSTEM;
+    }
+
+    static void notifyVoiceUnavailable(String voiceId) {
+        VoiceCatalog.setNotResponding(voiceId);
+        Utils.showSnackbarLong(str("morphe_vot_voice_unavailable", VoiceCatalog.getDisplayName(voiceId),
+                VoiceCatalog.getDisplayName(resolveVoice(resolveTargetLang()))));
     }
 
     static void notifyHttpError(int statusCode) {
@@ -903,7 +850,7 @@ public class VoiceOverTranslationPatch {
         httpErrorDialogShownThisVideo = true;
         Utils.runOnMainThread(() -> {
             Activity activity = Utils.getActivity();
-            if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+            if (!ActivityUtils.isActive(activity)) return;
             showHttpErrorDialog(activity, statusCode);
         });
     }
@@ -914,7 +861,7 @@ public class VoiceOverTranslationPatch {
         if (TranscriptTranslator.isOpenRouterCreditsError(httpCode, errorBody)) {
             Utils.runOnMainThread(() -> {
                 Activity activity = Utils.getActivity();
-                if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+                if (!ActivityUtils.isActive(activity)) return;
                 showOpenRouterCreditsDialog(activity);
             });
         } else {
@@ -925,27 +872,13 @@ public class VoiceOverTranslationPatch {
     private static void showOpenRouterCreditsDialog(Activity activity) {
         Utils.verifyOnMainThread();
         try {
-            Pair<Dialog, LinearLayout> pair = CustomDialog.create(
-                    activity,
-                    str("morphe_vot_openrouter_credits_title"),
-                    str("morphe_vot_openrouter_credits_message"),
-                    null,
-                    null,
-                    () -> {},
-                    null,
-                    str("morphe_vot_openrouter_open_website"),
-                    () -> {
-                        try {
-                            activity.startActivity(
-                                    new Intent(Intent.ACTION_VIEW, Uri.parse("https://openrouter.ai/credits"))
-                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                        } catch (Exception ex) {
-                            logError(() -> "Failed to open openrouter.ai", ex);
-                        }
-                    },
-                    true
-            );
-            pair.first.show();
+            new CustomDialog.Builder(activity)
+                    .setTitle(str("morphe_vot_openrouter_credits_title"))
+                    .setMessage(str("morphe_vot_openrouter_credits_message"))
+                    .setOkButton()
+                    .setNeutralButton(str("morphe_vot_openrouter_open_website"),
+                            () -> Utils.openLink("https://openrouter.ai/credits"))
+                    .show();
         } catch (Exception ex) {
             logError(() -> "showOpenRouterCreditsDialog failure", ex);
         }
@@ -955,11 +888,11 @@ public class VoiceOverTranslationPatch {
         if (httpErrorDialogShownThisVideo) return;
         httpErrorDialogShownThisVideo = true;
         if (TranscriptTranslator.isMyMemoryQuotaError(responseStatus, details)) {
-            final String nextAvailableAt = formatNextAvailableClockTime(
+            String nextAvailableAt = formatNextAvailableClockTime(
                     TranscriptTranslator.parseMyMemoryNextAvailableMinutes(details));
             Utils.runOnMainThread(() -> {
                 Activity activity = Utils.getActivity();
-                if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+                if (!ActivityUtils.isActive(activity)) return;
                 showMyMemoryQuotaDialog(activity, nextAvailableAt);
             });
         } else {
@@ -994,19 +927,11 @@ public class VoiceOverTranslationPatch {
                 message = str("morphe_vot_mymemory_quota_next_available", nextAvailableAt)
                         + "\n\n" + message;
             }
-            Pair<Dialog, LinearLayout> pair = CustomDialog.create(
-                    activity,
-                    str("morphe_vot_mymemory_quota_title"),
-                    message,
-                    null,
-                    null,
-                    () -> {},
-                    null,
-                    null,
-                    null,
-                    true
-            );
-            pair.first.show();
+            new CustomDialog.Builder(activity)
+                    .setTitle(str("morphe_vot_mymemory_quota_title"))
+                    .setMessage(message)
+                    .setOkButton()
+                    .show();
         } catch (Exception ex) {
             logError(() -> "showMyMemoryQuotaDialog failure", ex);
         }
@@ -1015,19 +940,13 @@ public class VoiceOverTranslationPatch {
     private static void showHttpErrorDialog(Activity activity, int statusCode) {
         Utils.verifyOnMainThread();
         try {
-            Pair<Dialog, LinearLayout> pair = CustomDialog.create(
-                    activity,
-                    str("morphe_vot_http_error_title"),
-                    str("morphe_vot_http_error_message", statusCode),
-                    null,
-                    null,
-                    () -> { },
-                    null,
-                    str("morphe_vot_do_not_show_again"),
-                    () -> Settings.VOT_SHOW_HTTP_ERROR_DIALOG.save(false),
-                    true
-            );
-            pair.first.show();
+            new CustomDialog.Builder(activity)
+                    .setTitle(str("morphe_vot_http_error_title"))
+                    .setMessage(str("morphe_vot_http_error_message", statusCode))
+                    .setOkButton()
+                    .setNeutralButton(str("morphe_do_not_show_again"),
+                            () -> Settings.VOT_SHOW_HTTP_ERROR_DIALOG.save(false))
+                    .show();
         } catch (Exception ex) {
             logError(() -> "showHttpErrorDialog failure", ex);
         }

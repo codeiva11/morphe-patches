@@ -14,28 +14,25 @@ import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
 import android.net.Uri;
 import android.os.Environment;
 import android.preference.Preference;
 import android.provider.DocumentsContract;
-import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.util.Pair;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.BaseAdapter;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
-import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
@@ -48,15 +45,18 @@ import java.util.function.Consumer;
 import app.morphe.extension.reddit.patches.DownloadLocationPatch;
 import app.morphe.extension.reddit.patches.DownloadLocationPatch.Option;
 import app.morphe.extension.reddit.settings.Settings;
-import app.morphe.extension.reddit.utils.DocumentTree;
 import app.morphe.extension.reddit.utils.DownloadPathPattern;
 import app.morphe.extension.reddit.utils.RedditAccounts;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.settings.SharedSettings;
 import app.morphe.extension.shared.settings.preference.AbstractPreferenceFragment;
 import app.morphe.extension.shared.theme.ThemeUtils;
+import app.morphe.extension.shared.ui.AfterTextChanged;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.ViewTree;
+import app.morphe.extension.shared.utils.DocumentTree;
 
 /**
  * Lists the download location of all accounts and of each account.
@@ -155,24 +155,10 @@ public final class DownloadLocationPreference extends Preference {
         Context context = getContext();
         List<Location> locations = getLocations();
 
-        BaseAdapter adapter = new BaseAdapter() {
+        ArrayAdapter<Location> adapter = new ArrayAdapter<>(context, 0, locations) {
+            @NonNull
             @Override
-            public int getCount() {
-                return locations.size();
-            }
-
-            @Override
-            public Location getItem(int position) {
-                return locations.get(position);
-            }
-
-            @Override
-            public long getItemId(int position) {
-                return position;
-            }
-
-            @Override
-            public View getView(int position, View convertView, ViewGroup parent) {
+            public View getView(int position, @Nullable View convertView, @NonNull ViewGroup parent) {
                 Location location = getItem(position);
                 LinearLayout row = new LinearLayout(context);
                 row.setOrientation(LinearLayout.VERTICAL);
@@ -183,6 +169,17 @@ public final class DownloadLocationPreference extends Preference {
             }
         };
 
+        ListView listView = createLocationList(context, locations, adapter);
+
+        new CustomDialog.Builder(context)
+                .setTitle(str("morphe_download_location_title"))
+                .addContent(listView,
+                        new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f))
+                .setOkButton()
+                .show();
+    }
+
+    private ListView createLocationList(Context context, List<Location> locations, ArrayAdapter<Location> adapter) {
         ListView listView = new ListView(context);
         listView.setAdapter(adapter);
         listView.setDivider(null);
@@ -194,23 +191,7 @@ public final class DownloadLocationPreference extends Preference {
                     adapter.notifyDataSetChanged();
                     refreshSummary();
                 }));
-
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                str("morphe_download_location_title"),
-                null,
-                null,
-                null,
-                () -> {},
-                null,
-                null,
-                null,
-                false
-        );
-        LinearLayout mainLayout = dialogPair.second;
-        mainLayout.addView(listView, mainLayout.getChildCount() - 1,
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f));
-        dialogPair.first.show();
+        return listView;
     }
 
     private static void showLocationDialog(Context context, Location location, Runnable onSaved) {
@@ -229,10 +210,8 @@ public final class DownloadLocationPreference extends Preference {
         LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
 
-        Switch ownLocation = new Switch(context);
-        ownLocation.setText(str("morphe_download_location_own_title"));
-        ownLocation.setTextColor(ThemeUtils.getAppForegroundColor());
-        ownLocation.setChecked(account != null && DownloadLocationPatch.isAccountEnabled(account));
+        Switch ownLocation = CustomDialog.createSwitch(context, str("morphe_download_location_own_title"),
+                account != null && DownloadLocationPatch.isAccountEnabled(account));
         if (account != null) {
             content.addView(ownLocation);
         }
@@ -245,9 +224,9 @@ public final class DownloadLocationPreference extends Preference {
         String[] rootFolders = new String[DownloadPathPattern.ROOT_FOLDERS.length + 1];
         rootFolders[0] = "";
         System.arraycopy(DownloadPathPattern.ROOT_FOLDERS, 0, rootFolders, 1, DownloadPathPattern.ROOT_FOLDERS.length);
-        final String[] rootFolder = {""};
+        String[] rootFolder = {""};
         // A folder picked outside the root folders, which replaces the root folder and subfolder.
-        final String[] tree = {null};
+        String[] tree = {null};
         EditText subfolderInput = CustomDialog.createEditText(context);
         subfolderInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         subfolderInput.setSingleLine(true);
@@ -334,7 +313,7 @@ public final class DownloadLocationPreference extends Preference {
 
             final boolean editable = account == null || ownLocation.isChecked();
             optionsLayout.setAlpha(editable ? 1 : 0.5f);
-            setEnabledRecursive(optionsLayout, editable);
+            ViewTree.forEach(optionsLayout, view -> view.setEnabled(editable));
             subfolderInput.setEnabled(editable && tree[0] == null && !rootFolder[0].isEmpty());
             subfolderInput.setHint(str(tree[0] != null
                     ? "morphe_download_location_subfolder_tree_hint"
@@ -363,7 +342,7 @@ public final class DownloadLocationPreference extends Preference {
         update.run();
 
         // Kept while Default is selected, so the field can show that Reddit's folders are used.
-        final String[] hiddenSubfolder = {""};
+        String[] hiddenSubfolder = {""};
         for (int i = 0; i < rootFolders.length; i++) {
             String root = rootFolders[i];
             rootChipViews[i].setOnClickListener(view -> {
@@ -379,20 +358,7 @@ public final class DownloadLocationPreference extends Preference {
             });
         }
         ownLocation.setOnCheckedChangeListener((buttonView, isChecked) -> update.run());
-        TextWatcher updateOnChange = new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                update.run();
-            }
-        };
+        TextWatcher updateOnChange = (AfterTextChanged) s -> update.run();
         subfolderInput.addTextChangedListener(updateOnChange);
         patternInput.addTextChangedListener(updateOnChange);
         Consumer<String> onFolderPicked = pickedFolder -> {
@@ -404,58 +370,44 @@ public final class DownloadLocationPreference extends Preference {
                         : getFolder(rootFolder[0], subfolderInput.getText().toString()),
                 onFolderPicked));
 
-        final Dialog[] locationDialog = {null};
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                location.label,
-                null,
-                null,
-                str("morphe_download_location_save"),
-                () -> {
+        Dialog[] locationDialog = {null};
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(location.label)
+                .setOkButton(str("morphe_settings_save"), () -> {
                     save(account, tree[0] != null ? tree[0]
                                     : getFolder(rootFolder[0], subfolderInput.getText().toString()),
                             patternInput.getText().toString().trim(), ownLocation.isChecked(), hasOwnOptions);
                     releaseUnusedFolderPermissions();
                     onSaved.run();
-                },
-                () -> {},
-                str(account == null ? "morphe_download_location_reset" : "morphe_download_location_delete"),
-                () -> CustomDialog.create(
-                        context,
-                        str(account == null ? "morphe_download_location_reset" : "morphe_download_location_delete"),
-                        str(account == null
-                                ? "morphe_download_location_reset_confirm"
-                                : "morphe_download_location_delete_confirm", location.label),
-                        null,
-                        null,
-                        () -> {
-                            resetOrDelete(account);
-                            releaseUnusedFolderPermissions();
-                            onSaved.run();
-                            locationDialog[0].dismiss();
-                        },
-                        () -> {},
-                        null,
-                        null,
-                        false
-                ).first.show(),
-                false
-        );
-        locationDialog[0] = dialogPair.first;
+                })
+                .setCancelButton()
+                .setNeutralButton(str(account == null ? "morphe_settings_reset" : "morphe_settings_delete"),
+                        () -> new CustomDialog.Builder(context)
+                                .setTitle(str(account == null ? "morphe_settings_reset" : "morphe_settings_delete"))
+                                .setMessage(str(account == null
+                                        ? "morphe_download_location_reset_confirm"
+                                        : "morphe_download_location_delete_confirm", location.label))
+                                .setOkButton(() -> {
+                                    resetOrDelete(account);
+                                    releaseUnusedFolderPermissions();
+                                    onSaved.run();
+                                    locationDialog[0].dismiss();
+                                })
+                                .setCancelButton()
+                                .show())
+                .keepOpenOnNeutralClick()
+                .build();
+        locationDialog[0] = customDialog.getDialog();
 
-        ScrollView scrollView = new ScrollView(context);
-        scrollView.addView(content);
-        LinearLayout mainLayout = dialogPair.second;
-        mainLayout.addView(scrollView, mainLayout.getChildCount() - 1,
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f));
+        customDialog.addScrollableContent(content);
 
-        dialogPair.first.setOnDismissListener(dialog -> {
+        customDialog.getDialog().setOnDismissListener(dialog -> {
             if (pendingFolderPick.get() == onFolderPicked) {
                 pendingFolderPick = new WeakReference<>(null);
             }
             releaseUnusedFolderPermissions();
         });
-        dialogPair.first.show();
+        customDialog.show();
     }
 
     private static void releaseUnusedFolderPermissions() {
@@ -465,6 +417,8 @@ public final class DownloadLocationPreference extends Preference {
             for (String account : DownloadLocationPatch.getAccountsWithOptions()) {
                 folders.add(DownloadLocationPatch.getAccountOptionValue(Option.FOLDER, account));
             }
+            // The folder the settings are exported to is not a download folder.
+            folders.add(SharedSettings.AUTO_EXPORT_FOLDER.get());
             DocumentTree.releaseUnusedPermissions(folders);
         } catch (Exception ex) {
             Logger.printException(() -> "releaseUnusedFolderPermissions failure", ex);
@@ -515,7 +469,7 @@ public final class DownloadLocationPreference extends Preference {
     }
 
     private static TextView createChip(Context context, String text) {
-        Button chip = CustomDialog.createButton(context, null, text, null, false, false);
+        Button chip = CustomDialog.createButton(context, text, null);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, Dim.dp36);
         params.setMarginEnd(Dim.dp8);
@@ -527,19 +481,7 @@ public final class DownloadLocationPreference extends Preference {
      * Uses the style of the OK button for the selected chip.
      */
     private static void setChipSelected(TextView chip, boolean selected) {
-        chip.setBackground(CustomDialog.createRoundedBackground(20, selected
-                ? ThemeUtils.getOkButtonBackgroundColor()
-                : ThemeUtils.getCancelOrNeutralButtonBackgroundColor()));
-        chip.setTextColor(Utils.isDarkModeEnabled() == selected ? Color.BLACK : Color.WHITE);
-    }
-
-    private static void setEnabledRecursive(View view, boolean enabled) {
-        view.setEnabled(enabled);
-        if (view instanceof ViewGroup group) {
-            for (int i = 0; i < group.getChildCount(); i++) {
-                setEnabledRecursive(group.getChildAt(i), enabled);
-            }
-        }
+        CustomDialog.setButtonColors(chip, selected);
     }
 
     private static void openPicker(String initialFolder, Consumer<String> onFolderPicked) {

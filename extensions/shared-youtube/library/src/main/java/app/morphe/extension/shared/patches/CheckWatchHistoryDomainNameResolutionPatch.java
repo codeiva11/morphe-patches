@@ -3,10 +3,7 @@ package app.morphe.extension.shared.patches;
 import static app.morphe.extension.shared.StringRef.str;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.text.Html;
-import android.util.Pair;
-import android.widget.LinearLayout;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -15,6 +12,7 @@ import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.SharedYouTubeSettings;
 import app.morphe.extension.shared.ui.CustomDialog;
+import app.morphe.extension.shared.utils.ActivityUtils;
 
 @SuppressWarnings("unused")
 public class CheckWatchHistoryDomainNameResolutionPatch {
@@ -73,24 +71,21 @@ public class CheckWatchHistoryDomainNameResolutionPatch {
                 }
 
                 Utils.runOnMainThread(() -> {
-                    if (context.isFinishing() || context.isDestroyed()) {
+                    if (!ActivityUtils.isActive(context)) {
                         Logger.printInfo(() -> "Activity is finishing, skipping watch history dialog warning");
                         return;
                     }
-                    Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                            context,
-                            str("morphe_check_watch_history_domain_name_dialog_title"), // Title.
-                            Html.fromHtml(str("morphe_check_watch_history_domain_name_dialog_message"), Html.FROM_HTML_MODE_LEGACY), // Message (HTML).
-                            null, // No EditText.
-                            null, // OK button text.
-                            () -> {}, // OK button action (just dismiss).
-                            null, // No cancel button.
-                            str("morphe_check_watch_history_domain_name_dialog_ignore"), // Neutral button text.
-                            () -> SharedYouTubeSettings.CHECK_WATCH_HISTORY_DOMAIN_NAME.save(false),    // Neutral button action (Ignore).
-                            true // Dismiss dialog on Neutral button click.
-                    );
+                    CustomDialog customDialog = new CustomDialog.Builder(context)
+                            .setTitle(str("morphe_check_watch_history_domain_name_dialog_title"))
+                            .setMessage(Html.fromHtml(str("morphe_check_watch_history_domain_name_dialog_message"),
+                                    Html.FROM_HTML_MODE_LEGACY))
+                            .setOkButton()
+                            .setNeutralButton(str("morphe_do_not_show_again"),
+                                    () -> SharedYouTubeSettings.CHECK_WATCH_HISTORY_DOMAIN_NAME.save(false))
+                            .build();
 
-                    Utils.showDialog(context, dialogPair.first, false, null);
+                    customDialog.getDialog().setCancelable(false);
+                    customDialog.show();
                 });
             } catch (Exception ex) {
                 Logger.printException(() -> "checkDnsResolver failure", ex);

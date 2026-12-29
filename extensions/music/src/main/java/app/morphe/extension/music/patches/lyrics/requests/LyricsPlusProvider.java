@@ -14,7 +14,6 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -27,9 +26,11 @@ import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 import app.morphe.extension.music.patches.lyrics.model.TrackInfo;
 import app.morphe.extension.music.patches.lyrics.model.Word;
 import app.morphe.extension.music.patches.lyrics.parsers.TTMLParser;
+import app.morphe.extension.music.patches.lyrics.utils.HtmlEntities;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.requests.Requester;
+import app.morphe.extension.shared.utils.JsonUtils;
 
 public final class LyricsPlusProvider implements LyricsProvider {
 
@@ -71,11 +72,11 @@ public final class LyricsPlusProvider implements LyricsProvider {
             long startTime = candidate.syl.optLong("time");
             long duration = candidate.syl.optLong("duration");
             long endTime = startTime + duration;
-            String text = candidate.syl.optString("text", "");
+            String text = HtmlEntities.decode(candidate.syl.optString("text", ""));
             boolean endsWithSpace = text.endsWith(" ") || text.endsWith("\t");
 
             String cleanWord = isBackground ? text.replaceAll("[()（）]", "").trim() : text.trim();
-            String cleanRoma = candidate.romaji;
+            String cleanRoma = HtmlEntities.decode(candidate.romaji);
             if (isBackground && cleanRoma != null) {
                 cleanRoma = cleanRoma.replaceAll("[()（）]", "").trim();
             }
@@ -101,7 +102,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
                 }
                 reconstructed.append(word.text());
                 boolean hasSpace = (i < words.size() - 1);
-                words.set(i, new Word(word.startMs(), word.endMs(), word.text(), word.romaji(), hasSpace, word.ruby()));
+                words.set(i, word.withEndsWithSpace(hasSpace));
             }
             fullText = reconstructed.toString();
         }
@@ -110,7 +111,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
         if (!words.isEmpty()) {
             Word lastWord = words.get(words.size() - 1);
             if (lastWord.endsWithSpace()) {
-                words.set(words.size() - 1, new Word(lastWord.startMs(), lastWord.endMs(), lastWord.text(), lastWord.romaji(), false, lastWord.ruby()));
+                words.set(words.size() - 1, lastWord.withEndsWithSpace(false));
             }
         }
 
@@ -152,7 +153,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
     @Nullable
     @Override
     public FetchResult fetch(TrackInfo track) {
-        if (track.title().isEmpty() || track.artist().isEmpty()) {
+        if (!track.hasTitleAndArtist()) {
             return null;
         }
 
@@ -162,7 +163,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
         }
 
         // A title with a video tag is asked again without it.
-        final String cleanTitle = track.title()
+        String cleanTitle = track.title()
                 .replace("(Official Video)", "")
                 .replace("(Official Music Video)", "")
                 .replace("(Official Audio)", "")
@@ -181,34 +182,18 @@ public final class LyricsPlusProvider implements LyricsProvider {
     @Nullable
     @Override
     public List<Lyrics.ScoredLyrics> fetchCandidates(TrackInfo track) throws Exception {
-        JSONArray results = searchCandidates(track);
-        if (results == null || results.length() == 0) {
-            return new ArrayList<>();
-        }
-        List<Lyrics.ScoredLyrics> scored = new ArrayList<>();
-        for (int i = 0; i < results.length(); i++) {
-            if (scored.size() >= LyricsRequests.MAX_CANDIDATES) {
-                break;
+        List<JSONObject> results = JsonUtils.objects(searchCandidates(track));
+        return Lyrics.sortScoredByScore(LyricsRequests.fetchCandidates(name(), results, item -> {
+            Lyrics lyrics = fetchCandidateLyrics(item);
+            if (lyrics == null || lyrics.lines().isEmpty()) {
+                return null;
             }
-            JSONObject item = results.optJSONObject(i);
-            if (item == null) continue;
-            String candTitle = item.optString("title", "");
-            String candArtist = item.optString("artist", "");
-            long durMs = item.optLong("durationMs", 0);
-            int durSec = durMs > 0 ? (int) (durMs / 1000) : 0;
-            Lyrics lyrics;
-            try {
-                lyrics = fetchCandidateLyrics(item);
-            } catch (Exception ex) {
-                Logger.printDebug(() -> "LyricsPlus candidate lyrics failed", ex);
-                continue;
-            }
-            if (lyrics == null || lyrics.lines().isEmpty()) continue;
-            int score = LyricsRequests.scoreLyricsCandidate(candTitle, candArtist, durSec, lyrics, track);
-            if (score < LyricsRequests.SOFT_MIN) continue;
-            scored.add(new Lyrics.ScoredLyrics(score, lyrics));
-        }
-        return Lyrics.sortScoredByScore(scored);
+            final long durationMs = item.optLong("durationMs", 0);
+            final int score = LyricsRequests.scoreLyricsCandidate(
+                    item.optString("title", ""), item.optString("artist", ""),
+                    durationMs > 0 ? durationMs / 1000 : 0, lyrics, track);
+            return score < LyricsRequests.SOFT_MIN ? null : new Lyrics.ScoredLyrics(score, lyrics);
+        }));
     }
 
     @Nullable
@@ -257,8 +242,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
     }
 
     @Nullable
-    private Lyrics fetchLyricsWithParam(String param, String value)
-            throws UnsupportedEncodingException {
+    private Lyrics fetchLyricsWithParam(String param, String value) {
         for (String host : hosts()) {
             String url = host + "/v1/ttml/get?" + param + "=" + encode(value);
             try {
@@ -301,7 +285,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
                 return null;
             }
             JSONObject root = Requester.parseJSONObject(connection);
-            return root != null ? root.optJSONArray("results") : null;
+            return JsonUtils.findArray(root, "results");
         } finally {
             if (connection != null) {
                 connection.disconnect();
@@ -332,8 +316,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
                 return parseLyricsJson(root);
             }
 
-            JSONObject timing = root.optJSONObject("processingTime");
-            JSONObject selected = timing != null ? timing.optJSONObject("selectedSongMetadata") : null;
+            JSONObject selected = JsonUtils.findObject(root, "processingTime", "selectedSongMetadata");
             String sourceName = selected != null ? selected.optString("source", "") : "";
 
             String providerName = name();
@@ -348,7 +331,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
         }
     }
 
-    static String buildUrl(String host, TrackInfo track) throws UnsupportedEncodingException {
+    static String buildUrl(String host, TrackInfo track) {
         String base = host.endsWith("/") ? host.substring(0, host.length() - 1) : host;
         StringBuilder url = new StringBuilder(base).append("/v1/ttml/get");
         url.append("?title=").append(encode(track.title()));
@@ -363,12 +346,12 @@ public final class LyricsPlusProvider implements LyricsProvider {
     }
 
     /** A space is encoded as {@code %20}, never the query-string {@code +}. */
-    private static String encode(String value) throws UnsupportedEncodingException {
+    private static String encode(String value) {
         return LyricsRequests.encode(value).replace("+", "%20");
     }
 
     @Nullable
-    private Lyrics parseLyricsJson(JSONObject root) {
+    Lyrics parseLyricsJson(@Nullable JSONObject root) {
         if (root == null) {
             return null;
         }
@@ -389,7 +372,7 @@ public final class LyricsPlusProvider implements LyricsProvider {
             if (sw != null && sw.length() > 0) {
                 songwriters = new ArrayList<>();
                 for (int i = 0; i < sw.length(); i++) {
-                    String writer = sw.optString(i);
+                    String writer = HtmlEntities.decode(sw.optString(i));
                     if (!writer.isEmpty()) {
                         songwriters.add(writer);
                     }
@@ -402,16 +385,14 @@ public final class LyricsPlusProvider implements LyricsProvider {
         List<LyricsLine> romanization = new ArrayList<>();
         Map<String, List<LyricsLine>> translations = new HashMap<>();
         boolean hasAnyWordSync = false;
+        boolean hasAnyRomanization = false;
 
-        for (int i = 0; i < lyricsArray.length(); i++) {
-            JSONObject item = lyricsArray.optJSONObject(i);
-            if (item == null) continue;
-
+        for (JSONObject item : JsonUtils.objects(lyricsArray)) {
             long lineTime = item.optLong("time", LyricsLine.NO_TIME);
             long lineDuration = item.optLong("duration", 0);
             long lineEndTime = (lineTime != LyricsLine.NO_TIME && lineDuration > 0)
                     ? lineTime + lineDuration : LyricsLine.NO_TIME;
-            String rawLineText = item.optString("text", "");
+            String rawLineText = HtmlEntities.decode(item.optString("text", ""));
 
             JSONObject element = item.optJSONObject("element");
             String agentId = null;
@@ -432,23 +413,30 @@ public final class LyricsPlusProvider implements LyricsProvider {
 
             JSONArray syllabus = item.optJSONArray("syllabus");
             JSONObject transliteration = item.optJSONObject("transliteration");
-            String transText = item.has("translation") ? item.optString("translation") : null;
+            String transText = item.has("translation") ? HtmlEntities.decode(item.optString("translation")) : null;
 
-            JSONArray transSyls = transliteration != null ? transliteration.optJSONArray("syllabus") : null;
-            String transliterationText = transliteration != null && transliteration.has("text") ? transliteration.optString("text") : null;
+            JSONArray transSyls = JsonUtils.findArray(transliteration, "syllabus");
+            String transliterationText = transliteration != null && transliteration.has("text")
+                    ? HtmlEntities.decode(transliteration.optString("text")) : null;
 
+            int addedLines = 0;
             if (syllabus != null && syllabus.length() > 0) {
+                final boolean sameCountTrans = transSyls != null && transSyls.length() == syllabus.length();
                 List<WordCandidate> mainSyls = new ArrayList<>();
                 List<WordCandidate> bgSyls = new ArrayList<>();
                 for (int s = 0; s < syllabus.length(); s++) {
                     JSONObject syl = syllabus.optJSONObject(s);
                     if (syl == null) continue;
                     String roma = null;
-                    if (transSyls != null && s < transSyls.length()) {
+                    if (sameCountTrans) {
                         JSONObject tSyl = transSyls.optJSONObject(s);
                         if (tSyl != null) {
                             roma = tSyl.has("text") ? tSyl.optString("text") : null;
-                            if (roma != null && roma.trim().isEmpty()) roma = null;
+                            if (roma != null && roma.trim().isEmpty()) {
+                                roma = null;
+                            } else if (roma != null) {
+                                hasAnyRomanization = true;
+                            }
                         }
                     }
                     boolean isBg = syl.optBoolean("isBackground", false);
@@ -464,14 +452,20 @@ public final class LyricsPlusProvider implements LyricsProvider {
                         mainSyls, lineTime, lineEndTime, lineDuration, rawLineText, agentId, isDuet, false, songPart);
                 if (mainLine != null) {
                     lines.add(mainLine);
+                    addedLines++;
                     if (!mainLine.words().isEmpty()) hasAnyWordSync = true;
+                    String romaLine = transliterationText != null ? transliterationText.trim() : "";
+                    if (!romaLine.isEmpty()) hasAnyRomanization = true;
+                    romanization.add(new LyricsLine(LyricsLine.NO_TIME, romaLine));
                 }
 
                 LyricsLine bgLine = buildLineFromCandidates(
                         bgSyls, lineTime, lineEndTime, lineDuration, null, agentId, isDuet, true, songPart);
                 if (bgLine != null) {
                     lines.add(bgLine);
+                    addedLines++;
                     if (!bgLine.words().isEmpty()) hasAnyWordSync = true;
+                    romanization.add(new LyricsLine(LyricsLine.NO_TIME, ""));
                 }
             } else {
                 // Line synced only, with no word timing.
@@ -483,16 +477,34 @@ public final class LyricsPlusProvider implements LyricsProvider {
                 }
                 if (!text.isEmpty()) {
                     lines.add(new LyricsLine(lineTime, lineEndTime, text, List.of(), agentId, isDuet, isBg, songPart));
+                    addedLines++;
+                    String romaLine = transliterationText != null ? transliterationText.trim() : "";
+                    if (!romaLine.isEmpty()) hasAnyRomanization = true;
+                    romanization.add(new LyricsLine(LyricsLine.NO_TIME, romaLine));
                 }
             }
 
-            // The transliteration and translation of the line, if any.
-            if (transliterationText != null && !transliterationText.trim().isEmpty()) {
-                romanization.add(new LyricsLine(LyricsLine.NO_TIME, transliterationText.trim()));
-            }
-            if (transText != null && !transText.trim().isEmpty()) {
-                translations.computeIfAbsent("default", k -> new ArrayList<>())
-                        .add(new LyricsLine(LyricsLine.NO_TIME, transText.trim()));
+            if (addedLines > 0) {
+                String normalizedTrans = transText != null ? transText.trim() : "";
+                List<LyricsLine> defaultTrans = translations.get("default");
+                if (!normalizedTrans.isEmpty()) {
+                    if (defaultTrans == null) {
+                        defaultTrans = new ArrayList<>();
+                        // Pad earlier emitted lines so translation indices always match `lines`.
+                        for (int k = 0; k < lines.size() - addedLines; k++) {
+                            defaultTrans.add(new LyricsLine(LyricsLine.NO_TIME, ""));
+                        }
+                        translations.put("default", defaultTrans);
+                    }
+                    defaultTrans.add(new LyricsLine(LyricsLine.NO_TIME, normalizedTrans));
+                    for (int extra = 1; extra < addedLines; extra++) {
+                        defaultTrans.add(new LyricsLine(LyricsLine.NO_TIME, ""));
+                    }
+                } else if (defaultTrans != null) {
+                    for (int extra = 0; extra < addedLines; extra++) {
+                        defaultTrans.add(new LyricsLine(LyricsLine.NO_TIME, ""));
+                    }
+                }
             }
         }
 
@@ -501,10 +513,10 @@ public final class LyricsPlusProvider implements LyricsProvider {
         }
 
         boolean isSynced = lines.get(0).startTimeMs() != LyricsLine.NO_TIME;
-        final String providerName = upstreamSource != null
+        String providerName = upstreamSource != null
                 ? name() + " (via " + upstreamSource + ")" : name();
         return new Lyrics(lines, providerName, isSynced,
-                romanization.isEmpty() ? null : romanization,
+                hasAnyRomanization ? romanization : null,
                 translations.isEmpty() ? null : translations,
                 null,
                 songwriters,

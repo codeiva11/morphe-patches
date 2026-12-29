@@ -9,6 +9,11 @@ package app.morphe.extension.reddit.utils;
 
 import android.graphics.Canvas;
 
+import androidx.annotation.Nullable;
+
+import java.util.function.Consumer;
+
+import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
 import kotlin.jvm.functions.Function1;
 
@@ -57,9 +62,24 @@ public final class ComposeUtils {
         Object patch_padding(float start, float top, float end, float bottom);
 
         /**
+         * @return This modifier followed by the other modifier.
+         */
+        Object patch_then(Object other);
+
+        /**
          * Available only with 2026.43.0+
          */
         Object patch_windowInsetsPadding(WindowInsets insets);
+
+        /**
+         * graphicsLayer(block), where the block gets a GraphicsLayerScope. Available only with 2026.40.0+
+         */
+        Object patch_graphicsLayer(Function1<?, ?> block);
+
+        /**
+         * graphicsLayer(shape = shape, clip = true). Available only with 2026.45.0+
+         */
+        Object patch_clip(Object shape);
     }
 
     /**
@@ -74,6 +94,66 @@ public final class ComposeUtils {
          * @return Top inset in pixels.
          */
         int patch_getTop();
+    }
+
+    /**
+     * Compose MutableState.
+     */
+    public interface MutableState {
+        // Methods are added during patching.
+        Object patch_getValue();
+
+        void patch_setValue(Object value);
+    }
+
+    /**
+     * A callback for Compose that logs its errors.
+     */
+    public static final class Callback<T> implements Function1<T, Object> {
+        private final String name;
+        private final Consumer<T> action;
+
+        /**
+         * @param name Name of the callback in the log.
+         */
+        public Callback(String name, Consumer<T> action) {
+            this.name = name;
+            this.action = action;
+        }
+
+        @Override
+        @Nullable
+        public Object invoke(T value) {
+            try {
+                action.accept(value);
+            } catch (Exception ex) {
+                Logger.printException(() -> name + " failure", ex);
+            }
+            return null;
+        }
+    }
+
+    /**
+     * A callback for {@link Modifier#patch_drawWithContent} that draws behind the content.
+     * The content is drawn even if this fails.
+     */
+    public static final class DrawBehind implements Function1<ContentDrawScope, Object> {
+        private final Callback<ContentDrawScope> draw;
+
+        /**
+         * @param name Name of the callback in the log.
+         */
+        public DrawBehind(String name, Consumer<ContentDrawScope> draw) {
+            this.draw = new Callback<>(name, draw);
+        }
+
+        @Override
+        @Nullable
+        public Object invoke(ContentDrawScope scope) {
+            draw.invoke(scope);
+            scope.patch_drawContent();
+            return null;
+        }
     }
 
     private ComposeUtils() {
@@ -94,5 +174,41 @@ public final class ComposeUtils {
 
     public static float unpackSecond(long packed) {
         return Float.intBitsToFloat((int) packed);
+    }
+
+    /**
+     * @return The empty Modifier (Modifier.Companion), as a {@link Modifier}.
+     */
+    @SuppressWarnings("SameReturnValue")
+    @Nullable
+    public static Object getEmptyModifier() {
+        return null; // Modified during patching.
+    }
+
+    /**
+     * Weight modifier of a row or column child. Available only with 2026.45.0+
+     */
+    @SuppressWarnings("SameReturnValue")
+    @Nullable
+    public static Object newWeightModifier(float weight, boolean fill) {
+        return null; // Modified during patching.
+    }
+
+    /**
+     * @return RoundedCornerShape(dp). Available only with 2026.45.0+
+     */
+    @SuppressWarnings("SameReturnValue")
+    @Nullable
+    public static Object newRoundedCornerShape(float dp) {
+        return null; // Modified during patching.
+    }
+
+    /**
+     * @return mutableStateOf(value), as a {@link MutableState}. Available only with 2026.40.0+
+     */
+    @SuppressWarnings("SameReturnValue")
+    @Nullable
+    public static Object newMutableState(@Nullable Object value) {
+        return null; // Modified during patching.
     }
 }

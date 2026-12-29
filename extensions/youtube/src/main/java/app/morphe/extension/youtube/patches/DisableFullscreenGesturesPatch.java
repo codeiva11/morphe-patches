@@ -10,7 +10,6 @@
 
 package app.morphe.extension.youtube.patches;
 
-import android.app.Activity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.SurfaceView;
@@ -19,14 +18,13 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
-import android.view.Window;
 
 import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
 
 import app.morphe.extension.shared.Logger;
-import app.morphe.extension.shared.Utils;
+import app.morphe.extension.youtube.patches.captions.CaptionViewportPatch;
 import app.morphe.extension.youtube.settings.Settings;
 
 @SuppressWarnings("unused")
@@ -211,18 +209,19 @@ public class DisableFullscreenGesturesPatch {
         if (!Settings.RESTORE_PINCH_TO_ZOOM.get()) {
             pinchScale = MIN_PINCH_SCALE;
         }
-        FullscreenVideoScalePatch.VideoScaleMode mode = Settings.FULLSCREEN_VIDEO_SCALE.get();
-        if (mode == FullscreenVideoScalePatch.VideoScaleMode.STRETCH
-                || mode == FullscreenVideoScalePatch.VideoScaleMode.ZOOM) {
+        View view = preferred != null ? preferred : resolvePlayerView();
+        if (FullscreenVideoScalePatch.ownsFullscreenTransform()) {
+            if (pinchOwningView && view != null) {
+                applyScaleToViewAndSurfaces(view, 1f);
+            }
             pinchOwningView = false;
             detachPreDraw();
             FullscreenVideoScalePatch.applyScale();
             return;
         }
-        View view = preferred != null ? preferred : resolvePlayerView();
         if (pinchScale <= MIN_PINCH_SCALE + 0.01f) {
             if (pinchOwningView && view != null) {
-                applyScaleToViewAndSurfaces(view, 1f);
+                CaptionViewportPatch.onVideoTransform(view, null, applyScaleToViewAndSurfaces(view, 1f));
             }
             pinchOwningView = false;
             detachPreDraw();
@@ -234,32 +233,41 @@ public class DisableFullscreenGesturesPatch {
         }
         pinchOwningView = true;
         disableClipping(view);
-        applyScaleToViewAndSurfaces(view, pinchScale);
+        CaptionViewportPatch.onVideoTransform(view, null, applyScaleToViewAndSurfaces(view, pinchScale));
         attachPreDraw(view);
     }
 
-    private static void applyScaleToViewAndSurfaces(View view, float scale) {
-        setViewScale(view, scale);
+    private static boolean applyScaleToViewAndSurfaces(View view, float scale) {
+        boolean changed = setViewScale(view, scale);
         if (view instanceof ViewGroup group) {
             for (int i = 0, n = group.getChildCount(); i < n; i++) {
                 View child = group.getChildAt(i);
                 if (child instanceof SurfaceView || child instanceof TextureView) {
-                    setViewScale(child, scale);
+                    changed |= setViewScale(child, scale);
                 }
             }
         }
+        return changed;
     }
 
-    private static void setViewScale(View view, float scale) {
+    private static boolean setViewScale(View view, float scale) {
         final int w = view.getWidth();
         final int h = view.getHeight();
-        if (w > 0 && h > 0) {
+        boolean changed = view.getScaleX() != scale || view.getScaleY() != scale;
+        if (w > 0 && h > 0 && (view.getPivotX() != w / 2f || view.getPivotY() != h / 2f)) {
             view.setPivotX(w / 2f);
             view.setPivotY(h / 2f);
+            changed = true;
         }
-        view.setClipBounds(null);
-        view.setScaleX(scale);
-        view.setScaleY(scale);
+        if (view.getClipBounds() != null) {
+            view.setClipBounds(null);
+            changed = true;
+        }
+        if (changed) {
+            view.setScaleX(scale);
+            view.setScaleY(scale);
+        }
+        return changed;
     }
 
     private static void attachPreDraw(@Nullable View host) {
@@ -310,48 +318,12 @@ public class DisableFullscreenGesturesPatch {
         if (cached != null && cached.isAttachedToWindow() && cached.getWidth() > 0) {
             return cached;
         }
-        Activity activity = Utils.getActivity();
-        if (activity != null) {
-            Window window = activity.getWindow();
-            if (window != null) {
-                View found = findPlayerView(window.getDecorView(), 0);
-                if (found != null) {
-                    playerViewRef = new WeakReference<>(found);
-                    return found;
-                }
-            }
-        }
-        View overlay = overlayRef.get();
-        if (overlay != null) {
-            View found = findPlayerView(overlay.getRootView(), 0);
-            if (found != null) {
-                playerViewRef = new WeakReference<>(found);
-                return found;
-            }
+        View found = FullscreenVideoScalePatch.findPlayerView(overlayRef.get());
+        if (found != null) {
+            playerViewRef = new WeakReference<>(found);
+            return found;
         }
         return cached;
-    }
-
-    @Nullable
-    private static View findPlayerView(View view, int depth) {
-        if (depth > 18 || view == null) {
-            return null;
-        }
-        String name = view.getClass().getName();
-        if (name.endsWith("YouTubePlayerViewNotForReflection")
-                || name.endsWith("player.ui.PlayerView")) {
-            return view;
-        }
-        if (!(view instanceof ViewGroup group)) {
-            return null;
-        }
-        for (int i = 0, n = group.getChildCount(); i < n; i++) {
-            View found = findPlayerView(group.getChildAt(i), depth + 1);
-            if (found != null) {
-                return found;
-            }
-        }
-        return null;
     }
 
     private static void disableClipping(View view) {

@@ -14,13 +14,8 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.net.Uri;
 import android.os.Bundle;
-import android.text.Editable;
-import android.text.TextWatcher;
 import android.util.AttributeSet;
-import android.util.Pair;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -32,7 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Function;
+import java.util.function.Consumer;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -41,6 +36,7 @@ import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.settings.SharedYouTubeSettings;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.utils.InstalledPackages;
 
 /**
  * A shared base ListPreference for selecting an external downloader package with checkmarks and EditText for custom package names.
@@ -233,24 +229,8 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
                 return false;
             }
 
-            Intent intent = new Intent("android.intent.action.SEND");
-            intent.setType("text/plain");
-            intent.setPackage(downloaderPackageName);
-            intent.putExtra("android.intent.extra.TEXT", url);
-            if (quickDownloadType != null) {
-                intent.putExtra("TYPE", quickDownloadType);
-                intent.putExtra("BACKGROUND", true);
-                intent.putExtra("VIDEO_QUALITY", QUICK_DOWNLOAD_VIDEO_HEIGHT);
-                intent.putExtra("AUDIO_BITRATE", QUICK_DOWNLOAD_AUDIO_KBPS);
-            }
-            // Opening the downloader is not the user leaving the app.
-            // Without this flag a playing video enters picture-in-picture,
-            // and the downloader's window opens over the home screen instead of over the video.
-            intent.addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION);
-            if (!(context instanceof Activity)) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            }
-            context.startActivity(intent);
+            context.startActivity(createDownloadIntent(
+                    context, downloaderPackageName, url, quickDownloadType));
             return true;
         } catch (Exception ex) {
             Logger.printException(() -> "launchExternalDownloader failure", ex);
@@ -258,35 +238,35 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
         return false;
     }
 
-    private static boolean isAppInstalledAndEnabled(String packageName) {
-        try {
-            if (Utils.getContext().getPackageManager().getApplicationInfo(packageName, 0).enabled) {
-                Logger.printDebug(() -> "App installed: " + packageName);
-                return true;
-            }
-        } catch (PackageManager.NameNotFoundException error) {
-            Logger.printDebug(() -> "App not installed: " + packageName);
+    /**
+     * Opening the downloader is not the user leaving the app, which the intent tells with
+     * {@link Intent#FLAG_ACTIVITY_NO_USER_ACTION}. Without it a playing video enters picture-in-picture,
+     * and the downloader's window opens over the home screen instead of over the video.
+     */
+    private static Intent createDownloadIntent(Context context, String downloaderPackageName, String url,
+                                               @Nullable String quickDownloadType) {
+        Intent intent = new Intent(Intent.ACTION_SEND)
+                .setType("text/plain")
+                .setPackage(downloaderPackageName)
+                .putExtra(Intent.EXTRA_TEXT, url)
+                .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION);
+        if (!(context instanceof Activity)) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         }
-        return false;
+        if (quickDownloadType != null) {
+            intent.putExtra("TYPE", quickDownloadType)
+                    .putExtra("BACKGROUND", true)
+                    .putExtra("VIDEO_QUALITY", QUICK_DOWNLOAD_VIDEO_HEIGHT)
+                    .putExtra("AUDIO_BITRATE", QUICK_DOWNLOAD_AUDIO_KBPS);
+        }
+        return intent;
     }
 
     private EditText editText;
     private CustomDialogListPreference.ListPreferenceArrayAdapter adapter;
 
-    public ExternalDownloaderPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-    }
-
-    public ExternalDownloaderPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-    }
-
     public ExternalDownloaderPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-    }
-
-    public ExternalDownloaderPreference(Context context) {
-        super(context);
     }
 
     protected String getCurrentPackageName() {
@@ -299,7 +279,7 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
 
         for (Downloader downloader : Downloader.values()) {
             if (downloader.isPreferred || (downloader.packageName != null
-                    && isAppInstalledAndEnabled(downloader.packageName))) {
+                    && InstalledPackages.isEnabled(downloader.packageName))) {
                 String packageName = downloader.packageName;
 
                 entries.add(downloader.name);
@@ -358,7 +338,7 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
         );
         listView.setAdapter(adapter);
 
-        Function<String, Void> updateListViewSelection = (updatedPackageName) -> {
+        Consumer<String> updateListViewSelection = updatedPackageName -> {
             String entryValueName = Downloader.findByPackageName(updatedPackageName) == null
                     ? Downloader.OTHER.name
                     : updatedPackageName;
@@ -374,9 +354,8 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
                     break;
                 }
             }
-            return null;
         };
-        updateListViewSelection.apply(packageName);
+        updateListViewSelection.accept(packageName);
 
         // Handle item click to select value.
         listView.setOnItemClickListener((parent, view, position, id) -> {
@@ -407,32 +386,22 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
         contentLayout.addView(listView, listViewParams);
 
         // Add EditText for custom package name.
-        editText = createEditText(context, packageName, usingCustomDownloader, updateListViewSelection);
+        editText = CustomDialog.createCustomValueEditText(context, str("morphe_external_downloader_other_item_hint"),
+                packageName, usingCustomDownloader, updateListViewSelection);
         contentLayout.addView(editText);
 
         // Create the custom dialog.
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                getTitle() != null ? getTitle().toString() : "",
-                null,
-                null,
-                null,
-                () -> {
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(getTitle() != null ? getTitle().toString() : "")
+                .setOkButton(() -> {
                     String newValue = editText.getText().toString().trim();
                     if (newValue.isEmpty()) {
                         // Show dialog if EditText is empty.
-                        CustomDialog.create(
-                                context,
-                                str("morphe_external_downloader_name_title"),
-                                str("morphe_external_downloader_empty_warning"),
-                                null,
-                                null,
-                                () -> {}, // OK button does nothing (dismiss only).
-                                null,
-                                null,
-                                null,
-                                false
-                        ).first.show();
+                        new CustomDialog.Builder(context)
+                                .setTitle(str("morphe_external_downloader_name_title"))
+                                .setMessage(str("morphe_external_downloader_empty_warning"))
+                                .setOkButton()
+                                .show();
                         return;
                     }
 
@@ -444,72 +413,34 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
                     if (callChangeListener(newValue)) {
                         setValue(newValue);
                     }
-                },
-                () -> {}, // Cancel button action (dismiss only).
-                str("morphe_settings_reset"),
-                () -> { // Reset action.
+                })
+                .setCancelButton()
+                .setNeutralButton(str("morphe_settings_reset"), () -> {
                     String defaultValue = SharedYouTubeSettings.EXTERNAL_DOWNLOADER_PACKAGE_NAME.defaultValue;
                     editText.setText(defaultValue);
                     editText.setSelection(defaultValue.length());
                     editText.setEnabled(false); // Disable editing on reset.
-                    updateListViewSelection.apply(defaultValue);
-                },
-                false
-        );
+                    updateListViewSelection.accept(defaultValue);
+                })
+                .keepOpenOnNeutralClick()
+                .build();
 
         // Add the content layout directly to the dialog's main layout.
-        LinearLayout mainLayout = dialogPair.second;
         LinearLayout.LayoutParams contentParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
 
         // Insert content before the dialog button row.
-        mainLayout.addView(contentLayout, mainLayout.getChildCount() - 1, contentParams);
+        customDialog.addContent(contentLayout, contentParams);
 
-        Dialog dialog = dialogPair.first;
+        Dialog dialog = customDialog.getDialog();
         dialog.show();
-    }
-
-    /**
-     * Creates and configures the EditText for the custom package name.
-     *
-     * @param context            Context for creating views.
-     * @param initialPackageName The package name to pre-fill.
-     * @param isCustom           Whether the "Other" option is selected.
-     * @param textChangeCallback Callback to run when text changes.
-     * @return A configured EditText.
-     */
-    private EditText createEditText(Context context,
-                                    String initialPackageName, boolean isCustom,
-                                    Function<String, Void> textChangeCallback) {
-        EditText editText = CustomDialog.createEditText(context);
-        editText.setText(initialPackageName);
-        editText.setSelection(initialPackageName.length());
-        editText.setHint(str("morphe_external_downloader_other_item_hint"));
-        editText.setSingleLine(true);
-        editText.setEnabled(isCustom);
-
-        editText.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-
-            @Override
-            public void afterTextChanged(Editable edit) {
-                String updatedPackageName = edit.toString().trim();
-                textChangeCallback.apply(updatedPackageName);
-            }
-        });
-
-        return editText;
     }
 
     /**
      * @return If the app is not installed and a dialog was shown.
      */
     public static boolean showDialogIfAppIsNotInstalled(Context context, String packageName) {
-        if (isAppInstalledAndEnabled(packageName)) {
+        if (InstalledPackages.isEnabled(packageName)) {
             return false;
         }
 
@@ -518,36 +449,22 @@ public class ExternalDownloaderPreference extends CustomDialogListPreference {
                 ? downloader.downloadUrl
                 : null;
         String okButtonText = downloadUrl != null
-                ? str("gms_core_dialog_open_website_text") // Open website.
+                ? str("microg_dialog_open_website_text") // Open website.
                 : null; // Ok.
         // Show a dialog if the recommended app is not installed or if the custom package cannot be found.
         String message = downloader != null
                 ? str("morphe_external_downloader_not_installed_warning", downloader.name)
                 : str("morphe_external_downloader_package_not_found_warning", packageName);
 
-        CustomDialog.create(
-                context,
-                str("morphe_external_downloader_not_found_title"),
-                message,
-                null,
-                okButtonText,
-                () -> {
-                    try {
-                        // OK button action: open the downloader's URL if available.
-                        if (downloadUrl != null) {
-                            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(downloadUrl));
-                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                            context.startActivity(intent);
-                        }
-                    } catch (Exception ex) {
-                        Logger.printException(() -> "Failed to open downloader URL: " + downloader, ex);
-                    }
-                },
-                () -> {}, // Cancel button action (dismiss only).
-                null,
-                null,
-                false
-        ).first.show();
+        new CustomDialog.Builder(context)
+                .setTitle(str("morphe_external_downloader_not_found_title"))
+                .setMessage(message)
+                .setOkButton(okButtonText, () -> {
+                    // OK button action: open the downloader's URL if available.
+                    if (downloadUrl != null) Utils.openLink(downloadUrl);
+                })
+                .setCancelButton()
+                .show();
 
         return true;
     }

@@ -13,13 +13,11 @@ import app.morphe.patches.shared.misc.settings.preference.NonInteractivePreferen
 import app.morphe.patches.shared.misc.settings.preference.PreferenceScreenPreference
 import app.morphe.patches.shared.misc.settings.preference.SwitchPreference
 import app.morphe.patches.shared.misc.settings.preference.TextPreference
+import app.morphe.patches.shared.misc.settings.preference.seekBarPreference
 import app.morphe.patches.youtube.layout.player.buttons.addPlayerBottomButton
 import app.morphe.patches.youtube.layout.player.buttons.playerOverlayButtonsHookPatch
 import app.morphe.patches.youtube.layout.player.icons.copyPlayerButtonIcons
 import app.morphe.patches.youtube.misc.extension.sharedExtensionPatch
-import app.morphe.patches.youtube.misc.playercontrols.addLegacyBottomControl
-import app.morphe.patches.youtube.misc.playercontrols.initializeLegacyBottomControl
-import app.morphe.patches.youtube.misc.playercontrols.legacyPlayerControlsPatch
 import app.morphe.patches.youtube.misc.playertype.playerTypeHookPatch
 import app.morphe.patches.youtube.misc.settings.PreferenceScreen
 import app.morphe.patches.youtube.shared.Constants.COMPATIBILITY_YOUTUBE
@@ -34,18 +32,6 @@ private const val EXTENSION_CLASS =
 private const val EXTENSION_BUTTON =
     "Lapp/morphe/extension/youtube/videoplayer/VoiceOverTranslationButton;"
 
-private val voiceOverTranslationResourcePatch = patch {
-    dependsOn(
-        legacyPlayerControlsPatch
-    )
-
-    execute {
-        copyPlayerButtonIcons("voiceovertranslationbutton", "morphe_yt_vot")
-
-        addLegacyBottomControl("voiceovertranslationbutton")
-    }
-}
-
 val voiceOverTranslationPatch = patch(
     name = "Voice over translation",
     description = "Adds additional voice over languages using text-to-speech synchronized to the video playback.",
@@ -55,24 +41,22 @@ val voiceOverTranslationPatch = patch(
         videoInformationPatch,
         playerTypeHookPatch,
         playerOverlayButtonsHookPatch,
-        legacyPlayerControlsPatch,
-        voiceOverTranslationResourcePatch,
         playerVolumeHookPatch
     )
 
     compatibleWith(COMPATIBILITY_YOUTUBE)
 
     execute {
-        PreferenceScreen.VIDEO.addPreferences(
+        copyPlayerButtonIcons("voiceovertranslationbutton", "morphe_yt_vot")
+
+        PreferenceScreen.VIDEO_AUDIO.addPreferences(
             PreferenceScreenPreference(
                 key = "morphe_vot_screen",
                 sorting = PreferenceScreenPreference.Sorting.UNSORTED,
                 preferences = setOf(
                     SwitchPreference("morphe_vot_enabled", titleKey = "morphe_vot_screen_title", summary = true),
                     ListPreference("morphe_vot_caption_language"),
-                    NonInteractivePreference("morphe_vot_max_speech_rate",
-                        tag = "app.morphe.extension.shared.settings.preference.SeekBarPreference",
-                        selectable = true),
+                    seekBarPreference("morphe_vot_max_speech_rate", selectable = true),
                     ListPreference("morphe_vot_translation_service"),
                     NonInteractivePreference("morphe_vot_openrouter_info",
                         titleKey = "morphe_vot_service_openrouter",
@@ -95,6 +79,5 @@ val voiceOverTranslationPatch = patch(
         videoTimeHook(EXTENSION_CLASS, "videoTimeChanged")
 
         addPlayerBottomButton(EXTENSION_BUTTON)
-        initializeLegacyBottomControl(EXTENSION_BUTTON)
     }
 }

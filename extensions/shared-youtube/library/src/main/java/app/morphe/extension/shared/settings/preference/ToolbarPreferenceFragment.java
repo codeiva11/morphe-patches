@@ -13,36 +13,44 @@ package app.morphe.extension.shared.settings.preference;
 import static app.morphe.extension.shared.StringRef.str;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
-import android.graphics.Insets;
 import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.preference.Preference;
 import android.preference.PreferenceGroup;
 import android.preference.PreferenceScreen;
-import android.view.MenuItem;
 import android.view.ViewGroup;
 import android.view.Window;
-import android.view.WindowInsets;
 import android.widget.TextView;
 import android.widget.Toolbar;
 
 import androidx.annotation.Nullable;
-
-import java.lang.reflect.Method;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.patches.BaseAppRefreshRatePatch;
 import app.morphe.extension.shared.patches.CustomFontPatch;
+import app.morphe.extension.shared.patches.MicroGSupportPatch;
 import app.morphe.extension.shared.settings.BaseActivityHook;
+import app.morphe.extension.shared.settings.SharedSettings;
+import app.morphe.extension.shared.settings.SharedYouTubeSettings;
+import app.morphe.extension.shared.settings.search.BaseSearchViewController;
+import app.morphe.extension.shared.settings.search.ToolbarSearchViewController;
 import app.morphe.extension.shared.theme.ThemeUtils;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.LanguageDirection;
 
 @SuppressWarnings({"deprecation", "RedundantSuppression"})
-public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
+public abstract class ToolbarPreferenceFragment extends AbstractPreferenceFragment
+        implements BaseSearchViewController.BasePreferenceFragment {
+
+    /**
+     * The main screen, with all other screens inside it.
+     */
+    private PreferenceScreen mainScreen;
 
     @Override
     public void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -50,6 +58,56 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
         if (requestCode == CustomFontFilePreference.PICK_FONT_REQUEST_CODE && CustomFontPatch.isPatchIncluded()) {
             CustomFontFilePreference.handleActivityResult(getContext(), resultCode, data);
         }
+    }
+
+    /**
+     * Collects the search data after the fragment is ready.
+     */
+    @Override
+    public void onStart() {
+        super.onStart();
+        try {
+            BaseSearchViewController searchController = BaseActivityHook.searchViewController;
+            if (searchController != null) {
+                searchController.initializeSearchData();
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "onStart failure", ex);
+        }
+    }
+
+    @Override
+    public PreferenceScreen getPreferenceScreenForSearch() {
+        return mainScreen;
+    }
+
+    /**
+     * Sorts the main settings screen, sets the toolbar of its screens, removes the settings
+     * this install cannot use and marks the new settings.
+     */
+    protected void initializeMainScreen(PreferenceScreen screen) {
+        mainScreen = screen;
+        sortPreferenceGroups(screen);
+        setPreferenceScreenToolbar(screen);
+
+        // Clunky work around until preferences are custom classes that manage themselves.
+        // A mount (root) install has its branding applied while patching and cannot change
+        // it at runtime. But the preferences must be added during patching because of
+        // difficulties detecting during patching if it's a root installation. So instead
+        // the non-functional preferences are removed during runtime.
+        if (MicroGSupportPatch.isPackageNameOriginal()) {
+            removePreferences(
+                    SharedYouTubeSettings.CUSTOM_BRANDING_ICON.key,
+                    SharedYouTubeSettings.CUSTOM_BRANDING_NOTIFICATION_ICON.key,
+                    SharedYouTubeSettings.CUSTOM_BRANDING_NAME.key);
+        }
+
+        // The search bar of the main screen has an About button instead.
+        if (SharedSettings.SETTINGS_SEARCH_BAR.get()) {
+            removePreferences("morphe_about");
+        }
+
+        NewSettingsIndicator.markNewPreferences(screen);
     }
 
     /**
@@ -72,9 +130,9 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
     /**
      * Sets toolbar for all nested preference screens.
      */
-    protected void setPreferenceScreenToolbar(PreferenceScreen parentScreen) {
-        for (int i = 0, count = parentScreen.getPreferenceCount(); i < count; i++) {
-            Preference childPreference = parentScreen.getPreference(i);
+    protected void setPreferenceScreenToolbar(PreferenceGroup parentGroup) {
+        for (int i = 0, count = parentGroup.getPreferenceCount(); i < count; i++) {
+            Preference childPreference = parentGroup.getPreference(i);
             setPreferenceIconColor(childPreference);
 
             if (childPreference instanceof PreferenceScreen) {
@@ -92,6 +150,7 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
 
                             // Allow package-specific background customization.
                             customizeDialogBackground(rootView);
+                            LanguageDirection.apply(rootView);
 
                             // Fix the system navigation bar color for submenus.
                             setNavigationBarColor(preferenceScreenDialog.getWindow());
@@ -102,25 +161,7 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
                                     preferenceScreenDialog.getWindow()
                             );
 
-                            // Fix edge-to-edge screen with Android 15 and YT 19.45+
-                            // https://developer.android.com/develop/ui/views/layout/edge-to-edge#system-bars-insets
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                rootView.setOnApplyWindowInsetsListener((v, insets) -> {
-                                    Insets statusInsets = insets.getInsets(WindowInsets.Type.statusBars());
-                                    Insets navInsets = insets.getInsets(WindowInsets.Type.navigationBars());
-                                    Insets cutoutInsets = insets.getInsets(WindowInsets.Type.displayCutout());
-
-                                    // Apply padding for display cutout in landscape,
-                                    // and in portrait if the status bar is hidden.
-                                    int leftPadding = cutoutInsets.left;
-                                    int rightPadding = cutoutInsets.right;
-                                    int topPadding = Math.max(statusInsets.top, cutoutInsets.top);
-                                    int bottomPadding = navInsets.bottom;
-
-                                    v.setPadding(leftPadding, topPadding, rightPadding, bottomPadding);
-                                    return insets;
-                                });
-                            }
+                            addSystemBarsPadding(rootView);
 
                             Toolbar toolbar = new Toolbar(childScreen.getContext());
                             // The title can have a new setting dot, which is not shown here.
@@ -134,12 +175,12 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
                             TextView toolbarTextView = Utils.getChildView(toolbar,
                                     true, TextView.class::isInstance);
                             if (toolbarTextView != null) {
-                                toolbarTextView.setTextColor(ThemeUtils.getAppForegroundColor());
-                                toolbarTextView.setTextSize(20);
+                                applyToolbarTitleStyle(toolbarTextView);
                             }
 
                             if (screenInfo != null) {
-                                addToolbarButton(toolbar, "morphe_settings_screen_00_about",
+                                ToolbarButtons.addToolbarButton(toolbar,
+                                        ToolbarButtons.APP_INFO_ICON, ToolbarButtons.APP_INFO_ICON_BOLD,
                                         str("morphe_settings_screen_info_title"),
                                         () -> screenInfo.showDialog(toolbar.getContext(), childScreen.getTitle().toString()));
                             }
@@ -150,10 +191,18 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
                             // Allow package-specific post-toolbar setup.
                             onPostToolbarSetup(toolbar, preferenceScreenDialog);
 
-                            rootView.addView(toolbar, 0);
+                            rootView.addView(BaseSearchViewController.wrapToolbarWithSearchBar(toolbar), 0);
+                            Activity activity = getActivity();
+                            if (activity != null) {
+                                new ToolbarSearchViewController(activity, toolbar, (PreferenceScreen) childScreen, this)
+                                        .initializeSearchData();
+                            }
                             return false;
                         }
                 );
+            } else if (childPreference instanceof PreferenceGroup childGroup) {
+                // Screens can be inside a category, such as the sections of the main screen.
+                setPreferenceScreenToolbar(childGroup);
             }
         }
     }
@@ -172,54 +221,12 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
     }
 
     /**
-     * Clicks a preference as if its row was tapped. A nested PreferenceScreen opens its screen.
-     *
-     * @param preference The preference to click.
-     * @param rootScreen The main screen of the fragment that holds the preference.
+     * Styles the title of a settings toolbar like the title of the app settings toolbar.
      */
-    @SuppressWarnings("all")
-    public static void performClick(Preference preference, PreferenceScreen rootScreen) {
-        try {
-            Method m = Preference.class.getDeclaredMethod("performClick", PreferenceScreen.class);
-            m.setAccessible(true);
-            m.invoke(preference, rootScreen);
-        } catch (Exception e) {
-            Logger.printException(() -> "Failed to invoke performClick()", e);
-        }
-    }
-
-    /**
-     * Adds an icon button to the toolbar, such as search or screen info.
-     *
-     * @param iconName Drawable name, the "_bold" variant is used with bold icons.
-     */
-    @SuppressLint("AlwaysShowAction")
-    public static MenuItem addToolbarButton(Toolbar toolbar, String iconName,
-                                            CharSequence description, Runnable onClick) {
-        MenuItem item = toolbar.getMenu().add(description);
-        item.setIcon(getToolbarIconDrawable(iconName));
-        item.setContentDescription(description);
-        item.setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS);
-        item.setOnMenuItemClickListener(menuItem -> {
-            onClick.run();
-            return true;
-        });
-        return item;
-    }
-
-    /**
-     * @return The icon, bold or not depending on the Morphe UI setting, and colored like
-     *         everything else Morphe draws. The drawable follows the text color of the platform,
-     *         which is not the foreground color of the app.
-     */
-    public static Drawable getToolbarIconDrawable(String iconName) {
-        Drawable icon = ResourceUtils.getDrawableOrThrow(
-                Utils.appIsUsingBoldIcons() ? iconName + "_bold" : iconName);
-
-        // Mutate, otherwise every user of the same drawable is colored as well.
-        Drawable mutated = icon.mutate();
-        mutated.setTint(ThemeUtils.getAppForegroundColor());
-        return mutated;
+    public static void applyToolbarTitleStyle(TextView title) {
+        title.setTextColor(ThemeUtils.getAppForegroundColor());
+        title.setTextSize(20);
+        TitledPreferenceCategory.applyAppTitleStyle(title);
     }
 
     /**
@@ -283,7 +290,12 @@ public class ToolbarPreferenceFragment extends AbstractPreferenceFragment {
     }
 
     /**
-     * Allows subclasses to perform actions after toolbar setup.
+     * Closes the search of the main screen, which can be what opened the sub-page.
      */
-    protected void onPostToolbarSetup(Toolbar toolbar, Dialog preferenceScreenDialog) {}
+    protected void onPostToolbarSetup(Toolbar toolbar, Dialog preferenceScreenDialog) {
+        BaseSearchViewController searchController = BaseActivityHook.searchViewController;
+        if (searchController != null && searchController.isSearchActive()) {
+            toolbar.post(searchController::closeSearch);
+        }
+    }
 }

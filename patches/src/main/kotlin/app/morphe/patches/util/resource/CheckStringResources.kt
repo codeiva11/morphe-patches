@@ -37,7 +37,7 @@ private val FORMAT_PARAMETER = Regex("""%%|%(?:(\d+)\$)?((?:\.\d+)?[sdf])""")
 
 /**
  * @return The format parameters of a string, with all parameters in indexed form.
- *         `%s` and `%1$s` are the same parameter, and a parameter used twice is listed once.
+ *         `%s` and `%1$s` are the same parameter, as are `%s` and `%d`, and a parameter used twice is listed once.
  */
 private fun getFormatParameters(value: String): Set<String> {
     var ordinaryIndex = 0
@@ -45,9 +45,47 @@ private fun getFormatParameters(value: String): Set<String> {
         .filter { it.value != "%%" }
         .map { match ->
             val index = match.groupValues[1].ifEmpty { (++ordinaryIndex).toString() }
-            "%$index$" + match.groupValues[2]
+            // %d and %s are interchangeable, English uses %s and translations may still use %d.
+            "%$index$" + match.groupValues[2].replace("d", "s")
         }
         .toSortedSet()
+}
+
+/**
+ * Checks the format parameter style rules of CONTRIBUTING.md for an English string.
+ *
+ * @return Descriptions of each violation, empty if the string follows the rules.
+ */
+private fun getFormatStyleViolations(value: String): List<String> {
+    val matches = FORMAT_PARAMETER.findAll(value).filter { it.value != "%%" }.toList()
+    val violations = mutableListOf<String>()
+
+    // Indexed parameters are only needed to reorder multiple arguments or to reuse one argument.
+    // A single use of %1$s needs no index. A lone %2$s is kept, as it skips the first argument.
+    val only = matches.singleOrNull()
+    if (only != null && only.groupValues[1] == "1") {
+        violations += "uses indexed parameter ${only.value} but has only one argument, use %s"
+    }
+
+    // Type letters throw if a translation or the code changes the argument type, %s accepts anything.
+    matches.filter { it.groupValues[2] == "d" || it.groupValues[2] == "f" }.forEach {
+        violations += "uses ${it.value} where %s would work (only precision such as %.1f needs a type letter)"
+    }
+
+    return violations
+}
+
+private fun forEachString(subPath: String, action: (name: String, value: String) -> Unit) {
+    val stream = inputStreamFromBundledResource("addresources", subPath)
+        ?: throw IllegalArgumentException("Could not find resource $subPath")
+
+    stream.use {
+        readXml(it).use { strings ->
+            strings.elements("string").forEach { element ->
+                action(element.attribute("name").orEmpty(), element.text)
+            }
+        }
+    }
 }
 
 /**
@@ -68,54 +106,42 @@ internal fun main(@Suppress("unused") args: Array<String>) {
         "sponsorblock"
     ).forEach { appId ->
         val englishSubPath = "values/$appId/strings.xml"
-        val englishParameters = inputStreamFromBundledResource(
-            "addresources", englishSubPath
-        ).use { stream ->
-            if (stream == null) throw IllegalArgumentException("Could not find resource $englishSubPath")
-            readXml(stream).use { strings ->
-                strings.elements("string").associate { element ->
-                    element.attribute("name").orEmpty() to getFormatParameters(element.text)
-                }
+        val englishParameters = mutableMapOf<String, Set<String>>()
+        forEachString(englishSubPath) { name, value ->
+            getFormatStyleViolations(value).forEach { violation ->
+                exceptions += IllegalArgumentException("$englishSubPath String $name $violation: $value")
             }
+            englishParameters[name] = getFormatParameters(value)
         }
 
         localesAll.forEach { locale ->
             val srcFolderName = locale.getSrcLocaleFolderName()
             val srcSubPath = "$srcFolderName/$appId/strings.xml"
 
-            inputStreamFromBundledResource(
-                "addresources", srcSubPath
-            ).use { stream ->
-                if (stream == null) throw IllegalArgumentException("Could not find resource $srcSubPath")
-                readXml(stream).use { strings ->
-                    strings.elements("string").forEach { element ->
-                        val name = element.attribute("name").orEmpty()
-                        val value = element.text
-                        try {
-                            sanitizeAndroidResourceString(
-                                key = name,
-                                value = value,
-                                filePath = srcSubPath,
-                                throwException = true
-                            )
-                        } catch (e: Exception) {
-                            exceptions += e
-                        }
+            forEachString(srcSubPath) { name, value ->
+                try {
+                    sanitizeAndroidResourceString(
+                        key = name,
+                        value = value,
+                        filePath = srcSubPath,
+                        throwException = true
+                    )
+                } catch (e: Exception) {
+                    exceptions += e
+                }
 
-                        val expectedParameters = englishParameters[name]
-                        if (expectedParameters != null) {
-                            val parameters = getFormatParameters(value)
-                            if (parameters != expectedParameters) {
-                                exceptions += IllegalArgumentException(
-                                    "$srcSubPath String $name has format parameters $parameters " +
-                                            "but English has $expectedParameters: $value"
-                                )
-                            }
-                        }
-
-                        stringsChecked++
+                val expectedParameters = englishParameters[name]
+                if (expectedParameters != null) {
+                    val parameters = getFormatParameters(value)
+                    if (parameters != expectedParameters) {
+                        exceptions += IllegalArgumentException(
+                            "$srcSubPath String $name has format parameters $parameters " +
+                                    "but English has $expectedParameters: $value"
+                        )
                     }
                 }
+
+                stringsChecked++
             }
         }
     }

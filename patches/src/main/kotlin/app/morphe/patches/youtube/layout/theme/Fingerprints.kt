@@ -32,25 +32,6 @@ internal object UseGradientLoadingScreenFingerprint : Fingerprint(
     )
 )
 
-internal object LithoImageColorFilterFingerprint : Fingerprint(
-    classFingerprint = Fingerprint(
-        name = "draw",
-        parameters = listOf("Landroid/graphics/Canvas;"),
-        returnType = "V",
-        filters = listOf(
-            methodCall(
-                smali = $$"Landroid/graphics/BitmapShader;-><init>(Landroid/graphics/Bitmap;Landroid/graphics/Shader$TileMode;Landroid/graphics/Shader$TileMode;)V"
-            ),
-            methodCall(
-                smali = "Landroid/graphics/Canvas;->drawRect(Landroid/graphics/RectF;Landroid/graphics/Paint;)V"
-            )
-        )
-    ),
-    name = "setColorFilter",
-    parameters = listOf("Landroid/graphics/ColorFilter;"),
-    returnType = "V"
-)
-
 /**
  * Rive startup animation, which is played instead of the Lottie animation.
  */
@@ -315,18 +296,6 @@ internal object SplashAnimationIsRiveIncludedFingerprint : Fingerprint(
     parameters = listOf()
 )
 
-internal object LottieLayerColorFingerprint : Fingerprint(
-    parameters = listOf(
-        "Landroid/graphics/Canvas;",
-        "Landroid/graphics/Matrix;",
-        "I"
-    ),
-    returnType = "V",
-    filters = listOf(
-        methodCall(smali = "Landroid/graphics/Paint;->setColor(I)V")
-    )
-)
-
 internal object CarbonColorThemeFeatureFlagFingerprint : Fingerprint(
     filters = listOf(
         literal(45760313)
@@ -372,19 +341,15 @@ internal object ShowSplashScreenFingerprint : Fingerprint(
             opcode = Opcode.MOVE_RESULT,
             location = MatchAfterImmediately()
         ),
+        // 21.49+ sets the constant of the style before the branch.
         anyInstruction(
             opcode(Opcode.IF_EQZ),
             opcode(Opcode.IF_NEZ),
-            location = MatchAfterImmediately()
-        ),
-        anyInstruction(
-            opcode(Opcode.CONST_4),
-            opcode(Opcode.CONST_16),
-            location = MatchAfterWithin(3)
+            location = MatchAfterWithin(2)
         ),
         opcode(
             opcode = Opcode.IF_NE,
-            location = MatchAfterImmediately()
+            location = MatchAfterWithin(3)
         )
     )
 )
@@ -486,5 +451,115 @@ internal object StatusBarDarkIconsFingerprint : Fingerprint(
         opcode(Opcode.MOVE_RESULT_WIDE, MatchAfterImmediately()),
         literal(0.8, location = MatchAfterImmediately()),
         opcode(Opcode.CMPL_DOUBLE, MatchAfterImmediately())
+    )
+)
+
+/**
+ * Sets a property of the views of the ambient mode background of the watch page, such as the color of the view
+ * below the ambient mode image.
+ */
+internal object CinematicBackgroundPropertyFingerprint : Fingerprint(
+    returnType = "V",
+    parameters = listOf("L", "Ljava/lang/Object;"),
+    filters = listOf(
+        methodCall(
+            definingClass = "Lcom/google/android/apps/youtube/app/common/ui/cinematics/CinematicImageView;",
+            name = "setImageMatrix"
+        ),
+        methodCall(smali = "Landroid/widget/FrameLayout;->setBackgroundColor(I)V"),
+        methodCall(smali = "Landroid/widget/FrameLayout;->setAlpha(F)V")
+    )
+)
+
+/**
+ * 21.44+ Gives a page, such as the home feed, the background color the server sends for it.
+ */
+internal object PageServerBackgroundColorFeatureFlagFingerprint : Fingerprint(
+    filters = listOf(
+        literal(45874937L)
+    )
+)
+
+/**
+ * 21.35+ While a page opens or closes, gives the top bar the background of the theme
+ * until the page is in place, as a transparent top bar shows the pages that move below it.
+ */
+internal object PageTransitionTopBarBackgroundFeatureFlagFingerprint : Fingerprint(
+    filters = listOf(
+        literal(45826171L)
+    )
+)
+
+/**
+ * 21.39+ Sets the background of the tabs bar of a page, which is left transparent when the flag
+ * of the transparent top bar is on, so the page goes on below the tabs bar.
+ */
+internal object TabsBarTransparentTopBarFeatureFlagFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(definingClass = "Lcom/google/android/libraries/youtube/rendering/ui/tabs/DefaultTabsBar;"),
+        literal(45830993L),
+        literal(0xFF000000.toInt(), location = MatchAfterWithin(30)),
+        opcode(Opcode.OR_INT_2ADDR, location = MatchAfterWithin(5))
+    )
+)
+
+/**
+ * Gives the tabs bar of a page an opaque background color.
+ */
+internal object TabsBarBackgroundColorFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(definingClass = "Lcom/google/android/libraries/youtube/rendering/ui/tabs/DefaultTabsBar;"),
+        literal(0xFF000000.toInt()),
+        opcode(Opcode.OR_INT_2ADDR, location = MatchAfterWithin(5)),
+        methodCall(
+            smali = "Landroid/view/ViewGroup;->setBackgroundColor(I)V",
+            location = MatchAfterWithin(25)
+        )
+    )
+)
+
+/**
+ * 21.41+ Makes the top bar and the tabs bar of a channel page transparent,
+ * so the header of the channel page goes on below them.
+ */
+internal object ChannelHeaderBelowTopBarFeatureFlagFingerprint : Fingerprint(
+    filters = listOf(
+        literal(45850330L)
+    )
+)
+
+/**
+ * 21.44+ The status bar follows the color of the scrolling top bar only on a page with a header below
+ * the top bar, such as a channel page. On the other pages, such as the home feed, the status bar is
+ * dimmed with translucent black, unless the top bar is frosted.
+ */
+internal object StatusBarScrollColorOnlyWithHeaderFeatureFlagFingerprint : Fingerprint(
+    filters = listOf(
+        literal(45873130L)
+    )
+)
+
+/**
+ * Constructor of the linear gradient of an Elements component, which keeps the colors of the gradient. Matches
+ * 2 classes, one for each Elements renderer of the app.
+ */
+internal object ElementsLinearGradientConstructorFingerprint : Fingerprint(
+    name = "<init>",
+    filters = listOf(
+        fieldAccess(opcode = Opcode.IPUT_OBJECT, type = "[I"),
+        fieldAccess(opcode = Opcode.IPUT_OBJECT, type = "[F"),
+        fieldAccess(opcode = Opcode.IPUT_OBJECT, type = "Landroid/graphics/PointF;")
+    )
+)
+
+/**
+ * 20.51+ Inflates the Cast button of the player, and gives a white color filter to its icon.
+ */
+internal object PlayerCastButtonFingerprint : Fingerprint(
+    accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.STATIC),
+    returnType = "Lj$/util/Optional;",
+    filters = listOf(
+        checkCast("Landroidx/mediarouter/app/MediaRouteButton;"),
+        methodCall(smali = "Landroid/graphics/drawable/Drawable;->setColorFilter(ILandroid/graphics/PorterDuff\$Mode;)V")
     )
 )

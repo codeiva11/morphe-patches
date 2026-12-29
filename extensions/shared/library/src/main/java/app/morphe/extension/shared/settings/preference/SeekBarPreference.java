@@ -7,14 +7,13 @@
 
 package app.morphe.extension.shared.settings.preference;
 
-import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.preference.Preference;
 import android.util.AttributeSet;
-import android.util.Pair;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -27,9 +26,11 @@ import java.util.Map;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.StringRef;
+import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.IntegerSetting;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.SliderMoved;
 
 /**
  * SeekBar preference that opens a dialog on click.
@@ -78,23 +79,19 @@ public class SeekBarPreference extends Preference {
      * The registered range stays the only place the bounds are declared.
      */
     public static int clampToRange(IntegerSetting setting) {
-        final int value = setting.get();
+        return clampToRange(setting, setting.get());
+    }
+
+    /**
+     * Returns the value clamped to the range of the seek bar of the setting.
+     */
+    public static int clampToRange(IntegerSetting setting, int value) {
         SeekBarConfig config = configFor(setting);
         if (config == null) {
             Logger.printException(() -> "No seek bar range registered for: " + setting.key);
             return value;
         }
-        return Math.max(config.min(), Math.min(config.max(), value));
-    }
-
-    public SeekBarPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        init();
-    }
-
-    public SeekBarPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        init();
+        return Utils.clamp(value, config.min(), config.max());
     }
 
     public SeekBarPreference(Context context, AttributeSet attrs) {
@@ -110,6 +107,22 @@ public class SeekBarPreference extends Preference {
     private void init() {
         setSelectable(true);
         setPersistent(false);
+    }
+
+    /**
+     * @return A view shown above the slider in the dialog, or null for none.
+     */
+    @Nullable
+    protected View createDialogHeader(Context context) {
+        return null;
+    }
+
+    /**
+     * Called when the dialog opens and when the slider moves, if the dialog has a header.
+     *
+     * @param value The value of the slider, which is not saved yet.
+     */
+    protected void updateDialogHeader(View header, int value) {
     }
 
     @Override
@@ -130,6 +143,7 @@ public class SeekBarPreference extends Preference {
         int colorAccent = tv.data;
 
         int[] pending = {config.setting.get()};
+        View header = createDialogHeader(context);
 
         TextView currentLabel = new TextView(context);
         currentLabel.setGravity(Gravity.CENTER);
@@ -142,15 +156,10 @@ public class SeekBarPreference extends Preference {
         seekBar.setProgress(valueToProgress(config, pending[0]));
         seekBar.setProgressTintList(ColorStateList.valueOf(colorAccent));
         seekBar.setThumbTintList(ColorStateList.valueOf(colorAccent));
-        seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                pending[0] = progressToValue(config, progress);
-                updateLabel(currentLabel, pending[0], config);
-            }
-
-            @Override public void onStartTrackingTouch(SeekBar bar) {}
-            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        seekBar.setOnSeekBarChangeListener((SliderMoved) (bar, progress, fromUser) -> {
+            pending[0] = progressToValue(config, progress);
+            updateLabel(currentLabel, pending[0], config);
+            if (header != null) updateDialogHeader(header, pending[0]);
         });
 
         // Center column: value label above, seekbar below.
@@ -167,7 +176,7 @@ public class SeekBarPreference extends Preference {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
 
-        // SeekBar row: min label — [value label + seekbar] — max label, all bottom-aligned.
+        // SeekBar row: min label - [value label + seekbar] - max label, all bottom-aligned.
         LinearLayout seekRow = new LinearLayout(context);
         seekRow.setOrientation(LinearLayout.HORIZONTAL);
         seekRow.setGravity(Gravity.BOTTOM);
@@ -195,38 +204,45 @@ public class SeekBarPreference extends Preference {
         LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(0, Dim.dp8, 0, Dim.dp8);
+        if (header != null) {
+            updateDialogHeader(header, pending[0]);
+            LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            headerParams.bottomMargin = Dim.dp8;
+            content.addView(header, headerParams);
+        }
         content.addView(seekRow,
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                getTitle() != null ? getTitle().toString() : "",
-                null,
-                null,
-                null,
-                () -> {
+        CustomDialog.Builder builder = new CustomDialog.Builder(context)
+                .setTitle(getTitle() != null ? getTitle().toString() : "");
+        if (header == null) {
+            builder.addContent(content);
+        } else {
+            // The header may not fit on a short screen.
+            builder.addScrollableContent(content);
+        }
+        builder
+                .setOkButton(() -> {
                     if (pending[0] != config.setting.get()) {
                         config.setting.save(pending[0]);
                         if (config.setting.rebootApp) {
                             AbstractPreferenceFragment.setRestartNeeded();
                         }
                     }
-                },
-                () -> {},
-                StringRef.str("morphe_settings_reset"),
-                () -> {
+                })
+                .setCancelButton()
+                .setNeutralButton(StringRef.str("morphe_settings_reset"), () -> {
                     Integer defaultValue = config.setting.defaultValue;
                     pending[0] = defaultValue;
                     seekBar.setProgress(valueToProgress(config, defaultValue));
                     updateLabel(currentLabel, defaultValue, config);
-                },
-                false
-        );
-
-        // Insert content between title (index 0) and buttons (index 1).
-        dialogPair.second.addView(content, 1);
-        dialogPair.first.show();
+                    if (header != null) updateDialogHeader(header, defaultValue);
+                })
+                .keepOpenOnNeutralClick()
+                .show();
     }
 
     private static void updateLabel(TextView label, int value, SeekBarConfig config) {
@@ -251,7 +267,7 @@ public class SeekBarPreference extends Preference {
     }
 
     public static int valueToProgress(SeekBarConfig config, int value) {
-        return (Math.max(config.min, Math.min(config.max, value)) - config.min) / config.step;
+        return (Utils.clamp(value, config.min, config.max) - config.min) / config.step;
     }
 
     public static int progressToValue(SeekBarConfig config, int progress) {

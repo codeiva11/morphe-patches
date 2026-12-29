@@ -12,15 +12,22 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.List;
 
+import app.morphe.extension.music.patches.lyrics.LyricsTestEnv;
 import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 import app.morphe.extension.music.patches.lyrics.model.Word;
 
 public class LyricsWordTimingCalcTest {
+
+    @BeforeClass
+    public static void bootstrapSettings() {
+        LyricsTestEnv.bootstrap();
+    }
 
     private static LyricsLine line(long startMs, long endMs, String text, List<Word> words) {
         return new LyricsLine(startMs, endMs, text, words);
@@ -55,6 +62,21 @@ public class LyricsWordTimingCalcTest {
         assertEquals(2, timings.size());
         assertEquals(0, timings.get(0).startMs());
         assertEquals(1, timings.get(1).endMs());
+    }
+
+    @Test
+    public void thaiWordlessLineGetsIcuWordGroups() {
+        String thai = "ฉันรักคุณ";
+        List<WordTiming> timings = LyricsWordTimingCalc.computeWordTimings(
+                List.of(line(0, 1200, thai, List.of())), 0, true);
+        assertTrue("Thai line must split into words", timings.size() >= 2);
+        int firstGroup = timings.get(0).wordGroup();
+        assertTrue("Thai words need word ids", firstGroup >= 0);
+        boolean distinct = false;
+        for (int i = 1; i < timings.size(); i++) {
+            if (timings.get(i).wordGroup() != firstGroup) distinct = true;
+        }
+        assertTrue("Thai words must not all share one id", distinct);
     }
 
     @Test
@@ -196,7 +218,7 @@ public class LyricsWordTimingCalcTest {
     public void unmatchedWordLeavesTheOffsetAlone() {
         List<WordTiming> timings = new ArrayList<>();
         int offset = LyricsWordTimingCalc.appendMatchedWordTiming(
-                timings, "ab", 2, 0, "zz", "zz", 0, 100, null, false, null, false);
+                timings, "ab", 2, 0, "zz", "zz", 0, 100, null, false, null, false, -1);
         assertEquals(0, offset);
         assertTrue(timings.isEmpty());
     }
@@ -205,7 +227,7 @@ public class LyricsWordTimingCalcTest {
     public void matchedWordGetsItsSpanAndTime() {
         List<WordTiming> timings = new ArrayList<>();
         int offset = LyricsWordTimingCalc.appendMatchedWordTiming(
-                timings, "ab cd", 5, 0, "ab", "ab", 0, 100, "a", false, null, false);
+                timings, "ab cd", 5, 0, "ab", "ab", 0, 100, "a", false, null, false, -1);
         assertEquals(2, offset);
         assertEquals(1, timings.size());
         assertEquals(0, timings.get(0).start());
@@ -386,12 +408,14 @@ public class LyricsWordTimingCalcTest {
     }
 
     @Test
-    public void aTimingAcrossTwoWordsHasNoGroup() {
+    public void aTimingAcrossTwoWordsKeepsTheDominantGroup() {
         List<WordTiming> timings = LyricsWordTimingCalc.computeWordTimings(
                 List.of(line(0, 1000, "重新开始", List.of(
                         new Word(0, 500, "重新开"), new Word(500, 1000, "始")))), 0, false);
         assertEquals(2, timings.size());
-        assertEquals(-1, timings.get(0).wordGroup());
+        // 重新开 overlaps word 0 twice and word 1 once; it must keep a word id so stepped
+        // highlight can still split the line into words.
+        assertEquals(0, timings.get(0).wordGroup());
         assertEquals(1, timings.get(1).wordGroup());
     }
 }

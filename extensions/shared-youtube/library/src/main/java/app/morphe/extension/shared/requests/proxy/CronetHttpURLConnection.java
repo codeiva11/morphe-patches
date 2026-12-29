@@ -19,6 +19,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
+import app.morphe.extension.shared.Logger;
+import app.morphe.extension.shared.utils.DaemonThreads;
+
 /**
  * Cronet connection that applies the configured timeouts to asynchronous connection setup,
  * request I/O, response headers, and response body reads.
@@ -48,11 +51,7 @@ public final class CronetHttpURLConnection extends DelegatingHttpURLConnection {
     }
 
     private static ScheduledThreadPoolExecutor createTimeoutExecutor() {
-        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, runnable -> {
-            Thread thread = new Thread(runnable, "Morphe-Network-Timeout");
-            thread.setDaemon(true);
-            return thread;
-        });
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, DaemonThreads.factory("Morphe-Network-Timeout"));
         executor.setRemoveOnCancelPolicy(true);
         return executor;
     }
@@ -155,7 +154,8 @@ public final class CronetHttpURLConnection extends DelegatingHttpURLConnection {
     private void disconnectAfterTimeout() {
         try {
             delegate.disconnect();
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException ex) {
+            Logger.printDebug(() -> "disconnectAfterTimeout failure", ex);
             // The waiting call still observes the timeout.
         }
     }
@@ -236,7 +236,8 @@ public final class CronetHttpURLConnection extends DelegatingHttpURLConnection {
             if (delegateErrorStream != null) {
                 errorStream = new ReadTimeoutInputStream(delegateErrorStream);
             }
-        } catch (IOException ignored) {
+        } catch (IOException ex) {
+            Logger.printDebug(() -> "getErrorStream failure", ex);
             // HttpURLConnection.getErrorStream() cannot report the failure.
         }
 

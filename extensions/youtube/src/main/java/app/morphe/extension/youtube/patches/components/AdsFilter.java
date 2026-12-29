@@ -12,6 +12,8 @@ package app.morphe.extension.youtube.patches.components;
 
 import android.view.View;
 
+import androidx.annotation.Nullable;
+
 import com.google.protobuf.InvalidProtocolBufferException;
 
 import java.nio.charset.StandardCharsets;
@@ -20,6 +22,7 @@ import java.util.List;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.StringTrieSearch;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.patches.RenderNextElementsPatch;
 import app.morphe.extension.shared.patches.components.BufferAsciiStrings;
 import app.morphe.extension.shared.patches.components.ByteArrayFilterGroup;
 import app.morphe.extension.shared.patches.components.ContextInterface;
@@ -42,40 +45,50 @@ import app.morphe.extension.youtube.whitelist.WhitelistType;
 @SuppressWarnings("unused")
 public final class AdsFilter extends Filter {
 
+    private static final byte[] EMPTY_BYTE_ARRAY = new byte[0];
+    private static final boolean HIDE_END_SCREEN_STORE_BANNER =
+            Settings.HIDE_END_SCREEN_STORE_BANNER.get();
     private static final String[] PLAYER_POPUP_AD_PANEL_IDS = {
             "PAproduct", // Shopping.
             "jumpahead" // Premium promotion.
     };
-
-    // https://encrypted-tbn0.gstatic.com/shopping?q=abc
-    private static final String STORE_BANNER_DOMAIN = "gstatic.com/shopping";
-    private static final boolean HIDE_END_SCREEN_STORE_BANNER =
-            Settings.HIDE_END_SCREEN_STORE_BANNER.get();
-
-    private static final byte[] EMPTY_BYTE_ARRAY = new byte[0];
     /**
-     * Searched in every element on the main thread, see FeedVideoCardsPatch.getElementText().
+     * Help page opened by the paid promotion label of a Short.
+     * <a href="https://support.google.com/youtube?p=ppp">...</a>
      */
-    private static final String STATEMENT_BANNER = "statement_banner";
-    private static final String YOODLE = "EgliaWd5b29kbGU"; // Base64 chunk that decodes to 'bigyoodle'
+    static final String PAID_PROMOTION_HELP_PAGE = "/youtube?p=ppp";
+    /**
+     * Style of the 'Premium' badge below the metadata of a video.
+     */
+    private static final int PREMIUM_BADGE_STYLE = 11;
     /**
      * Browse id of the Premium page, opened by the buttons of the Premium promotions.
      */
     private static final String PREMIUM_BROWSE_ID = "SPunlimited";
+    /**
+     * End of the path of the root of an element, such as {@code identifier|CellType|}.
+     */
+    private static final String ROOT_PATH_END = "|CellType|";
     /**
      * Images of the YouTube promotions, such as <a href="https://www.gstatic.com/youtube/img/promos/growth/abc_960x300.png">...</a>.
      * The images of the videos are on other hosts.
      */
     private static final String PROMOTION_IMAGE_PATH = "gstatic.com/youtube/img/promos/";
     /**
-     * Style of the 'Premium' badge below the metadata of a video.
+     * Searched in every element on the main thread, see FeedVideoCardsPatch.getElementText().
      */
-    private static final int PREMIUM_BADGE_STYLE = 11;
+    private static final String STATEMENT_BANNER = "statement_banner";
+    // https://encrypted-tbn0.gstatic.com/shopping?q=abc
+    private static final String STORE_BANNER_DOMAIN = "gstatic.com/shopping";
+    private static final String YOODLE = "EgliaWd5b29kbGU"; // Base64 chunk that decodes to 'bigyoodle'
 
     private final StringTrieSearch exceptions = new StringTrieSearch();
 
     private final StringFilterGroup buyMovieAd;
     private final ByteArrayFilterGroup buyMovieAdBuffer;
+    private final StringFilterGroup premiumShelf;
+    private final ByteArrayFilterGroup premiumShelfBuffer;
+    private final ByteArrayFilterGroup premiumShelfExceptionsBuffer;
     private final StringFilterGroup premiumVideo;
     private final StringFilterGroup productCard;
     private final ByteArrayFilterGroup productCardBuffer;
@@ -93,7 +106,7 @@ public final class AdsFilter extends Filter {
 
         // Identifiers.
 
-        final var carouselAd = new StringFilterGroup(
+        var carouselAd = new StringFilterGroup(
                 Settings.HIDE_GENERAL_ADS,
                 "carousel_ad"
         );
@@ -108,10 +121,12 @@ public final class AdsFilter extends Filter {
 
         buyMovieAdBuffer = new ByteArrayFilterGroup(
                 null,
-                "FEstorefront"
+                "FEstorefront",
+                // Movies of the Primetime channels, such as 'Watch with MUBI', shown as videos in the search results.
+                "tvfilm_attachment.e"
         );
 
-        final var generalAds = new StringFilterGroup(
+        var generalAds = new StringFilterGroup(
                 Settings.HIDE_GENERAL_ADS,
                 "_ad_with",
                 "_buttoned_layout",
@@ -145,13 +160,13 @@ public final class AdsFilter extends Filter {
                 "watch_metadata_app_promo"
         );
 
-        final var merchandise = new StringFilterGroup(
+        var merchandise = new StringFilterGroup(
                 Settings.HIDE_MERCHANDISE_BANNERS,
                 "product_carousel",
                 "shopping_carousel.e" // Channel profile shopping shelf.
         );
 
-        final var movieAds = new StringFilterGroup(
+        var movieAds = new StringFilterGroup(
                 Settings.HIDE_MOVIES_SECTION,
                 "browsy_bar",
                 "compact_movie",
@@ -161,11 +176,33 @@ public final class AdsFilter extends Filter {
                 "offer_module_root"
         );
 
-        final var paidPromotionLabel = new StringFilterGroup(
+        var paidPromotionLabel = new StringFilterGroup(
                 Settings.HIDE_PAID_PROMOTION_LABELS,
                 "paid_content_overlay",
                 "reel_player_disclosure.e",
                 "shorts_disclosures.e"
+        );
+
+        // Shelves of videos with a button that opens the Premium page, such as
+        // 'Listen to music in the background with YouTube Premium'.
+        premiumShelf = new StringFilterGroup(
+                Settings.HIDE_YOUTUBE_PREMIUM_PROMOTIONS,
+                "horizontal_shelf.e",
+                "horizontal_shelf_slots.e"
+        );
+
+        premiumShelfBuffer = new ByteArrayFilterGroup(
+                null,
+                PREMIUM_BROWSE_ID
+        );
+
+        // Shelves of the 'You' tab that can hold the Premium browse id without being a promotion.
+        // For accounts without Premium, the 'Play next in queue' item of a playlist menu opens
+        // the Premium page, so any shelf that shows a playlist holds the Premium browse id.
+        premiumShelfExceptionsBuffer = new ByteArrayFilterGroup(
+                null,
+                "FEhistory", // Browse id of the History page, opened by the History shelf header.
+                "FEplaylist_aggregation" // Browse id of the Playlists page, opened by the Playlists shelf header.
         );
 
         // Root elements of the videos, which hold the badges of the video.
@@ -187,18 +224,18 @@ public final class AdsFilter extends Filter {
                 STORE_BANNER_DOMAIN
         );
 
-        final var productSticker = new StringFilterGroup(
+        var productSticker = new StringFilterGroup(
                 Settings.HIDE_PLAYER_POPUP_ADS,
                 "product_sticker.e", // Product sticker that appears on Shorts.
                 "stickers_layer.e"
         );
 
-        final var selfSponsor = new StringFilterGroup(
+        var selfSponsor = new StringFilterGroup(
                 Settings.HIDE_SELF_SPONSOR,
                 "cta_shelf_card"
         );
 
-        final var shoppingLinks = new StringFilterGroup(
+        var shoppingLinks = new StringFilterGroup(
                 Settings.HIDE_SHOPPING_LINKS,
                 "shopping_description_item.e",
                 "shopping_description_shelf.e"
@@ -211,10 +248,10 @@ public final class AdsFilter extends Filter {
 
         shortsPaidPromotionLabelBuffer = new ByteArrayFilterGroup(
                 null,
-                "/youtube?p=ppp" // https://support.google.com/youtube?p=ppp
+                PAID_PROMOTION_HELP_PAGE
         );
 
-        final var viewProducts = new StringFilterGroup(
+        var viewProducts = new StringFilterGroup(
                 Settings.HIDE_PLAYER_POPUP_ADS,
                 "product_item",
                 "products_in_video",
@@ -227,6 +264,7 @@ public final class AdsFilter extends Filter {
                 merchandise,
                 movieAds,
                 paidPromotionLabel,
+                premiumShelf,
                 premiumVideo,
                 productCard,
                 productSticker,
@@ -255,6 +293,23 @@ public final class AdsFilter extends Filter {
             return contentIndex == 0 && buyMovieAdBuffer.check(buffer).isFiltered();
         }
 
+        if (matchedGroup == premiumShelf) {
+            // The Premium page is not a promotion. Only the root of the shelf is checked: it holds
+            // the whole shelf, including the header that marks the exceptions. The parts below it,
+            // such as the list of videos, can hold the Premium browse id without the header.
+            if (RenderNextElementsPatch.isRenderNextContext(contextInterface)) {
+                // RenderNext only has the root, whose buffer is the whole shelf. The element is then
+                // drawn with Litho, and hidden there.
+                return !PREMIUM_BROWSE_ID.equals(LayoutComponentsFilter.browseId)
+                        && premiumShelfBuffer.check(buffer).isFiltered()
+                        && !premiumShelfExceptionsBuffer.check(buffer).isFiltered();
+            }
+            return contentIndex == 0 && isRootPath(identifier, path)
+                    && !PREMIUM_BROWSE_ID.equals(LayoutComponentsFilter.browseId)
+                    && premiumShelfBuffer.check(buffer).isFiltered()
+                    && !premiumShelfExceptionsBuffer.check(buffer).isFiltered();
+        }
+
         if (matchedGroup == premiumVideo) {
             return contentIndex == 0 && isPremiumVideo(buffer);
         }
@@ -268,6 +323,16 @@ public final class AdsFilter extends Filter {
         }
 
         return !exceptions.matches(path);
+    }
+
+    /**
+     * @return If the path is the root of the element, {@code identifier|CellType|}, and not
+     *         an element nested in it, such as a video of a shelf.
+     */
+    private static boolean isRootPath(@Nullable String identifier, CharSequence path) {
+        return identifier != null
+                && path.length() == identifier.length() + ROOT_PATH_END.length()
+                && Utils.endsWith(path, ROOT_PATH_END);
     }
 
     /**
@@ -359,6 +424,14 @@ public final class AdsFilter extends Filter {
     }
 
     /**
+     * @return If the Hide ads patch is included, so its settings can be changed.
+     */
+    @SuppressWarnings("SameReturnValue")
+    public static boolean isPatchIncluded() {
+        return false; // Modified during patching.
+    }
+
+    /**
      * Injection point.
      */
     public static boolean hideGetPremiumView() {
@@ -382,10 +455,20 @@ public final class AdsFilter extends Filter {
 
     /**
      * Injection point.
+     * <p>
+     * The ads of the Shorts feed are placed between the Shorts of every channel,
+     * so they are not ads of a whitelisted channel.
+     */
+    public static String hideShortsAds(String osName) {
+        return SpoofOSNamePatch.getOSName(Settings.HIDE_VIDEO_ADS.get());
+    }
+
+    /**
+     * Injection point.
      */
     public static byte[] hideStatementBanner(byte[] bytes) {
         try {
-            final String elementText = FeedVideoCardsPatch.getElementText(bytes);
+            String elementText = FeedVideoCardsPatch.getElementText(bytes);
             if (elementText.contains(PREMIUM_BROWSE_ID) && elementText.contains(PROMOTION_IMAGE_PATH)
                     && Settings.HIDE_YOUTUBE_PREMIUM_PROMOTIONS.get()) {
                 // The accounts of a newer A/B test of the feed cards get the Premium promotion as a card,
@@ -419,16 +502,6 @@ public final class AdsFilter extends Filter {
         }
 
         return bytes;
-    }
-
-    /**
-     * Injection point.
-     * <p>
-     * The ads of the Shorts feed are placed between the Shorts of every channel,
-     * so they are not ads of a whitelisted channel.
-     */
-    public static String hideShortsAds(String osName) {
-        return SpoofOSNamePatch.getOSName(Settings.HIDE_VIDEO_ADS.get());
     }
 
     /**

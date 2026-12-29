@@ -38,9 +38,26 @@ content, c4 = re.subn(
     content
 )
 
+# 5. SponsorBlock intro category -> SKIP_AUTOMATICALLY
+content, c5 = re.subn(
+    r'(SB_CATEGORY_INTRO\s*=\s*new\s*StringSetting\s*\(\s*"morphe_sb_intro"\s*,\s*)[A-Za-z0-9_]+(\.morpheKeyValue)',
+    r'\g<1>SKIP_AUTOMATICALLY\g<2>',
+    content
+)
+
+# 6. Play next in queue -> QueueType.MORPHE
+content, c6 = re.subn(
+    r'(QUEUE_TYPE\s*=\s*new\s*EnumSetting<[^>]*>\s*\(\s*"morphe_queue_type"\s*,\s*QueueType\.)[A-Za-z0-9_]+',
+    r'\g<1>MORPHE',
+    content
+)
+
 settings_file.write_text(content, encoding="utf-8")
-print(f"Patched: HeaderLogo={c1}, SwipeLeft={c2}, SwipeRight={c3}, ClientType={c4}")
-if c1 == 0 or c2 == 0 or c3 == 0 or c4 == 0:
+print(
+    f"Patched: HeaderLogo={c1}, SwipeLeft={c2}, SwipeRight={c3}, "
+    f"ClientType={c4}, SbIntro={c5}, QueueType={c6}"
+)
+if 0 in (c1, c2, c3, c4, c5, c6):
     print("Warning: One or more settings could not be matched!")
     sys.exit(1)
-print("Settings.java successfully updated with Premium & Android Studio defaults.")
+print("Settings.java successfully updated with all fork defaults.")

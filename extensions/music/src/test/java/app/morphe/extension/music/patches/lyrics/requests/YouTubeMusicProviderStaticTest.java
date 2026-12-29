@@ -8,6 +8,7 @@
 package app.morphe.extension.music.patches.lyrics.requests;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -19,12 +20,13 @@ import org.junit.Test;
 
 import java.util.List;
 
+import app.morphe.extension.music.patches.lyrics.model.Lyrics;
 import app.morphe.extension.music.patches.lyrics.model.LyricsLine;
 
-/** Unit tests for the static parsing helpers of {@link YouTubeMusicProvider}: extractLyricsBrowseId, parseSourceProvider, navigateTimedLyricsModel, extractPlainTextLyrics, parseTimedLyrics, parseTimestamp. */
+/** Unit tests for the static parsing helpers of {@link YouTubeMusicProvider}: extractLyricsBrowseId, parseSourceProvider, navigateTimedLyricsModel, parseLyricsResponse, extractPlainTextLyrics, parseTimedLyrics, parseTimestamp. */
 public class YouTubeMusicProviderStaticTest {
 
-    // ── parseSourceProvider ──
+    // -- parseSourceProvider --
 
     @Test
     public void parseSourceProviderExtractsProvider() {
@@ -46,7 +48,7 @@ public class YouTubeMusicProviderStaticTest {
         assertNull(YouTubeMusicProvider.parseSourceProvider("Source:   "));
     }
 
-    // ── extractLyricsBrowseId ──
+    // -- extractLyricsBrowseId --
 
     @Test
     public void extractLyricsBrowseIdFindsLyricsTab() throws JSONException {
@@ -86,7 +88,7 @@ public class YouTubeMusicProviderStaticTest {
     }
 
     @Test
-    public void extractLyricsBrowseIdMissingContentsReturnsNull() throws JSONException {
+    public void extractLyricsBrowseIdMissingContentsReturnsNull() {
         JSONObject response = new JSONObject();
         assertNull(YouTubeMusicProvider.extractLyricsBrowseId(response));
     }
@@ -118,7 +120,7 @@ public class YouTubeMusicProviderStaticTest {
                                                 .put("tabs", tabArray)))));
     }
 
-    // ── navigateTimedLyricsModel ──
+    // -- navigateTimedLyricsModel --
 
     @Test
     public void navigateTimedLyricsModelFindsLyricsData() throws JSONException {
@@ -131,7 +133,7 @@ public class YouTubeMusicProviderStaticTest {
     }
 
     @Test
-    public void navigateTimedLyricsModelMissingReturnsNull() throws JSONException {
+    public void navigateTimedLyricsModelMissingReturnsNull() {
         JSONObject response = new JSONObject();
         assertNull(YouTubeMusicProvider.navigateTimedLyricsModel(response));
     }
@@ -155,7 +157,39 @@ public class YouTubeMusicProviderStaticTest {
                                                                         .put("lyricsData", lyricsData))))))));
     }
 
-    // ── extractPlainTextLyrics ──
+    // -- parseLyricsResponse --
+
+    @Test
+    public void parseLyricsResponseReadsTimedLayout() throws JSONException {
+        Lyrics lyrics = YouTubeMusicProvider.parseLyricsResponse(buildTimedLyricsModelResponse(new JSONObject("""
+                {"sourceMessage":"Source: LyricFind","timedLyricsData":[
+                {"lyricLine":"Hello","cueRange":{"startTimeMilliseconds":"1000","endTimeMilliseconds":"2000"}}]}""")));
+        assertNotNull(lyrics);
+        assertTrue(lyrics.synced());
+        assertEquals("YouTube Music (via LyricFind)", lyrics.providerName());
+        assertEquals("Hello", lyrics.lines().get(0).text());
+    }
+
+    @Test
+    public void parseLyricsResponseReadsPlainLayout() throws JSONException {
+        Lyrics lyrics = YouTubeMusicProvider.parseLyricsResponse(buildSectionListResponse(new JSONObject("""
+                {"musicDescriptionShelfRenderer":{"description":{"runs":[{"text":"Hello\\nWorld"}]},
+                "footer":{"runs":[{"text":"Source: Musixmatch"}]}}}""")));
+        assertNotNull(lyrics);
+        assertFalse(lyrics.synced());
+        assertEquals("YouTube Music (via Musixmatch)", lyrics.providerName());
+        assertEquals(2, lyrics.lines().size());
+    }
+
+    @Test
+    public void parseLyricsResponseWithoutFooterHasNoSourceProvider() throws JSONException {
+        Lyrics lyrics = YouTubeMusicProvider.parseLyricsResponse(buildSectionListResponse(new JSONObject("""
+                {"musicDescriptionShelfRenderer":{"description":{"runs":[{"text":"Hello"}]}}}""")));
+        assertNotNull(lyrics);
+        assertEquals("YouTube Music", lyrics.providerName());
+    }
+
+    // -- extractPlainTextLyrics --
 
     @Test
     public void extractPlainTextLyricsFindsDescription() throws JSONException {
@@ -190,7 +224,7 @@ public class YouTubeMusicProviderStaticTest {
     }
 
     @Test
-    public void extractPlainTextLyricsMissingContentsReturnsNull() throws JSONException {
+    public void extractPlainTextLyricsMissingContentsReturnsNull() {
         JSONObject response = new JSONObject();
         assertNull(YouTubeMusicProvider.extractPlainTextLyrics(response));
     }
@@ -202,7 +236,7 @@ public class YouTubeMusicProviderStaticTest {
                                 .put("contents", new JSONArray().put(shelf))));
     }
 
-    // ── parseTimestamp ──
+    // -- parseTimestamp --
 
     @Test
     public void parseTimestampFindsKey() throws JSONException {
@@ -227,7 +261,7 @@ public class YouTubeMusicProviderStaticTest {
         assertEquals(7000L, YouTubeMusicProvider.parseTimestamp(cueRange, "endTimeMilliseconds"));
     }
 
-    // ── parseTimedLyrics ──
+    // -- parseTimedLyrics --
 
     @Test
     public void parseTimedLyricsBuildsLines() throws JSONException {
@@ -263,7 +297,7 @@ public class YouTubeMusicProviderStaticTest {
     }
 
     @Test
-    public void parseTimedLyricsSkipsNullEntry() throws JSONException {
+    public void parseTimedLyricsSkipsNullEntry() {
         JSONArray timedArray = new JSONArray().put(JSONObject.NULL);
 
         List<LyricsLine> lines = YouTubeMusicProvider.parseTimedLyrics(timedArray);
@@ -285,5 +319,14 @@ public class YouTubeMusicProviderStaticTest {
     public void parseTimedLyricsEmptyArray() {
         List<LyricsLine> lines = YouTubeMusicProvider.parseTimedLyrics(new JSONArray());
         assertTrue(lines.isEmpty());
+    }
+
+    @Test
+    public void onlyTextWithoutWordsIsInstrumental() {
+        assertTrue(YouTubeMusicProvider.isInstrumentalText("♪"));
+        assertTrue(YouTubeMusicProvider.isInstrumentalText("♪ Instrumental ♪\n"));
+        assertFalse(YouTubeMusicProvider.isInstrumentalText(""));
+        assertFalse(YouTubeMusicProvider.isInstrumentalText("♪ Hello ♪"));
+        assertFalse(YouTubeMusicProvider.isInstrumentalText("Hello\n[Instrumental]\nWorld"));
     }
 }

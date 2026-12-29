@@ -2,7 +2,7 @@
  * Copyright 2026 Morphe.
  * https://github.com/MorpheApp/morphe-patches
  *
- * See the included NOTICE file for GPLv3 §7(b) and §7(c) terms that apply to this code.
+ * See the included NOTICE file for GPLv3 Section 7(b) and 7(c) terms that apply to this code.
  */
 
 package app.morphe.extension.youtube.patches;
@@ -10,25 +10,31 @@ package app.morphe.extension.youtube.patches;
 import static app.morphe.extension.youtube.shared.LithoDrawables.getDrawableView;
 
 import android.graphics.Color;
-import android.graphics.Outline;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.text.Layout;
+import android.text.Spannable;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewOutlineProvider;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import androidx.annotation.ColorInt;
-import androidx.annotation.NonNull;
-import androidx.annotation.Nullable;
 
 import java.lang.ref.WeakReference;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
+import app.morphe.extension.shared.patches.components.ContextInterface;
 import app.morphe.extension.shared.settings.StringSetting;
+import app.morphe.extension.shared.ui.AfterAttached;
+import app.morphe.extension.shared.ui.AfterDetached;
 import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.ui.RoundedCorners;
+import app.morphe.extension.shared.ui.ViewParents;
 import app.morphe.extension.youtube.settings.Settings;
 
 @SuppressWarnings("unused")
@@ -49,6 +55,11 @@ public final class SnackbarPatch {
     private static final int DARK_TEXT_COLOR = 0xFF0F0F0F;
 
     private static final int STROKE_WIDTH = Dim.dp1;
+
+    /**
+     * Litho path of a snackbar.
+     */
+    private static final String LITHO_SNACKBAR_PATH = "snackbar.e";
 
     private static final int DARK_BACKGROUND_COLOR;
     private static final int LIGHT_BACKGROUND_COLOR;
@@ -112,13 +123,6 @@ public final class SnackbarPatch {
         return background / dark > light / background ? DARK_TEXT_COLOR : LIGHT_TEXT_COLOR;
     }
 
-    /**
-     * @return The color of the snackbar text, or null if the text keeps its color.
-     */
-    @Nullable
-    public static Integer getTextColor() {
-        return CUSTOM_THEME ? getTextColor(getBackgroundColor()) : null;
-    }
 
     /**
      * Injection point.
@@ -158,23 +162,16 @@ public final class SnackbarPatch {
         }
 
         try {
-            snackbar.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override
-                public void onViewAttachedToWindow(@NonNull View view) {
-                    try {
-                        // The theme can change while the snackbar is kept.
-                        final int backgroundColor = getBackgroundColor();
-                        view.setBackground(createBackground(backgroundColor));
-                        if (view instanceof ViewGroup group) {
-                            setContentColors(group, getTextColor(backgroundColor));
-                        }
-                    } catch (Exception ex) {
-                        Logger.printException(() -> "onViewAttachedToWindow failure", ex);
+            snackbar.addOnAttachStateChangeListener((AfterAttached) view -> {
+                try {
+                    // The theme can change while the snackbar is kept.
+                    final int backgroundColor = getBackgroundColor();
+                    view.setBackground(createBackground(backgroundColor));
+                    if (view instanceof ViewGroup group) {
+                        setContentColors(group, getTextColor(backgroundColor));
                     }
-                }
-
-                @Override
-                public void onViewDetachedFromWindow(@NonNull View view) {
+                } catch (Exception ex) {
+                    Logger.printException(() -> "onViewAttachedToWindow failure", ex);
                 }
             });
         } catch (Exception ex) {
@@ -194,18 +191,11 @@ public final class SnackbarPatch {
 
         try {
             // Litho mounts the component after the view is added to the window. The view is
-            // forgotten once removed, so the color hook does no work while no snackbar is shown.
+            // forgotten once removed, so the color hook does nothing while no snackbar is shown.
             lithoSnackbarRef = new WeakReference<>(snackbar);
-            snackbar.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override
-                public void onViewAttachedToWindow(@NonNull View view) {
-                }
-
-                @Override
-                public void onViewDetachedFromWindow(@NonNull View view) {
-                    if (lithoSnackbarRef.get() == view) {
-                        lithoSnackbarRef = new WeakReference<>(null);
-                    }
+            snackbar.addOnAttachStateChangeListener((AfterDetached) view -> {
+                if (lithoSnackbarRef.get() == view) {
+                    lithoSnackbarRef = new WeakReference<>(null);
                 }
             });
 
@@ -218,7 +208,7 @@ public final class SnackbarPatch {
                 stroke.setStroke(STROKE_WIDTH, STROKE_COLOR);
                 snackbar.setForeground(stroke);
             }
-            setCornerRadius(snackbar);
+            RoundedCorners.clip(snackbar, CORNER_RADIUS);
         } catch (Exception ex) {
             Logger.printException(() -> "onLithoSnackbarCreated failure", ex);
         }
@@ -255,6 +245,81 @@ public final class SnackbarPatch {
         return color;
     }
 
+    /**
+     * Injection point.
+     * <p>
+     * Called with every Litho text, once its style runs are applied as spans. A message without a color
+     * of its own has no color span, and the text component then draws it with the text color of the
+     * original snackbar, so the whole text of a Litho snackbar gets the color for the custom background.
+     */
+    public static CharSequence setLithoTextColor(ContextInterface context, CharSequence text) {
+        if (!CUSTOM_THEME || Utils.isEmpty(text)) {
+            return text;
+        }
+
+        try {
+            StringBuilder pathBuilder = context.patch_getPathBuilder();
+            if (pathBuilder == null || !Utils.contains(pathBuilder, LITHO_SNACKBAR_PATH)) {
+                return text;
+            }
+
+            SpannableString coloredText = new SpannableString(text);
+            for (ForegroundColorSpan span : coloredText.getSpans(0, coloredText.length(), ForegroundColorSpan.class)) {
+                coloredText.removeSpan(span);
+            }
+            coloredText.setSpan(new ForegroundColorSpan(getTextColor(getBackgroundColor())),
+                    0, coloredText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            return coloredText;
+        } catch (Exception ex) {
+            Logger.printException(() -> "setLithoTextColor failure", ex);
+            return text;
+        }
+    }
+
+    /**
+     * Injection point.
+     * <p>
+     * Called before every Litho text is drawn. Some snackbar texts are not colored when they are
+     * created, such as "Comment added" in Shorts, and keep the text color of the original snackbar,
+     * so every text drawn inside the Litho snackbar gets the color for the custom background.
+     */
+    public static void setLithoTextDrawColor(Drawable textDrawable, Layout layout, CharSequence text) {
+        if (!CUSTOM_THEME || layout == null) {
+            return;
+        }
+
+        try {
+            View snackbar = lithoSnackbarRef.get();
+            if (snackbar == null) {
+                return;
+            }
+
+            View view = getDrawableView(textDrawable);
+            while (view != null && view != snackbar) {
+                view = ViewParents.parentOf(view);
+            }
+            if (view == null) {
+                return;
+            }
+
+            final int textColor = getTextColor(getBackgroundColor());
+            layout.getPaint().setColor(textColor);
+            // The layout can draw a wrapper of the text, such as when it is ellipsized,
+            // which draws the color spans of the text itself.
+            if (text instanceof Spannable spannable) {
+                for (ForegroundColorSpan span : spannable.getSpans(0, spannable.length(), ForegroundColorSpan.class)) {
+                    if (span.getForegroundColor() != textColor) {
+                        spannable.setSpan(new ForegroundColorSpan(textColor), spannable.getSpanStart(span),
+                                spannable.getSpanEnd(span), spannable.getSpanFlags(span));
+                        spannable.removeSpan(span);
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            Logger.printException(() -> "setLithoTextDrawColor failure", ex);
+        }
+    }
+
     private static GradientDrawable createBackground(@ColorInt int backgroundColor) {
         GradientDrawable background = new GradientDrawable();
         background.setColor(backgroundColor);
@@ -263,16 +328,6 @@ public final class SnackbarPatch {
             background.setStroke(STROKE_WIDTH, STROKE_COLOR);
         }
         return background;
-    }
-
-    private static void setCornerRadius(View view) {
-        view.setOutlineProvider(new ViewOutlineProvider() {
-            @Override
-            public void getOutline(View outlineView, Outline outline) {
-                outline.setRoundRect(0, 0, outlineView.getWidth(), outlineView.getHeight(), CORNER_RADIUS);
-            }
-        });
-        view.setClipToOutline(true);
     }
 
     /**

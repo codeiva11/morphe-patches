@@ -22,14 +22,11 @@ import android.preference.Preference;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.AttributeSet;
-import android.util.Pair;
 import android.util.SparseBooleanArray;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
-import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.BaseAdapter;
 import android.widget.Button;
@@ -83,10 +80,6 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
             ResourceUtils.getIdentifierOrThrow(ResourceType.DRAWABLE, "morphe_settings_import_export");
     private static final int DRAWABLE_MORPHE_SETTINGS_BISECT =
             ResourceUtils.getIdentifierOrThrow(ResourceType.DRAWABLE, "morphe_settings_bisect");
-    private static final int DRAWABLE_MORPHE_SETTINGS_SEARCH =
-            ResourceUtils.getIdentifierOrThrow(ResourceType.DRAWABLE, "morphe_settings_search_icon_bold");
-    private static final int DRAWABLE_MORPHE_SETTINGS_SEARCH_REMOVE =
-            ResourceUtils.getIdentifierOrThrow(ResourceType.DRAWABLE, "morphe_settings_search_remove_bold");
 
     /**
      * Alpha of the text below a flag.
@@ -171,14 +164,6 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
         });
     }
 
-    public AbstractFeatureFlagsManagerPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-    }
-
-    public AbstractFeatureFlagsManagerPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-    }
-
     public AbstractFeatureFlagsManagerPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
     }
@@ -223,41 +208,23 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
         filter = FlagFilter.ACTIVE;
         chips.clear();
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                getTitle() != null ? getTitle().toString() : "",
-                null,
-                null,
-                str("morphe_settings_save"),
-                this::saveFlags,
-                () -> {},
-                str("morphe_settings_reset"),
-                this::resetFlags,
-                true
-        );
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(getTitle() != null ? getTitle().toString() : "")
+                .setOkButton(str("morphe_settings_save"), this::saveFlags)
+                .setCancelButton()
+                .setNeutralButton(str("morphe_settings_reset"), this::resetFlags)
+                .build();
 
-        Dialog dialog = dialogPair.first;
-        LinearLayout mainLayout = dialogPair.second;
+        Dialog dialog = customDialog.getDialog();
         LinearLayout.LayoutParams contentParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.0f);
 
         // Insert content before the dialog button row.
         View contentView = createContentView(context, dialog);
-        mainLayout.addView(contentView, mainLayout.getChildCount() - 1, contentParams);
+        customDialog.addContent(contentView, contentParams);
 
-        dialog.show();
-
-        Window window = dialog.getWindow();
-        if (window != null) {
-            WindowManager.LayoutParams params = window.getAttributes();
-            params.height = WindowManager.LayoutParams.MATCH_PARENT;
-            window.setAttributes(params);
-
-            // Keep the buttons reachable while the keyboard is open, and do not
-            // open the keyboard until the search box is tapped.
-            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
-                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        }
+        // Do not open the keyboard until the search box is tapped.
+        customDialog.showFullHeight(true);
     }
 
     /**
@@ -382,24 +349,14 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
     }
 
     private TextView createChip(Context context, FlagFilter chipFilter) {
-        TextView chip = new TextView(context);
-        chip.setTextSize(13);
-        chip.setSingleLine(true);
-        chip.setGravity(Gravity.CENTER);
-        chip.setPadding(Dim.dp12, Dim.dp6, Dim.dp12, Dim.dp6);
-        chip.setOnClickListener(v -> {
+        Button chip = CustomDialog.createButton(context, "", () -> {
             filter = chipFilter;
             listView.clearChoices();
             adapter.refresh();
             updateChips();
             updateBottomBar();
         });
-
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.setMargins(0, 0, Dim.dp8, 0);
-        chip.setLayoutParams(params);
-
+        ((LinearLayout.LayoutParams) chip.getLayoutParams()).setMarginEnd(Dim.dp8);
         return chip;
     }
 
@@ -416,15 +373,8 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
                 if (chipFilter.matches(flagEntry.getValue(), loggedFlagStates.get(flagEntry.getKey()))) flagCount++;
             }
 
-            final boolean selected = chipFilter == filter;
             chip.setText(str(chipFilter.stringKey, flagCount));
-            chip.setTextColor(selected
-                    ? (Utils.isDarkModeEnabled() ? Color.BLACK : Color.WHITE)
-                    : ThemeUtils.getAppForegroundColor());
-
-            chip.setBackground(CustomDialog.createRoundedBackground(16, selected
-                    ? ThemeUtils.getOkButtonBackgroundColor()
-                    : ThemeUtils.getEditTextBackground()));
+            CustomDialog.setButtonColors(chip, chipFilter == filter);
         }
     }
 
@@ -439,9 +389,9 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
         list.setAdapter(adapter);
         list.setPadding(0, Dim.dp4, 0, Dim.dp4);
         list.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        list.setBackground(CustomDialog.createRoundedBackground(10, ThemeUtils.getEditTextBackground()));
+        list.setBackground(CustomDialog.createCardBackground());
 
-        final ListViewSelectionState state = new ListViewSelectionState();
+        ListViewSelectionState state = new ListViewSelectionState();
 
         list.setOnItemClickListener((parent, view, position, id) -> {
             if (!state.isRangeSelecting) {
@@ -549,7 +499,7 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
                 case INACTIVE -> createStateButton(context,
                         "morphe_debug_feature_flags_manager_action_force_on", FlagState.FORCED);
                 case BLOCKED, FORCED -> createStateButton(context,
-                        "morphe_debug_feature_flags_manager_action_remove", FlagState.AUTO);
+                        "morphe_settings_remove", FlagState.AUTO);
             };
 
             selectionButtons.addView(actionButton);
@@ -561,8 +511,8 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
      * Creates a button that applies a state to the selected flags.
      */
     private Button createStateButton(Context context, String stringKey, FlagState state) {
-        Button button = CustomDialog.createButton(context, null, str(stringKey),
-                () -> applyStateToSelection(state), false, false);
+        Button button = CustomDialog.createButton(context, str(stringKey),
+                () -> applyStateToSelection(state));
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, Dim.dp36, 1f);
         params.setMargins(Dim.dp4, Dim.dp8, Dim.dp4, Dim.dp8);
@@ -650,31 +600,22 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
         editText.setSingleLine(false);
         editText.setText(buildExportText());
 
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                str("morphe_debug_feature_flags_manager_import_export_title"),
-                null,
-                editText,
-                str("morphe_settings_save"),
-                () -> importText(editText.getText().toString()),
-                () -> {},
-                str("morphe_settings_import_copy"),
-                () -> Utils.setClipboard(editText.getText().toString()),
-                true
-        );
-
-        // Insert the file buttons between the text and the dialog buttons.
-        dialogPair.second.addView(createFileButtons(context, editText), 2);
-
-        dialogPair.first.show();
+        new CustomDialog.Builder(context)
+                .setTitle(str("morphe_debug_feature_flags_manager_import_export_title"))
+                .setEditText(editText)
+                .addContent(createFileButtons(context, editText))
+                .setOkButton(str("morphe_settings_save"), () -> importText(editText.getText().toString()))
+                .setCancelButton()
+                .setNeutralButton(str("morphe_settings_copy"), () -> Utils.setClipboard(editText.getText().toString()))
+                .show();
     }
 
     private LinearLayout createFileButtons(Context context, EditText editText) {
-        Button buttonExport = CustomDialog.createButton(context, null,
+        Button buttonExport = CustomDialog.createButton(context,
                 str("morphe_settings_export_file"),
-                () -> exportToFile(editText.getText().toString()), false, false);
-        Button buttonImport = CustomDialog.createButton(context, null,
-                str("morphe_settings_import_file"), () -> importFromFile(editText), false, false);
+                () -> exportToFile(editText.getText().toString()));
+        Button buttonImport = CustomDialog.createButton(context,
+                str("morphe_settings_import_file"), () -> importFromFile(editText));
 
         return CustomDialog.createButtonRow(context, buttonExport, buttonImport);
     }
@@ -798,61 +739,40 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
         }
 
         if (candidates.isEmpty()) {
-            CustomDialog.create(
-                    context,
-                    str("morphe_debug_feature_flags_manager_bisect_title"),
-                    str("morphe_debug_feature_flags_manager_bisect_no_candidates"),
-                    null,
-                    null,
-                    null,
-                    () -> {},
-                    null,
-                    null,
-                    false
-            ).first.show();
+            new CustomDialog.Builder(context)
+                    .setTitle(str("morphe_debug_feature_flags_manager_bisect_title"))
+                    .setMessage(str("morphe_debug_feature_flags_manager_bisect_no_candidates"))
+                    .setCancelButton()
+                    .show();
             return;
         }
 
-        CustomDialog.create(
-                context,
-                str("morphe_debug_feature_flags_manager_bisect_title"),
-                str("morphe_debug_feature_flags_manager_bisect_start_message", candidates.size()),
-                null,
-                str("morphe_debug_feature_flags_manager_bisect_start_button"),
-                () -> {
+        new CustomDialog.Builder(context)
+                .setTitle(str("morphe_debug_feature_flags_manager_bisect_title"))
+                .setMessage(str("morphe_debug_feature_flags_manager_bisect_start_message", candidates.size()))
+                .setOkButton(str("morphe_debug_feature_flags_manager_bisect_start_button"), () -> {
                     // The search blocks flags on top of what is saved, so save the current list first.
                     persistFlagStates();
                     FeatureFlagsBisect.start(getFeatureFlags(), candidates);
                     managerDialog.dismiss();
                     AbstractPreferenceFragment.showRestartDialog(context);
-                },
-                () -> {},
-                null,
-                null,
-                false
-        ).first.show();
+                })
+                .setCancelButton()
+                .show();
     }
 
     /**
      * Shows the three answers of a binary search in progress.
      */
     private void showBisectDialog(Context context, FeatureFlagsBisect<K> bisect) {
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                str("morphe_debug_feature_flags_manager_bisect_title"),
-                str("morphe_debug_feature_flags_manager_bisect_status",
-                        bisect.getStep(), bisect.getRemainingCount(), bisect.getTestingCount()),
-                null,
-                null,
-                null,
-                () -> {},
-                null,
-                null,
-                false
-        );
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(str("morphe_debug_feature_flags_manager_bisect_title"))
+                .setMessage(str("morphe_debug_feature_flags_manager_bisect_status",
+                        bisect.getStep(), bisect.getRemainingCount(), bisect.getTestingCount()))
+                .setCancelButton()
+                .build();
 
-        Dialog dialog = dialogPair.first;
-        LinearLayout mainLayout = dialogPair.second;
+        Dialog dialog = customDialog.getDialog();
 
         LinearLayout buttons = new LinearLayout(context);
         buttons.setOrientation(LinearLayout.VERTICAL);
@@ -871,7 +791,7 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
                 }));
 
         // Insert the answers before the dialog button row.
-        mainLayout.addView(buttons, mainLayout.getChildCount() - 1,
+        customDialog.addContent(buttons,
                 new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -880,7 +800,13 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
 
     private Button createBisectButton(Context context, Dialog dialog, String stringKey,
                                       boolean isOkButton, Runnable action) {
-        Button button = CustomDialog.createButton(context, dialog, str(stringKey), action, isOkButton, true);
+        Runnable onClick = () -> {
+            action.run();
+            dialog.dismiss();
+        };
+        Button button = isOkButton
+                ? CustomDialog.createAccentButton(context, str(stringKey), onClick)
+                : CustomDialog.createButton(context, str(stringKey), onClick);
 
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, Dim.dp36);
@@ -908,18 +834,11 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
                     : "morphe_debug_feature_flags_manager_bisect_exhausted");
         }
 
-        CustomDialog.create(
-                context,
-                str("morphe_debug_feature_flags_manager_bisect_title"),
-                message,
-                null,
-                null,
-                () -> AbstractPreferenceFragment.showRestartDialog(context),
-                null,
-                null,
-                null,
-                false
-        ).first.show();
+        new CustomDialog.Builder(context)
+                .setTitle(str("morphe_debug_feature_flags_manager_bisect_title"))
+                .setMessage(message)
+                .setOkButton(() -> AbstractPreferenceFragment.showRestartDialog(context))
+                .show();
     }
 
     /**
@@ -1001,10 +920,8 @@ public abstract class AbstractFeatureFlagsManagerPreference<K extends Comparable
         @Override
         public void setChecked(boolean checked) {
             this.checked = checked;
-            int color = ThemeUtils.getAppForegroundColor();
-            int alpha = 0x33;
             background.getPaint().setColor(checked
-                    ? (alpha << 24) | (color & 0x00FFFFFF)
+                    ? Utils.withAlpha(ThemeUtils.getAppForegroundColor(), 0x33)
                     : Color.TRANSPARENT);
             invalidate();
         }

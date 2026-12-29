@@ -10,18 +10,13 @@ package app.morphe.extension.music.settings.preference;
 import static app.morphe.extension.shared.StringRef.str;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.content.Context;
 import android.preference.Preference;
 import android.text.InputType;
 import android.util.AttributeSet;
-import android.util.Pair;
-import android.util.TypedValue;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.TextView;
 
 import androidx.annotation.Nullable;
 
@@ -29,9 +24,8 @@ import app.morphe.extension.music.patches.lyrics.derive.QuickLRCClient;
 import app.morphe.extension.music.settings.Settings;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
-import app.morphe.extension.shared.theme.ThemeUtils;
 import app.morphe.extension.shared.ui.CustomDialog;
-import app.morphe.extension.shared.ui.Dim;
+import app.morphe.extension.shared.utils.ActivityUtils;
 
 /**
  * The key for the service that transcribes or time-aligns the lyrics of the current track, opened
@@ -42,28 +36,8 @@ public class LyricsTranscribeKeyPreference extends Preference {
 
     private static final String DASHBOARD_URL = "https://quicklrc.com/dashboard";
 
-    public LyricsTranscribeKeyPreference(Context context, AttributeSet attrs, int defStyleAttr,
-            int defStyleRes) {
-        super(context, attrs, defStyleAttr, defStyleRes);
-        init();
-    }
-
-    public LyricsTranscribeKeyPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
-        init();
-    }
-
     public LyricsTranscribeKeyPreference(Context context, AttributeSet attrs) {
         super(context, attrs);
-        init();
-    }
-
-    public LyricsTranscribeKeyPreference(Context context) {
-        super(context);
-        init();
-    }
-
-    private void init() {
         setSelectable(true);
         setPersistent(false);
         updateSummary();
@@ -71,7 +45,7 @@ public class LyricsTranscribeKeyPreference extends Preference {
 
     @SuppressWarnings("ConstantValue")
     private void updateSummary() {
-        final String key = Settings.LYRICS_TRANSCRIBE_KEY.get();
+        String key = Settings.LYRICS_TRANSCRIBE_KEY.get();
         setSummary(key == null || key.trim().isEmpty()
                 ? str("morphe_music_lyrics_transcribe_key_summary")
                 : str("morphe_music_lyrics_transcribe_key_set_summary"));
@@ -89,55 +63,36 @@ public class LyricsTranscribeKeyPreference extends Preference {
 
     @SuppressWarnings("ConstantValue")
     static void showKeyDialog(Context context, @Nullable Runnable onSaved) {
-        if (!(context instanceof Activity activity)
-                || activity.isFinishing() || activity.isDestroyed()) {
+        if (!(context instanceof Activity activity) || !ActivityUtils.isActive(activity)) {
             return;
         }
 
-        final String stored = Settings.LYRICS_TRANSCRIBE_KEY.get();
+        String stored = Settings.LYRICS_TRANSCRIBE_KEY.get();
         final boolean configured = stored != null && !stored.trim().isEmpty();
 
-        final LinearLayout content = new LinearLayout(context);
+        LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
 
-        final TextView instruction = new TextView(context);
-        instruction.setText(str("morphe_music_lyrics_transcribe_key_dialog_instruction"));
-        instruction.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        instruction.setTextColor(ThemeUtils.getAppForegroundColor());
-        final LinearLayout.LayoutParams instructionParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        instructionParams.bottomMargin = Dim.dp12;
-        content.addView(instruction, instructionParams);
+        content.addView(ThemedInput.createInstruction(context,
+                str("morphe_music_lyrics_transcribe_key_dialog_instruction")));
 
-        final EditText keyInput = ThemedInput.create(context);
+        EditText keyInput = ThemedInput.create(context);
         keyInput.setHint("qlrc_...");
         keyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         if (configured) {
             keyInput.setText(stored);
             keyInput.setSelection(stored.length());
         }
-        content.addView(keyInput, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+        content.addView(keyInput);
 
-        final Button getKeyButton = CustomDialog.createButton(context, null,
+        ThemedInput.addButton(content, CustomDialog.createButton(context,
                 str("morphe_music_token_dialog_get_token"),
-                () -> ThemedInput.openInBrowser(context, DASHBOARD_URL, "QuickLRC dashboard button"),
-                false, false);
-        final LinearLayout.LayoutParams getKeyParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Dim.dp36);
-        getKeyParams.topMargin = Dim.dp12;
-        content.addView(getKeyButton, getKeyParams);
+                () -> Utils.openLink(DASHBOARD_URL)));
 
-        final Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                str("morphe_music_lyrics_transcribe_key_title"),
-                null,
-                null,
-                str("morphe_settings_save"),
-                () -> {
-                    final String key = keyInput.getText().toString().trim();
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(str("morphe_music_lyrics_transcribe_key_title"))
+                .setOkButton(str("morphe_settings_save"), () -> {
+                    String key = keyInput.getText().toString().trim();
                     if (key.isEmpty()) {
                         // Saving nothing clears it, which is also what the reset button does.
                         Settings.LYRICS_TRANSCRIBE_KEY.resetToDefault();
@@ -158,26 +113,19 @@ public class LyricsTranscribeKeyPreference extends Preference {
                             onSaved.run();
                         }
                     });
-                },
-                null,
-                str("morphe_settings_reset"),
-                () -> {
+                })
+                .setNeutralButton(str("morphe_settings_reset"), () -> {
                     Settings.LYRICS_TRANSCRIBE_KEY.resetToDefault();
                     keyInput.setText("");
                     Utils.showToastShort(str("morphe_music_lyrics_transcribe_key_cleared"));
-                },
-                false
-        );
+                })
+                .keepOpenOnNeutralClick()
+                .build();
 
-        final Dialog dialog = dialogPair.first;
-        final LinearLayout mainLayout = dialogPair.second;
-        mainLayout.addView(content, mainLayout.getChildCount() - 1,
-                new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT));
+        customDialog.addScrollableContent(content);
 
         try {
-            dialog.show();
+            customDialog.show();
         } catch (WindowManager.BadTokenException ex) {
             Logger.printDebug(() -> "Transcribe key dialog could not be shown", ex);
         }

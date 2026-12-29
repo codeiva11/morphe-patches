@@ -22,23 +22,7 @@ public class LyricsCryptoTest {
 
     private static final String AES_KEY = "0123456789abcdef"; // 16 bytes
 
-    // ── md5Hex / toHex / hexToBytes ──
-
-    @Test
-    public void md5HexKnownVector() {
-        assertEquals("900150983cd24fb0d6963f7d28e17f72", LyricsCrypto.md5Hex("abc"));
-    }
-
-    @Test
-    public void md5HexEmptyString() {
-        assertEquals("d41d8cd98f00b204e9800998ecf8427e", LyricsCrypto.md5Hex(""));
-    }
-
-    @Test
-    public void toHexRoundTrips() {
-        byte[] data = {0x00, 0x1f, (byte) 0xff, 0x7a, (byte) 0x80};
-        assertEquals("001fff7a80", LyricsCrypto.toHex(data));
-    }
+    // -- hexToBytes --
 
     @Test
     public void hexToBytesRoundTrips() {
@@ -57,7 +41,7 @@ public class LyricsCryptoTest {
         assertEquals(0, LyricsCrypto.hexToBytes("zz").length);
     }
 
-    // ── AES ECB round trip ──
+    // -- AES ECB round trip --
 
     @Test
     public void aesEcbEncryptProducesValidHex() {
@@ -76,12 +60,17 @@ public class LyricsCryptoTest {
     }
 
     @Test
-    public void aesEcbDecryptInvalidBase64ReturnsEmpty() {
-        // android.util.Base64.decode is a stub in unit tests, so invalid input yields empty.
-        assertEquals("", LyricsCrypto.aesEcbPkcs5DecryptBase64ToString("!!!not-base64!!!", AES_KEY));
+    public void aesEcbDecryptReversesEncrypt() {
+        byte[] encrypted = LyricsCrypto.hexToBytes(LyricsCrypto.aesEcbPkcs5EncryptHex("hello world", AES_KEY));
+        assertEquals("hello world", LyricsCrypto.aesEcbPkcs5DecryptToString(encrypted, AES_KEY));
     }
 
-    // ── inflate ──
+    @Test
+    public void aesEcbDecryptInvalidDataReturnsEmpty() {
+        assertEquals("", LyricsCrypto.aesEcbPkcs5DecryptToString(new byte[]{1, 2, 3}, AES_KEY));
+    }
+
+    // -- inflate --
 
     @Test
     public void inflateRoundTrip() {

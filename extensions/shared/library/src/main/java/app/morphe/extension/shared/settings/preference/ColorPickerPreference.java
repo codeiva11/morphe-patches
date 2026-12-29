@@ -27,29 +27,29 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.preference.EditTextPreference;
 import android.preference.PreferenceManager;
-import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.AttributeSet;
-import android.util.Pair;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 
 import androidx.annotation.ColorInt;
+import androidx.annotation.Nullable;
 
 import java.util.Locale;
 import java.util.regex.Pattern;
 
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.ResourceType;
+import app.morphe.extension.shared.ResourceUtils;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.shared.settings.Setting;
 import app.morphe.extension.shared.settings.StringSetting;
+import app.morphe.extension.shared.ui.AfterTextChanged;
 import app.morphe.extension.shared.ui.ColorDot;
 import app.morphe.extension.shared.ui.CustomDialog;
 import app.morphe.extension.shared.ui.Dim;
@@ -93,6 +93,10 @@ public class ColorPickerPreference extends EditTextPreference implements Setting
     /** Whether the opacity slider is enabled. */
     private boolean opacitySliderEnabled = false;
 
+    /** Runs if the next dialog closes without a color saved by its OK button. */
+    @Nullable
+    private Runnable onNextDialogCancelled;
+
     public static final int ID_PREFERENCE_COLOR_DOT =
             getIdentifierOrThrow(ResourceType.ID, "preference_color_dot");
     public static final int LAYOUT_MORPHE_COLOR_DOT_WIDGET =
@@ -120,11 +124,13 @@ public class ColorPickerPreference extends EditTextPreference implements Setting
      * @return #RRGGBB or #AARRGGBB hex color string
      */
     public static String getColorString(@ColorInt int color, boolean includeAlpha) {
+        // Must not be the locale of the device, which formats the digits of some languages with
+        // non ASCII characters, and Color.parseColor() would then reject the saved color.
         if (includeAlpha) {
-            return String.format("#%08X", color);
+            return String.format(Locale.US, "#%08X", color);
         }
         color = color & 0x00FFFFFF; // Mask to strip alpha.
-        return String.format("#%06X", color);
+        return String.format(Locale.US, "#%06X", color);
     }
 
     /**
@@ -134,18 +140,36 @@ public class ColorPickerPreference extends EditTextPreference implements Setting
         this.opacitySliderEnabled = enabled;
     }
 
+    /**
+     * Runs once if the next dialog closes without a color saved by its OK button,
+     * such as with its cancel button, the back gesture or a touch outside of it.
+     */
+    public void setOnNextDialogCancelled(@Nullable Runnable onCancelled) {
+        this.onNextDialogCancelled = onCancelled;
+    }
+
     public ColorPickerPreference(Context context) {
         super(context);
         init();
     }
 
-    public ColorPickerPreference(Context context, AttributeSet attrs) {
-        super(context, attrs);
+    /**
+     * Uses the title and summary declared for the setting key.
+     */
+    public ColorPickerPreference(Context context, StringSetting setting) {
+        super(context);
+        setKey(setting.key);
         init();
+
+        setTitle(str(setting.key + "_title"));
+        String summaryKey = setting.key + "_summary";
+        if (ResourceUtils.getStringIdentifier(summaryKey) != 0) {
+            setSummary(str(summaryKey));
+        }
     }
 
-    public ColorPickerPreference(Context context, AttributeSet attrs, int defStyleAttr) {
-        super(context, attrs, defStyleAttr);
+    public ColorPickerPreference(Context context, AttributeSet attrs) {
+        super(context, attrs);
         init();
     }
 
@@ -222,44 +246,33 @@ public class ColorPickerPreference extends EditTextPreference implements Setting
      * Creates a TextWatcher to monitor changes in the EditText for color input.
      */
     private TextWatcher createColorTextWatcher(ColorPickerView colorPickerView) {
-        return new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-            }
-
-            @Override
-            public void afterTextChanged(Editable edit) {
-                try {
-                    String colorString = edit.toString();
-                    String sanitizedColorString = cleanupColorCodeString(colorString, opacitySliderEnabled);
-                    if (!sanitizedColorString.equals(colorString)) {
-                        edit.replace(0, colorString.length(), sanitizedColorString);
-                        return;
-                    }
-
-                    int expectedLength = opacitySliderEnabled
-                            ? COLOR_STRING_LENGTH_WITH_ALPHA
-                            : COLOR_STRING_LENGTH_WITHOUT_ALPHA;
-                    if (sanitizedColorString.length() != expectedLength) {
-                        return;
-                    }
-
-                    final int newColor = Color.parseColor(colorString);
-                    if (currentColor != newColor) {
-                        Logger.printDebug(() -> "afterTextChanged: " + sanitizedColorString);
-                        currentColor = newColor;
-                        updateDialogColorDot();
-                        updateWidgetColorDot();
-                        colorPickerView.setColor(newColor);
-                    }
-                } catch (Exception ex) {
-                    // Should never be reached since input is validated before using.
-                    Logger.printException(() -> "afterTextChanged failure", ex);
+        return (AfterTextChanged) edit -> {
+            try {
+                String colorString = edit.toString();
+                String sanitizedColorString = cleanupColorCodeString(colorString, opacitySliderEnabled);
+                if (!sanitizedColorString.equals(colorString)) {
+                    edit.replace(0, colorString.length(), sanitizedColorString);
+                    return;
                 }
+
+                int expectedLength = opacitySliderEnabled
+                        ? COLOR_STRING_LENGTH_WITH_ALPHA
+                        : COLOR_STRING_LENGTH_WITHOUT_ALPHA;
+                if (sanitizedColorString.length() != expectedLength) {
+                    return;
+                }
+
+                final int newColor = Color.parseColor(colorString);
+                if (currentColor != newColor) {
+                    Logger.printDebug(() -> "afterTextChanged: " + sanitizedColorString);
+                    currentColor = newColor;
+                    updateDialogColorDot();
+                    updateWidgetColorDot();
+                    colorPickerView.setColor(newColor);
+                }
+            } catch (Exception ex) {
+                // Should never be reached since input is validated before using.
+                Logger.printException(() -> "afterTextChanged failure", ex);
             }
         };
     }
@@ -341,26 +354,13 @@ public class ColorPickerPreference extends EditTextPreference implements Setting
 
         contentContainer.addView(inputLayout);
 
-        // Create ScrollView to wrap the content container.
-        ScrollView contentScrollView = new ScrollView(context);
-        contentScrollView.setVerticalScrollBarEnabled(false);
-        contentScrollView.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        LinearLayout.LayoutParams scrollViewParams = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1.0f
-        );
-        contentScrollView.setLayoutParams(scrollViewParams);
-        contentScrollView.addView(contentContainer);
-
         final int originalColor = currentColor;
-        Pair<Dialog, LinearLayout> dialogPair = CustomDialog.create(
-                context,
-                getTitle() != null ? getTitle().toString() : str("morphe_settings_color_picker_title"),
-                null,
-                null,
-                null,
-                () -> { // OK button action.
+        Runnable onCancelled = onNextDialogCancelled;
+        onNextDialogCancelled = null;
+        boolean[] saved = {false};
+        CustomDialog customDialog = new CustomDialog.Builder(context)
+                .setTitle(getTitle() != null ? getTitle().toString() : str("morphe_settings_color_picker_title"))
+                .setOkButton(() -> {
                     try {
                         String colorString = editText.getText().toString();
                         int expectedLength = opacitySliderEnabled
@@ -372,27 +372,25 @@ public class ColorPickerPreference extends EditTextPreference implements Setting
                             return;
                         }
                         setText(colorString);
+                        saved[0] = true;
                     } catch (Exception ex) {
                         // Should never happen due to a bad color string,
                         // since the text is validated and fixed while the user types.
                         Logger.printException(() -> "OK button failure", ex);
                     }
-                },
-                () -> { // Cancel button action.
+                })
+                .setCancelButton(() -> {
                     try {
                         setText(getColorString(originalColor, opacitySliderEnabled));
                     } catch (Exception ex) {
                         Logger.printException(() -> "Cancel button failure", ex);
                     }
-                },
-                str("morphe_settings_reset_color"), // Neutral button text.
-                this::onDialogNeutralClicked, // Neutral button action.
-                false // Do not dismiss dialog.
-        );
+                })
+                .setNeutralButton(str("morphe_settings_reset_color"), this::onDialogNeutralClicked)
+                .keepOpenOnNeutralClick()
+                .build();
 
-        // Add the ScrollView to the dialog's main layout.
-        LinearLayout dialogMainLayout = dialogPair.second;
-        dialogMainLayout.addView(contentScrollView, dialogMainLayout.getChildCount() - 1);
+        customDialog.addScrollableContent(contentContainer);
 
         // Set up color picker listener with debouncing.
         // Add listener last to prevent callbacks from set calls above.
@@ -414,8 +412,15 @@ public class ColorPickerPreference extends EditTextPreference implements Setting
         });
 
         // Configure and show the dialog.
-        Dialog dialog = dialogPair.first;
+        Dialog dialog = customDialog.getDialog();
         dialog.setCanceledOnTouchOutside(cancelDialogOnTouchOutside());
+        if (onCancelled != null) {
+            dialog.setOnDismissListener(dialogInterface -> {
+                if (!saved[0]) {
+                    onCancelled.run();
+                }
+            });
+        }
         dialog.show();
     }
 

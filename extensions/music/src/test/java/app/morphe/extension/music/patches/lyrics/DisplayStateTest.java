@@ -19,6 +19,7 @@ import org.junit.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import app.morphe.extension.music.patches.lyrics.LyricsManager.ProviderFetch;
 import app.morphe.extension.music.patches.lyrics.LyricsManager.ScoredCandidate;
@@ -44,7 +45,7 @@ public class DisplayStateTest {
         LyricsRequests.setCustomMatchMode(false);
     }
 
-    // ── helpers ──
+    // -- helpers --
 
     /** A synced lyrics object with word timings (syncRank 2). */
     private static Lyrics wordTimedLyrics() {
@@ -68,7 +69,7 @@ public class DisplayStateTest {
         return new ProviderFetch(lyrics, 80, false, false, 0);
     }
 
-    // ── accept: gating ──
+    // -- accept: gating --
 
     @Test
     public void nullPfReturnsFalse() {
@@ -95,7 +96,7 @@ public class DisplayStateTest {
         assertTrue(candidates.isEmpty());
     }
 
-    // ── accept: candidate appending ──
+    // -- accept: candidate appending --
 
     @Test
     public void validHighMatchAppendsScoredCandidate() {
@@ -112,7 +113,7 @@ public class DisplayStateTest {
         assertSame(lyrics, sc.lyrics());
     }
 
-    // ── accept: custom match mode ──
+    // -- accept: custom match mode --
 
     @Test
     public void customMatchModeUpdatesBestByCompositeAndReturnsFalse() {
@@ -139,7 +140,7 @@ public class DisplayStateTest {
         assertSame(lyrics, state.bestResult);
     }
 
-    // ── accept: blind fetch ──
+    // -- accept: blind fetch --
 
     @Test
     public void blindFetchAppendsCandidateButReturnsFalse() {
@@ -153,7 +154,7 @@ public class DisplayStateTest {
         assertNull(state.bestResult);
     }
 
-    // ── accept: wordSync branch ──
+    // -- accept: wordSync branch --
 
     @Test
     public void wordSyncRank2SetsBestResultReturnsTrueWhenNotExhaustive() {
@@ -186,7 +187,7 @@ public class DisplayStateTest {
         assertEquals(1, state.bestFallbackRank);
     }
 
-    // ── accept: non-wordSync branch ──
+    // -- accept: non-wordSync branch --
 
     @Test
     public void nonWordSyncRank1ReturnsTrueWhenStage12AndNotExhaustive() {
@@ -219,5 +220,28 @@ public class DisplayStateTest {
         // rank 0 sets bestResult (0 > -2) but returns false because rank != 1.
         assertSame(lyrics, state.bestResult);
         assertEquals(0, state.bestDisplayRank);
+    }
+
+    // -- instrumental --
+
+    @Test
+    public void instrumentalEndsTheLookupOnlyWithoutLyrics() {
+        Set<String> providers = Set.of("LRCLIB");
+        DisplayState state = new DisplayState(true, false);
+        assertFalse(state.isInstrumental(Set.of()));
+        assertTrue(state.isInstrumental(providers));
+
+        // Lyrics that are only a fallback for word sync still win.
+        state.accept(highMatch(LyricsFixtures.plain("hello world")), new ArrayList<>(), true);
+        assertFalse(state.isInstrumental(providers));
+    }
+
+    @Test
+    public void instrumentalDoesNotEndASearch() {
+        Set<String> providers = Set.of("LRCLIB");
+        assertFalse(new DisplayState(false, true).isInstrumental(providers));
+
+        LyricsRequests.setCustomMatchMode(true);
+        assertFalse(new DisplayState(false, false).isInstrumental(providers));
     }
 }

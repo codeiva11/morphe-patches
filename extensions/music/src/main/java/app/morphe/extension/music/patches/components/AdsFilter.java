@@ -18,14 +18,15 @@ import app.morphe.extension.shared.patches.components.StringFilterGroup;
 public final class AdsFilter extends Filter {
     private final StringFilterGroup compactBanner;
     private final ByteArrayFilterGroup circleIconButton;
+    private final ByteArrayFilterGroup smartDownloadsPromo;
 
     public AdsFilter() {
-        final StringFilterGroup alertBannerPromo = new StringFilterGroup(
+        StringFilterGroup alertBannerPromo = new StringFilterGroup(
                 Settings.HIDE_MUSIC_PREMIUM_PROMOTIONS,
                 "alert_banner_promo.e"
         );
 
-        final StringFilterGroup paidPromotionLabel = new StringFilterGroup(
+        StringFilterGroup paidPromotionLabel = new StringFilterGroup(
                 Settings.HIDE_MUSIC_PREMIUM_PROMOTIONS,
                 "music_paid_content_overlay.e"
         );
@@ -42,7 +43,13 @@ public final class AdsFilter extends Filter {
                 "music_circle_icon_button.e"
         );
 
-        final StringFilterGroup statementBanner = new StringFilterGroup(
+        // The "Turn on Smart downloads" banner in the Your downloads shelf.
+        smartDownloadsPromo = new ByteArrayFilterGroup(
+                Settings.HIDE_MUSIC_PREMIUM_PROMOTIONS,
+                "smart_downloads_promo"
+        );
+
+        StringFilterGroup statementBanner = new StringFilterGroup(
                 Settings.HIDE_MUSIC_PREMIUM_PROMOTIONS,
                 "statement_banner"
         );
@@ -61,7 +68,9 @@ public final class AdsFilter extends Filter {
                               FilterContentType contentType,
                               int contentIndex) {
         if (matchedGroup == compactBanner) {
-            return contentIndex == 0 && circleIconButton.check(buffer).isFiltered();
+            return contentIndex == 0
+                    && (circleIconButton.check(buffer).isFiltered()
+                    || smartDownloadsPromo.check(buffer).isFiltered());
         }
 
         return true;

@@ -11,13 +11,10 @@ import static app.morphe.extension.shared.StringRef.str;
 
 import android.annotation.SuppressLint;
 import android.app.Dialog;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -38,6 +35,7 @@ import java.util.function.IntConsumer;
 
 import app.morphe.extension.music.patches.lyrics.LyricsManager;
 import app.morphe.extension.music.patches.lyrics.SkipSegments;
+import app.morphe.extension.music.shared.SheetButtons;
 import app.morphe.extension.music.shared.VideoInformation;
 import app.morphe.extension.shared.Logger;
 import app.morphe.extension.shared.Utils;
@@ -67,8 +65,6 @@ final class SponsorBlockMusicSubmitDialog {
     /** How long the server takes before a new segment is returned by segment requests. */
     private static final long REFRESH_DELAY_MS = 10_000;
 
-    private static final int SLIDE_ANIMATION_MILLIS = 160;
-
     private SponsorBlockMusicSubmitDialog() {
     }
 
@@ -89,23 +85,23 @@ final class SponsorBlockMusicSubmitDialog {
     static void show(Context context, String videoId, long startMs, long endMs,
                      IntConsumer onOffsetSync, Runnable onExit) {
         final long videoLength = VideoInformation.getVideoLength();
-        final long[] times = {clampTime(Math.min(startMs, endMs), videoLength),
+        long[] times = {clampTime(Math.min(startMs, endMs), videoLength),
                 clampTime(Math.max(startMs, endMs), videoLength)};
-        final int[] slots = {0, 0};
-        final int[] selected = {DEFAULT_CATEGORY_INDEX};
-        final boolean[] submitted = {false};
-        final LyricsManager manager = LyricsManager.getInstance();
+        int[] slots = {0, 0};
+        int[] selected = {DEFAULT_CATEGORY_INDEX};
+        boolean[] submitted = {false};
+        LyricsManager manager = LyricsManager.getInstance();
         manager.clearDialogSegment();
 
-        final TextView startView = createTimeView(context);
-        final TextView endView = createTimeView(context);
-        final TextView separator = new TextView(context);
+        TextView startView = createTimeView(context);
+        TextView endView = createTimeView(context);
+        TextView separator = new TextView(context);
         separator.setText(" - ");
         separator.setTextSize(22);
         separator.setTypeface(Typeface.DEFAULT_BOLD);
         separator.setTextColor(ThemeUtils.getAppForegroundColor());
 
-        final OffsetSliderView offsetSlider = new OffsetSliderView(context);
+        OffsetSliderView offsetSlider = new OffsetSliderView(context);
         offsetSlider.setValue(manager.getTemporaryOffsetMs());
         offsetSlider.listener = ms -> {
             manager.setTemporaryOffsetMs(ms);
@@ -114,7 +110,7 @@ final class SponsorBlockMusicSubmitDialog {
             onOffsetSync.accept(ms);
         };
 
-        final Runnable refreshTimes = () -> {
+        Runnable refreshTimes = () -> {
             startView.setText(formatTimeMs(times[0]));
             endView.setText(formatTimeMs(times[1]));
             // The candidate skips the lyrics the moment it exists and on every resample,
@@ -126,51 +122,51 @@ final class SponsorBlockMusicSubmitDialog {
         bindTimeView(endView, times, slots, 1, refreshTimes);
         refreshTimes.run();
 
-        final LinearLayout timesRow = new LinearLayout(context);
+        LinearLayout timesRow = new LinearLayout(context);
         timesRow.setOrientation(LinearLayout.HORIZONTAL);
         timesRow.setGravity(Gravity.CENTER);
         timesRow.addView(startView);
         timesRow.addView(separator);
         timesRow.addView(endView);
 
-        final Button offsetButtonA = createCircleButton(context, "A");
-        final Button offsetButtonB = createCircleButton(context, "B");
+        Button offsetButtonA = createCircleButton(context, "A");
+        Button offsetButtonB = createCircleButton(context, "B");
         offsetButtonA.setOnClickListener(v ->
                 applyOffsetSlot(manager, offsetSlider, times, slots, 0, refreshTimes));
         offsetButtonB.setOnClickListener(v ->
                 applyOffsetSlot(manager, offsetSlider, times, slots, 1, refreshTimes));
 
-        final LinearLayout offsetRow = new LinearLayout(context);
+        LinearLayout offsetRow = new LinearLayout(context);
         offsetRow.setOrientation(LinearLayout.HORIZONTAL);
         offsetRow.setGravity(Gravity.CENTER_VERTICAL);
         offsetRow.addView(offsetButtonA, new LinearLayout.LayoutParams(
-                Dim.dp36, Dim.dp36));
-        final LinearLayout.LayoutParams sliderParams = new LinearLayout.LayoutParams(
-                0, Dim.dp36, 1f);
+                Dim.dp(48), Dim.dp(48)));
+        LinearLayout.LayoutParams sliderParams = new LinearLayout.LayoutParams(
+                0, Dim.dp(48), 1f);
         sliderParams.leftMargin = Dim.dp8;
         sliderParams.rightMargin = Dim.dp8;
         offsetRow.addView(offsetSlider, sliderParams);
         offsetRow.addView(offsetButtonB, new LinearLayout.LayoutParams(
-                Dim.dp36, Dim.dp36));
+                Dim.dp(48), Dim.dp(48)));
 
-        final LinearLayout content = new LinearLayout(context);
+        LinearLayout content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
         content.addView(timesRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
         content.addView(offsetRow, blockParams(Dim.dp28));
 
-        final String[] categoryTitles = new String[CATEGORIES.length];
-        final String[] categoryKeys = new String[CATEGORIES.length];
+        String[] categoryTitles = new String[CATEGORIES.length];
+        String[] categoryKeys = new String[CATEGORIES.length];
         for (int i = 0; i < CATEGORIES.length; i++) {
             categoryTitles[i] = CATEGORIES[i].title.toString();
             categoryKeys[i] = CATEGORIES[i].keyValue;
         }
 
-        final Button categoryButton = CustomDialog.createButton(context, null,
-                categoryTitles[selected[0]], null, false, false);
+        Button categoryButton = CustomDialog.createButton(context,
+                categoryTitles[selected[0]], null);
         categoryButton.setOnClickListener(v -> {
-            final Dialog picker = CustomDialogListPreference.createListDialog(
+            Dialog picker = CustomDialogListPreference.createListDialog(
                     context, str("morphe_sb_new_segment_choose_category"),
                     categoryTitles, categoryKeys, categoryKeys[selected[0]],
                     index -> {
@@ -181,11 +177,12 @@ final class SponsorBlockMusicSubmitDialog {
         });
         content.addView(categoryButton, blockParams(Dim.dp16));
 
-        LinearLayout sheet = SheetBottomDialog.createMainLayout(
-                context, LyricsSheetChrome.BACKGROUND_COLOR);
-        SlideDialog dialog = SheetBottomDialog.createSlideDialog(context, sheet, SLIDE_ANIMATION_MILLIS);
+        LinearLayout sheet = SheetBottomDialog.createMainLayout(context);
+        sheet.setPadding(Dim.dp(20), 0, Dim.dp(20), Dim.dp(16));
+        sheet.addView(SheetBottomDialog.createTitle(context, str("morphe_sb_new_segment_title")));
+        SlideDialog dialog = SheetBottomDialog.createSlideDialog(context, sheet);
 
-        final boolean[] cleaned = {false};
+        boolean[] cleaned = {false};
         Runnable cleanup = () -> {
             if (cleaned[0]) {
                 return;
@@ -199,37 +196,14 @@ final class SponsorBlockMusicSubmitDialog {
         dialog.setOnCancelListener(d -> cleanup.run());
         dialog.setOnDismissListener(d -> cleanup.run());
 
-        LinearLayout sheetRoot = new LinearLayout(context);
-        sheetRoot.setOrientation(LinearLayout.VERTICAL);
-        sheetRoot.addView(LyricsSheetChrome.createTopBar(context,
-                str("morphe_sb_new_segment_title"),
-                () -> {
-                    cleanup.run();
-                    dialog.dismissImmediately();
-                }), new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        ScrollView scroll = SheetBottomDialog.createCappedScrollView(context, 70);
-        scroll.addView(content, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        LinearLayout contentHost = LyricsSheetChrome.createContentHost(context);
-        contentHost.addView(scroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        // Weighted so the content shrinks before the dock is pushed off a short screen.
-        sheetRoot.addView(contentHost, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        LinearLayout buttonRow = new LinearLayout(context);
-        buttonRow.setOrientation(LinearLayout.HORIZONTAL);
-
-        Button copyButton = CustomDialog.createButton(context, dialog,
-                str("morphe_sb_settings_copy"), () -> copySpan(context, videoId, times), false, false);
-        Button submitButton = CustomDialog.createButton(context, dialog,
-                str("morphe_sb_new_segment_confirm_submit"),
+        Button copyButton = SheetButtons.create(context,
+                str("morphe_settings_copy"),
+                ThemeUtils.getCancelOrNeutralButtonTextColor(),
+                ThemeUtils.getCancelOrNeutralButtonBackgroundColor(),
+                () -> copySpan(videoId, times));
+        Button submitButton = SheetButtons.create(context,
+                str("morphe_submit"),
+                ThemeUtils.getOkButtonTextColor(), ThemeUtils.getOkButtonBackgroundColor(),
                 () -> {
                     final long start = times[0];
                     final long end = times[1];
@@ -237,28 +211,17 @@ final class SponsorBlockMusicSubmitDialog {
                         Utils.showToastShort(str("morphe_sb_new_segment_start_is_before_end"));
                         return;
                     }
-                    final SegmentCategory category = CATEGORIES[selected[0]];
+                    SegmentCategory category = CATEGORIES[selected[0]];
                     submitted[0] = true;
                     cleanup.run();
                     dialog.dismissImmediately();
                     Utils.runOnBackgroundThread(() -> submitSegment(
                             videoId, category, start, end, videoLength, manager));
-                }, true, false);
-        for (Button button : new Button[]{copyButton, submitButton}) {
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, Dim.dp36, 1f);
-            params.setMargins(Dim.dp4, 0, Dim.dp4, 0);
-            buttonRow.addView(button, params);
-        }
-        LinearLayout dock = LyricsSheetChrome.createBottomDock(context);
-        dock.addView(buttonRow, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        sheetRoot.addView(dock, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        sheet.addView(sheetRoot, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+                });
+        ScrollView scroll = SheetBottomDialog.createCappedScrollView(context, 70);
+        scroll.addView(content);
+        sheet.addView(scroll);
+        SheetButtons.addRow(sheet, Dim.dp(12), copyButton, submitButton);
 
         try {
             dialog.show();
@@ -296,20 +259,16 @@ final class SponsorBlockMusicSubmitDialog {
         }, REFRESH_DELAY_MS);
     }
 
-    private static void copySpan(Context context, String videoId, long[] times) {
+    private static void copySpan(String videoId, long[] times) {
         final long offsetMs = LyricsManager.getInstance().getTemporaryOffsetMs();
-        final String text = videoId + " [" + formatSeconds(times[0]) + ", "
+        String text = videoId + " [" + formatSeconds(times[0]) + ", "
                 + formatSeconds(times[1]) + "] " + (offsetMs > 0 ? "+" : "") + offsetMs;
-        final ClipboardManager clipboard = (ClipboardManager)
-                context.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null) {
-            clipboard.setPrimaryClip(ClipData.newPlainText("sponsorblock", text));
-            Utils.showToastShort(str("morphe_music_lyrics_copied"));
-        }
+        Utils.setClipboard(text);
+        Utils.showToastShort(str("morphe_music_lyrics_copied"));
     }
 
     private static TextView createTimeView(Context context) {
-        final TextView view = new TextView(context);
+        TextView view = new TextView(context);
         view.setTextSize(22);
         view.setTypeface(Typeface.DEFAULT_BOLD);
         view.setTextColor(ThemeUtils.getAppForegroundColor());
@@ -318,8 +277,8 @@ final class SponsorBlockMusicSubmitDialog {
     }
 
     private static LinearLayout.LayoutParams blockParams(int topMargin) {
-        final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Dim.dp36);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Dim.dp(48));
         params.topMargin = topMargin;
         return params;
     }
@@ -327,16 +286,22 @@ final class SponsorBlockMusicSubmitDialog {
     @SuppressLint("ClickableViewAccessibility")
     private static void bindTimeView(TextView view, long[] times, int[] slots, int index,
                                      Runnable refreshTimes) {
-        final long[] downSample = new long[1];
+        long[] downSample = new long[1];
         view.setOnTouchListener((v, event) -> {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                downSample[0] = LyricsManager.getInstance().getVideoPositionMs();
+                final long rawVideoTime = VideoInformation.getVideoTime();
+                // A real seek to the start is authoritative. The smoothed clock can still
+                // hold the old position for a moment after the rewind, which made it
+                // impossible to set A to 00:00.000.
+                downSample[0] = rawVideoTime == 0 ? 0
+                        : LyricsManager.getInstance().getVideoPositionMs();
             }
             return false;
         });
         view.setOnLongClickListener(v -> {
-            times[index] = clampTime(downSample[0] + slots[index],
-                    VideoInformation.getVideoLength());
+            // A long press re-anchors this side: drop any offset previously applied to it.
+            slots[index] = 0;
+            times[index] = clampTime(downSample[0], VideoInformation.getVideoLength());
             if (times[0] > times[1]) {
                 swapSides(times, slots);
             }
@@ -363,12 +328,11 @@ final class SponsorBlockMusicSubmitDialog {
     }
 
     private static Button createCircleButton(Context context, String text) {
-        final Button button = CustomDialog.createButton(context, null, text, null,
-                false, false);
-        final GradientDrawable circle = new GradientDrawable();
-        circle.setShape(GradientDrawable.OVAL);
-        circle.setColor(ThemeUtils.getCancelOrNeutralButtonBackgroundColor());
-        button.setBackground(circle);
+        Button button = CustomDialog.createButton(context, text, null);
+        button.setMinHeight(Dim.dp(48));
+        button.setPadding(0, 0, 0, 0);
+        button.setBackground(CustomDialog.createCircleBackground(
+                ThemeUtils.getCancelOrNeutralButtonBackgroundColor()));
         return button;
     }
 
@@ -429,7 +393,7 @@ final class SponsorBlockMusicSubmitDialog {
         }
 
         private static int clamp(int ms) {
-            return Math.max(-RANGE_MS, Math.min(RANGE_MS, ms));
+            return Utils.clamp(ms, -RANGE_MS, RANGE_MS);
         }
 
         void setValue(int ms) {
@@ -451,9 +415,7 @@ final class SponsorBlockMusicSubmitDialog {
 
         @Override
         protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            final int w = MeasureSpec.getSize(widthMeasureSpec);
-            final int h = (int) (36 * getResources().getDisplayMetrics().density);
-            setMeasuredDimension(w, h);
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), Dim.dp(48));
         }
 
         @SuppressLint("ClickableViewAccessibility")
@@ -494,7 +456,7 @@ final class SponsorBlockMusicSubmitDialog {
         protected void onDraw(@NonNull Canvas canvas) {
             textPaint.setTextSize(TypedValue.applyDimension(
                     TypedValue.COMPLEX_UNIT_SP, 16, getResources().getDisplayMetrics()));
-            final Paint.FontMetrics metrics = textPaint.getFontMetrics();
+            Paint.FontMetrics metrics = textPaint.getFontMetrics();
             canvas.drawText(formatOffsetMs(offsetMs),
                     getWidth() / 2f,
                     getHeight() / 2f - (metrics.ascent + metrics.descent) / 2f, textPaint);

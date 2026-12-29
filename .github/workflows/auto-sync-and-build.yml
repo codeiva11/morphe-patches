@@ -25,7 +25,7 @@ jobs:
 
     steps:
       - name: Checkout Fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -54,20 +54,32 @@ jobs:
             if git merge upstream/main --no-edit -m "chore: sync upstream MorpheApp/morphe-patches"; then
               echo "Successfully merged upstream/main."
             else
-              echo "Merge conflict detected. Resolving known custom files with upstream's version (the overlay step re-applies our customs)..."
-              # Known fork-customized files: take upstream's version for these paths only.
-              # The custom overlay (custom-overlays/) re-applies our versions right after.
-              git checkout --theirs -- extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/GmsCoreSupportPatch.java || true
-              git add extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/GmsCoreSupportPatch.java || true
-              # Fork rule (same as the post-merge strip below): upstream's
-              # CI-only workflows must never land in this fork. The fork
-              # deleted them, so an upstream edit to one shows up here as
-              # a modify/delete conflict — resolve it by keeping the
-              # deletion. The fork's own two workflows are never
-              # auto-resolved; a conflict on them still fails loudly.
+              echo "Merge conflict detected. Resolving known upstream-owned/script-patched files with upstream's version..."
+              # Known paths whose fork customizations are re-applied programmatically by
+              # scripts/ensure_gms_fork_markers.py and scripts/apply_custom_defaults.py,
+              # or whose dependency wiring is owned by upstream:
+              for path in \
+                extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java \
+                extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java \
+                extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/GmsCoreSupportPatch.java \
+                extensions/youtube/build.gradle.kts \
+                extensions/music/build.gradle.kts; do
+                if git ls-files --error-unmatch "$path" >/dev/null 2>&1 || git cat-file -e "upstream/main:$path" 2>/dev/null; then
+                  git checkout --theirs -- "$path" 2>/dev/null || true
+                  git add -- "$path" 2>/dev/null || true
+                fi
+              done
+
+              # Fork rule: GITHUB_TOKEN can never create or update workflow files.
+              # Upstream's CI-only workflows stay deleted; build_pull_request.yml stays at
+              # the fork's version; auto-sync-and-build.yml is never auto-resolved.
               git diff --name-only --diff-filter=U -z | while IFS= read -r -d '' conflicted; do
                 case "$conflicted" in
-                  .github/workflows/auto-sync-and-build.yml|.github/workflows/build_pull_request.yml) ;;
+                  .github/workflows/auto-sync-and-build.yml) ;;
+                  .github/workflows/build_pull_request.yml)
+                    echo "Keeping fork's build_pull_request.yml (GITHUB_TOKEN cannot push workflow updates)"
+                    git checkout --ours -- "$conflicted"
+                    git add -- "$conflicted" ;;
                   .github/workflows/*.yml)
                     echo "Keeping upstream workflow deleted (fork rule): $conflicted"
                     git rm -q -- "$conflicted" || true ;;
@@ -79,14 +91,13 @@ jobs:
                 exit 1
               fi
               git -c core.editor=true merge --continue
-              echo "Merge completed with known custom files resolved to upstream."
+              echo "Merge completed with known files resolved."
             fi
-            # Fork rule: GITHUB_TOKEN can never create or update workflow files,
-            # so upstream's CI-only workflows must never land in this fork.
+
+            # Fork rule: GITHUB_TOKEN can never create or update workflow files.
             # Strip any .github/workflows/*.yml that is not one of the fork's own
-            # workflows out of the merge commit before pushing (re-applied on
-            # every sync, so future upstream workflows are excluded too).
-            # Templates and scripts under .github/ still sync normally.
+            # workflows, and restore the fork's build_pull_request.yml if upstream
+            # modified it cleanly (otherwise git push with GITHUB_TOKEN is rejected).
             for wf in .github/workflows/*.yml; do
               [ -e "$wf" ] || continue
               case "$wf" in
@@ -96,9 +107,13 @@ jobs:
                    rm -f "$wf" ;;
               esac
             done
+            if ! git diff --quiet "$LOCAL_HEAD" HEAD -- .github/workflows/build_pull_request.yml; then
+              echo "Preserving fork's .github/workflows/build_pull_request.yml (GITHUB_TOKEN cannot push workflow updates)"
+              git checkout "$LOCAL_HEAD" -- .github/workflows/build_pull_request.yml
+            fi
             if ! git diff --cached --quiet; then
               git commit --amend --no-edit
-              echo "Merge commit amended: upstream workflows excluded."
+              echo "Merge commit amended: workflow changes excluded for GITHUB_TOKEN push."
             fi
             git push origin main || { echo "ERROR: Failed to push merge to fork."; exit 1; }
             echo "has_changes=true" >> $GITHUB_OUTPUT
@@ -114,8 +129,8 @@ jobs:
       - name: Ensure Fork MicroG Trust Markers
         run: |
           python3 scripts/ensure_gms_fork_markers.py
-          if [[ -n $(git status --porcelain -- extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/GmsCoreSupportPatch.java) ]]; then
-            git add extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/GmsCoreSupportPatch.java
+          if [[ -n $(git status --porcelain -- extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java) ]]; then
+            git add extensions/shared-youtube/library/src/main/java/app/morphe/extension/shared/patches/MicroGSupportPatch.java
             git commit -m "chore: restore fork MicroG trust markers after upstream sync" || true
             git push origin main || true
           fi
@@ -123,14 +138,14 @@ jobs:
       - name: Apply Custom Premium & Swipe Defaults
         run: |
           python3 scripts/apply_custom_defaults.py
-          if [[ -n $(git status --porcelain) ]]; then
+          if [[ -n $(git status --porcelain -- extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java) ]]; then
             git add extensions/youtube/src/main/java/app/morphe/extension/youtube/settings/Settings.java
-            git commit -m "chore: ensure custom YouTube Premium header and Swipe controls defaults" || true
+            git commit -m "chore: ensure custom YouTube settings defaults" || true
             git push origin main || true
           fi
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '21'
@@ -144,15 +159,16 @@ jobs:
           GITHUB_ACTOR: ${{ github.actor }}
         run: |
           chmod +x ./gradlew
-          # 4 GB daemon heap: v2.0.0 build OOMs at the 2 GB gradle.properties default
+          # 4 GB daemon heap: patch builds OOM at the 2 GB gradle.properties default
           ./gradlew build -x test -x lint -x lintVitalRelease --stacktrace -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
+          ./gradlew :patches:buildAndroid --stacktrace -Dorg.gradle.jvmargs="-Xms512M -Xmx4g"
 
       - name: Publish Custom Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          MPP_FILE=$(find patches/build/libs build/libs -name "*.mpp" ! -name "*-sources.mpp" 2>/dev/null | head -n 1)
+          MPP_FILE=$(find patches/build/libs build/libs -name "*.mpp" ! -name "*-sources.mpp" ! -name "*-javadoc.mpp" 2>/dev/null | head -n 1)
 
           if [ -z "$MPP_FILE" ]; then
             echo "❌ No binary .mpp file generated!"

@@ -323,11 +323,9 @@ internal object PostJoinButtonLegacyFingerprint : Fingerprint(
 
 /**
  * Award button of a comment.
- * Parameters: enabled, comment id, awards state, on award click, composer, flags.
  */
 internal object CommentAwardButtonFingerprint : Fingerprint(
     returnType = "V",
-    parameters = listOf("Z", "Ljava/lang/String;", "L", "L", "L", "I"),
     filters = listOf(
         string("award_comment_icon")
     )
@@ -369,4 +367,9 @@ internal object PostDetailJoinButtonLegacyFingerprint : Fingerprint(
             location = MatchAfterWithin(30)
         )
     )
+)
+
+internal object IsActionBarIncludedFingerprint : Fingerprint(
+    definingClass = "Lapp/morphe/extension/reddit/patches/HidePostButtonsPatch;",
+    name = "isActionBarIncluded"
 )
