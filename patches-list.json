@@ -6705,6 +6705,43 @@
     },
     {
       "name": "Enable in-app update checker",
+      "description": "Checks for newer ChatGPT releases on GitHub and silently pre-downloads them for instant installation.",
+      "default": false,
+      "category": null,
+      "compatiblePackages": [
+        {
+          "packageName": "com.openai.chatgpt",
+          "name": "ChatGPT",
+          "description": null,
+          "apkFileType": null,
+          "appIconColor": null,
+          "signatures": null,
+          "formFactor": null,
+          "targets": [
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": [
+        {
+          "key": "releaseApiUrl",
+          "title": "GitHub Release API URL",
+          "description": "Endpoint to check for the latest patched APK release.",
+          "required": true,
+          "type": "kotlin.String",
+          "default": "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest",
+          "values": null
+        }
+      ]
+    },
+    {
+      "name": "Enable in-app update checker",
       "description": "Checks for newer Facebook releases on GitHub and silently pre-downloads them for instant installation.",
       "default": false,
       "category": null,
@@ -6749,6 +6786,61 @@
         {
           "packageName": "com.instagram.android",
           "name": "Instagram",
+          "description": null,
+          "apkFileType": null,
+          "appIconColor": null,
+          "signatures": null,
+          "formFactor": null,
+          "targets": [
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": [
+        {
+          "key": "releaseApiUrl",
+          "title": "GitHub Release API URL",
+          "description": "Endpoint to check for the latest patched APK release.",
+          "required": true,
+          "type": "kotlin.String",
+          "default": "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest",
+          "values": null
+        }
+      ]
+    },
+    {
+      "name": "Enable in-app update checker",
+      "description": "Checks for newer JioHotstar releases on GitHub and silently pre-downloads them for instant installation.",
+      "default": false,
+      "category": null,
+      "compatiblePackages": [
+        {
+          "packageName": "in.startv.hotstar",
+          "name": "JioHotstar",
+          "description": null,
+          "apkFileType": null,
+          "appIconColor": null,
+          "signatures": null,
+          "formFactor": null,
+          "targets": [
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        },
+        {
+          "packageName": "in.startv.hotstar.morphe",
+          "name": "JioHotstar",
           "description": null,
           "apkFileType": null,
           "appIconColor": null,
@@ -6928,6 +7020,80 @@
         {
           "packageName": "ch.protonvpn.android",
           "name": "Proton VPN",
+          "description": null,
+          "apkFileType": null,
+          "appIconColor": null,
+          "signatures": null,
+          "formFactor": null,
+          "targets": [
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": [
+        {
+          "key": "releaseApiUrl",
+          "title": "GitHub Release API URL",
+          "description": "Endpoint to check for the latest patched APK release.",
+          "required": true,
+          "type": "kotlin.String",
+          "default": "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest",
+          "values": null
+        }
+      ]
+    },
+    {
+      "name": "Enable in-app update checker",
+      "description": "Checks for newer SonyLIV releases on GitHub and silently pre-downloads them for instant installation.",
+      "default": false,
+      "category": null,
+      "compatiblePackages": [
+        {
+          "packageName": "com.sonyliv",
+          "name": "SonyLIV",
+          "description": null,
+          "apkFileType": null,
+          "appIconColor": null,
+          "signatures": null,
+          "formFactor": null,
+          "targets": [
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": [
+        {
+          "key": "releaseApiUrl",
+          "title": "GitHub Release API URL",
+          "description": "Endpoint to check for the latest patched APK release.",
+          "required": true,
+          "type": "kotlin.String",
+          "default": "https://api.github.com/repos/codeiva11/Morphe-AutoBuilds/releases/tags/latest",
+          "values": null
+        }
+      ]
+    },
+    {
+      "name": "Enable in-app update checker",
+      "description": "Checks for newer WhatsApp releases on GitHub and silently pre-downloads them for instant installation.",
+      "default": false,
+      "category": null,
+      "compatiblePackages": [
+        {
+          "packageName": "com.whatsapp",
+          "name": "WhatsApp",
           "description": null,
           "apkFileType": null,
           "appIconColor": null,
