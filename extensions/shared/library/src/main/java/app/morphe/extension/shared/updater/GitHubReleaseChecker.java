@@ -2,6 +2,7 @@ package app.morphe.extension.shared.updater;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -19,6 +20,7 @@ import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -96,12 +98,32 @@ public class GitHubReleaseChecker {
     private static final String BACKGROUND_PREFS_NAME = "morphe_updater";
     private static final String BACKGROUND_PREF_RELEASE_URL = "release_api_url";
 
-    // The Activity that last ran the onCreate hook, held weakly so it can
-    // never leak. The background run uses it (only if it is still alive) to
-    // show the install popup the moment a download finishes while the app
-    // is open; with no live Activity the popup is shown over the home
-    // screen / current app via the SYSTEM_ALERT_WINDOW overlay instead.
+    // The Activity that last ran or resumed in this process, held weakly so it can
+    // never leak. Registering ActivityLifecycleCallbacks ensures splash/trampoline
+    // Activities or background->foreground resumes always surface the "Install Update"
+    // dialog cleanly on the active foreground Activity without any overlay permission prompt.
     private static WeakReference<Activity> currentActivityRef;
+    private static WeakReference<Activity> resumedActivityRef;
+    private static final AtomicBoolean lifecycleTrackerRegistered = new AtomicBoolean(false);
+    private static final Object pendingPromptLock = new Object();
+    private static PendingUpdatePrompt pendingUpdatePrompt;
+
+    private static final class PendingUpdatePrompt {
+        final String newVersion;
+        final File apkFile;
+        final String currentVersion;
+        final boolean isRebuild;
+        final String assetName;
+
+        PendingUpdatePrompt(String newVersion, File apkFile, String currentVersion,
+                            boolean isRebuild, String assetName) {
+            this.newVersion = newVersion;
+            this.apkFile = apkFile;
+            this.currentVersion = currentVersion;
+            this.isRebuild = isRebuild;
+            this.assetName = assetName;
+        }
+    }
 
     // Morphe accent for dialog action buttons. The stock DeviceDefault dialog theme
     // resolves its button color from the OEM theme, which on some devices (e.g. OnePlus)
@@ -149,17 +171,96 @@ public class GitHubReleaseChecker {
         checkUpdateOnStartup(context, DEFAULT_RELEASES_URL);
     }
 
+    private static boolean isActivityAlive(Activity activity) {
+        return activity != null && !activity.isFinishing()
+                && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !activity.isDestroyed());
+    }
+
+    private static Activity getAliveActivity(WeakReference<Activity> ref) {
+        Activity activity = (ref != null) ? ref.get() : null;
+        return isActivityAlive(activity) ? activity : null;
+    }
+
+    private static void ensureLifecycleTracker(Context context) {
+        if (context == null || lifecycleTrackerRegistered.get()) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        if (appContext == null) appContext = context;
+        if (!(appContext instanceof Application)) {
+            return;
+        }
+        if (!lifecycleTrackerRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            ((Application) appContext).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                @Override
+                public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                    currentActivityRef = new WeakReference<>(activity);
+                }
+
+                @Override
+                public void onActivityStarted(Activity activity) {
+                    currentActivityRef = new WeakReference<>(activity);
+                }
+
+                @Override
+                public void onActivityResumed(Activity activity) {
+                    currentActivityRef = new WeakReference<>(activity);
+                    resumedActivityRef = new WeakReference<>(activity);
+                    flushPendingUpdatePrompt(activity);
+                }
+
+                @Override
+                public void onActivityPaused(Activity activity) {
+                    if (resumedActivityRef != null && resumedActivityRef.get() == activity) {
+                        resumedActivityRef = null;
+                    }
+                }
+
+                @Override
+                public void onActivityStopped(Activity activity) {}
+
+                @Override
+                public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+
+                @Override
+                public void onActivityDestroyed(Activity activity) {
+                    if (currentActivityRef != null && currentActivityRef.get() == activity) {
+                        currentActivityRef = null;
+                    }
+                    if (resumedActivityRef != null && resumedActivityRef.get() == activity) {
+                        resumedActivityRef = null;
+                    }
+                }
+            });
+        } catch (Exception e) {
+            lifecycleTrackerRegistered.set(false);
+        }
+    }
+
+    private static void flushPendingUpdatePrompt(final Activity activity) {
+        if (!isActivityAlive(activity)) return;
+        final PendingUpdatePrompt prompt;
+        synchronized (pendingPromptLock) {
+            prompt = pendingUpdatePrompt;
+            if (prompt == null) return;
+            pendingUpdatePrompt = null;
+        }
+        if (prompt.apkFile == null || !prompt.apkFile.exists()) return;
+        UpdateOverlayPopup.removeOverlay();
+        showReadyToInstallDialog(activity, prompt.newVersion, prompt.apkFile,
+                prompt.currentVersion, prompt.isRebuild, prompt.assetName);
+    }
+
     public static void checkUpdateOnStartup(final Context context, final String customUrl) {
         if (context == null) {
             return;
         }
+        ensureLifecycleTracker(context);
         if (context instanceof Activity) {
             currentActivityRef = new WeakReference<>((Activity) context);
-            // One-time grant for the overlay popup (see UpdateOverlayPopup):
-            // without it the popup can only appear when the app is opened.
-            // Default-ON: the prompt fires on the first launch of every new
-            // app version and is forced again whenever an update is ready.
-            UpdateOverlayPopup.maybePromptOverlayPermission((Activity) context);
         }
 
         final String targetUrl = (customUrl != null && !customUrl.isEmpty() && !"null".equalsIgnoreCase(customUrl))
@@ -421,6 +522,9 @@ public class GitHubReleaseChecker {
                         }
                     } else {
                         cleanupOldDownloads(context, null);
+                        synchronized (pendingPromptLock) {
+                            pendingUpdatePrompt = null;
+                        }
                         // No newer version: the update (if any was pending)
                         // is installed — clear the overlay popup and the
                         // ongoing notification.
@@ -1354,58 +1458,19 @@ public class GitHubReleaseChecker {
     }
 
     /**
-     * Shows the "Install Update" popup, but only if the app is currently
-     * open: either the Context is a live Activity, or the Activity that ran
-     * the onCreate hook is still alive. With no live Activity this is a
-     * no-op, so a background run stays silent and the popup appears on the
-     * next cold start, from the verified file.
+     * Resolves a live Activity host for in-app dialogs, preferring the currently
+     * resumed Activity tracked via Application.ActivityLifecycleCallbacks and
+     * falling back to the passed Context or last created Activity.
      */
-    private static void showInstallDialogIfAppOpen(final Context context, final String newVersion,
-                                                   final File apkFile, final String currentVersion,
-                                                   final boolean isRebuild, final String assetName) {
-        final Context dialogContext = resolveDialogContext(context);
-        if (dialogContext == null) return;
-        new Handler(Looper.getMainLooper()).post(new Runnable() {
-            @Override
-            public void run() {
-                showReadyToInstallDialog(dialogContext, newVersion, apkFile,
-                        currentVersion, isRebuild, assetName);
-            }
-        });
-        // An update is ready and the overlay grant is still missing: ask for
-        // it now, while the user is looking at the update, so the NEXT update
-        // can pop up over the home screen without opening the app. Posted
-        // after the install dialog, so this prompt shows on top of it:
-        // "Later" leaves the install dialog underneath, "Allow" opens the
-        // overlay settings directly. The prompt's own 5-minute dedup keeps
-        // it from stacking with the onCreate prompt in one cold start.
-        if (dialogContext instanceof Activity
-                && !UpdateOverlayPopup.canDrawOverlays(dialogContext)) {
-            final Activity activity = (Activity) dialogContext;
-            new Handler(Looper.getMainLooper()).post(new Runnable() {
-                @Override
-                public void run() {
-                    UpdateOverlayPopup.maybePromptOverlayPermission(activity, true);
-                }
-            });
-        }
-    }
-
     private static Context resolveDialogContext(Context context) {
-        if (context instanceof Activity) {
-            Activity activity = (Activity) context;
-            if (!activity.isFinishing()
-                    && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !activity.isDestroyed())) {
-                return activity;
-            }
-            return null;
+        Activity resumed = getAliveActivity(resumedActivityRef);
+        if (resumed != null) {
+            return resumed;
         }
-        Activity current = (currentActivityRef != null) ? currentActivityRef.get() : null;
-        if (current != null && !current.isFinishing()
-                && (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR1 || !current.isDestroyed())) {
-            return current;
+        if (context instanceof Activity && isActivityAlive((Activity) context)) {
+            return context;
         }
-        return null;
+        return getAliveActivity(currentActivityRef);
     }
 
     /**
@@ -1486,12 +1551,41 @@ public class GitHubReleaseChecker {
      */
     private static void showUpdateReady(final Context context, final String newVersion, final File apkFile,
                                         final String currentVersion, final boolean isRebuild, final String assetName) {
-        if (resolveDialogContext(context) != null) {
-            showInstallDialogIfAppOpen(context, newVersion, apkFile, currentVersion, isRebuild, assetName);
-            return;
-        }
         Context appContext = context.getApplicationContext();
         if (appContext == null) appContext = context;
+        ensureLifecycleTracker(appContext);
+
+        synchronized (pendingPromptLock) {
+            pendingUpdatePrompt = new PendingUpdatePrompt(newVersion, apkFile, currentVersion, isRebuild, assetName);
+        }
+
+        final Activity liveResumed = getAliveActivity(resumedActivityRef);
+        if (liveResumed != null || (!lifecycleTrackerRegistered.get() && resolveDialogContext(context) != null)) {
+            final Context finalAppContext = appContext;
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override
+                public void run() {
+                    Activity target = getAliveActivity(resumedActivityRef);
+                    if (target == null && !lifecycleTrackerRegistered.get()) {
+                        Context resolved = resolveDialogContext(context);
+                        if (resolved instanceof Activity) {
+                            target = (Activity) resolved;
+                        }
+                    }
+                    if (target != null) {
+                        flushPendingUpdatePrompt(target);
+                    } else {
+                        if (UpdateOverlayPopup.canDrawOverlays(finalAppContext)) {
+                            UpdateOverlayPopup.showOverlay(finalAppContext, newVersion, apkFile,
+                                    currentVersion, isRebuild, assetName);
+                        }
+                        postUpdateReadyNotification(finalAppContext, newVersion);
+                    }
+                }
+            });
+            return;
+        }
+
         if (UpdateOverlayPopup.canDrawOverlays(appContext)) {
             UpdateOverlayPopup.showOverlay(appContext, newVersion, apkFile, currentVersion, isRebuild, assetName);
         }
